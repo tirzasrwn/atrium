@@ -13,10 +13,13 @@
     threads: [],
     messages: [],
     tokens: [],
+    filters: { from: "", to: "", type: "", thread_id: "" },
     events: null
   };
 
   let pendingToken = "";
+  let refreshTimer = null;
+  let refreshing = false;
 
   function isAdmin() {
     return !!(state.session && state.session.role === "admin");
@@ -137,9 +140,33 @@
     renderNudgeThreads();
   }
 
+  function messagesQuery() {
+    const params = new URLSearchParams();
+    params.set("limit", "200");
+    params.set("order", "desc");
+    const f = state.filters;
+    ["from", "to", "type", "thread_id"].forEach(function (key) {
+      const value = (f[key] || "").trim();
+      if (value) params.set(key, value);
+    });
+    return params.toString();
+  }
+
+  function renderFilterStatus() {
+    const el = $("filter-status");
+    if (!el) return;
+    const parts = [];
+    const f = state.filters;
+    ["from", "to", "type", "thread_id"].forEach(function (key) {
+      if ((f[key] || "").trim()) parts.push(key + "=" + f[key].trim());
+    });
+    el.textContent = parts.length ? "Filters: " + parts.join(" · ") : "";
+  }
+
   async function loadMessages() {
-    const data = await apiGet("/api/v1/messages?limit=1000");
+    const data = await apiGet("/api/v1/messages?" + messagesQuery());
     state.messages = data.messages || [];
+    renderFilterStatus();
     renderFeed();
   }
 
@@ -170,6 +197,8 @@
     banner.textContent = paused ? "Room is paused — agents cannot post or nudge until the host unpauses." : "";
     const admin = isAdmin();
     $("admin-room-controls").hidden = !admin;
+    $("admin-tokens-section").hidden = !admin;
+    $("admin-tools-section").hidden = !admin;
     if (admin) {
       $("pause-btn").disabled = paused;
       $("unpause-btn").disabled = !paused;
@@ -605,16 +634,39 @@
     }
   }
 
+  async function refreshPresence() {
+    if (refreshing || document.hidden) return;
+    refreshing = true;
+    try {
+      await Promise.all([loadParticipants(), loadHumans(), loadThreads()]);
+    } catch (_) {
+      // Periodic refresh failures are transient; next tick retries.
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  function startPresenceRefresh() {
+    if (refreshTimer) clearInterval(refreshTimer);
+    refreshTimer = setInterval(refreshPresence, 5000);
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden) refreshPresence();
+    });
+  }
+
   async function start() {
     $("claim-view").hidden = true;
     $("auth-view").hidden = true;
     $("app-view").hidden = false;
     $("page-label").textContent = isAdmin() ? "admin" : "observer";
     renderRoom();
+    $("admin-tokens-section").hidden = !isAdmin();
+    $("admin-tools-section").hidden = !isAdmin();
     await refreshAll().catch(function (err) {
       showNotice(err && err.message ? err.message : String(err), true);
     });
     openEvents();
+    startPresenceRefresh();
   }
 
   function bindEvents() {
@@ -630,6 +682,7 @@
         $("claim-error").hidden = true;
         await exchange(pendingToken, name);
         pendingToken = "";
+        clearHash();
         await loadSession();
         await start();
       } catch (err) {
@@ -659,6 +712,26 @@
         $("nudge-body").value = "";
         await loadMessages();
       }, btn);
+    });
+
+    $("filter-form").addEventListener("submit", function (e) {
+      e.preventDefault();
+      state.filters = {
+        from: $("filter-from").value.trim(),
+        to: $("filter-to").value.trim(),
+        type: $("filter-type").value,
+        thread_id: $("filter-thread").value.trim()
+      };
+      runAction(loadMessages);
+    });
+
+    $("filter-clear").addEventListener("click", function () {
+      $("filter-from").value = "";
+      $("filter-to").value = "";
+      $("filter-type").value = "";
+      $("filter-thread").value = "";
+      state.filters = { from: "", to: "", type: "", thread_id: "" };
+      runAction(loadMessages);
     });
 
     $("token-kind").addEventListener("change", updateTokenForm);
@@ -725,15 +798,19 @@
     });
   }
 
-  async function boot() {
-    const hash = location.hash.startsWith("#") ? location.hash.slice(1) : "";
+  function clearHash() {
     if (location.hash) {
       history.replaceState(null, "", location.pathname + location.search);
     }
+  }
+
+  async function boot() {
+    const hash = location.hash.startsWith("#") ? location.hash.slice(1) : "";
     if (hash) {
       if (state.page === "admin") {
         try {
           await exchange(hash, "");
+          clearHash();
           await loadSession();
           await start();
         } catch (err) {

@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"context"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,6 +21,10 @@ func (s *Server) handleExchange(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	if s.cfg.IsAdminToken != nil && s.cfg.IsAdminToken(req.Token) && !isLocalRequest(r) {
+		writeError(w, model.E(model.CodeAdminOnly, "admin exchange is local only"))
+		return
+	}
 	auth, err := s.svc.ExchangeToken(r.Context(), req.Token, req.Name)
 	if err != nil {
 		writeError(w, err)
@@ -30,9 +36,25 @@ func (s *Server) handleExchange(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   strings.HasPrefix(strings.ToLower(s.baseURL()), "https://"),
+		Secure:   s.cookieSecure(r),
 	})
 	writeJSON(w, http.StatusOK, auth)
+}
+
+func (s *Server) cookieSecure(r *http.Request) bool {
+	if !strings.HasPrefix(strings.ToLower(s.baseURL()), "https://") {
+		return false
+	}
+	if r != nil && r.TLS == nil {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		if isLoopbackHost(host) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
@@ -120,6 +142,9 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		}
 		filter.Since = v
 	}
+	if strings.EqualFold(q.Get("order"), "desc") || q.Get("desc") == "1" || strings.EqualFold(q.Get("desc"), "true") {
+		filter.Desc = true
+	}
 	if raw := q.Get("limit"); raw != "" {
 		v, err := strconv.Atoi(raw)
 		if err != nil || v < 0 {
@@ -155,18 +180,31 @@ func (s *Server) handleAttachment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, model.E(model.CodeNotFound, "attachment not found"))
 		return
 	}
-	// Service has no GetMessage; look up in a bounded list.
-	msgs, err := s.svc.ListMessages(r.Context(), actor, model.ListMessagesFilter{Limit: 10000})
-	if err != nil {
-		writeError(w, err)
-		return
-	}
 	id := r.PathValue("id")
 	var found *model.Message
-	for i := range msgs {
-		if msgs[i].ID == id {
-			found = &msgs[i]
-			break
+	if getter, ok := s.svc.(interface {
+		GetMessage(ctx context.Context, actor model.Actor, id string) (model.Message, error)
+	}); ok {
+		msg, err := getter.GetMessage(r.Context(), actor, id)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if msg.ID != "" {
+			found = &msg
+		}
+	} else {
+		// Fallback for services without GetMessage; look up in a bounded list.
+		msgs, err := s.svc.ListMessages(r.Context(), actor, model.ListMessagesFilter{Limit: 10000})
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		for i := range msgs {
+			if msgs[i].ID == id {
+				found = &msgs[i]
+				break
+			}
 		}
 	}
 	if found == nil || index >= len(found.Attachments) {
@@ -249,8 +287,18 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if bearer {
 		actor, err = s.svc.AuthenticateParticipant(r.Context(), token)
 		if err != nil {
-			writeError(w, err)
-			return
+			if isLocalRequest(r) {
+				if adminActor, adminErr := s.svc.AuthenticateAdminToken(r.Context(), token); adminErr == nil {
+					actor, err = adminActor, nil
+				}
+			} else if s.cfg.IsAdminToken != nil && s.cfg.IsAdminToken(token) {
+				writeError(w, model.E(model.CodeAdminOnly, "admin bearer is local only"))
+				return
+			}
+			if err != nil {
+				writeError(w, err)
+				return
+			}
 		}
 	} else {
 		actor, err = s.requireAdminSessionWrite(r)

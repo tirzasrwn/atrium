@@ -142,6 +142,7 @@ type fakeService struct {
 	subscribeCh     <-chan model.Event
 	subscribeFn     func(model.Actor) (<-chan model.Event, error)
 	subscribeActor  model.Actor
+	subscribeCtx    context.Context
 	subscribeCalled bool
 	subscribeErr    error
 }
@@ -435,10 +436,11 @@ func (f *fakeService) ExportMarkdown(context.Context) (string, error) {
 	return f.export, f.exportErr
 }
 
-func (f *fakeService) Subscribe(_ context.Context, actor model.Actor) (<-chan model.Event, error) {
+func (f *fakeService) Subscribe(ctx context.Context, actor model.Actor) (<-chan model.Event, error) {
 	f.mu.Lock()
 	f.subscribeCalled = true
 	f.subscribeActor = actor
+	f.subscribeCtx = ctx
 	fn, ch, err := f.subscribeFn, f.subscribeCh, f.subscribeErr
 	f.mu.Unlock()
 	if err != nil {
@@ -461,7 +463,7 @@ func testConfig() httpapi.Config {
 	}
 }
 
-func newHandler(cfg httpapi.Config, f *fakeService) http.Handler {
+func newHandler(cfg httpapi.Config, f model.Service) http.Handler {
 	return httpapi.New(cfg, f).Handler()
 }
 
