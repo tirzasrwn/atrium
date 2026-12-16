@@ -273,6 +273,30 @@ func TestStartFakePrintsURLAndExits(t *testing.T) {
 	}
 }
 
+func TestLineCollectorSplitWritesAndFinalFlush(t *testing.T) {
+	c := &lineCollector{urlCh: make(chan string, 1)}
+	c.write(1, []byte("banner docs.example\nhttps://foo"))
+	if _, ok := c.firstURL(); ok {
+		t.Fatal("partial line must not be scanned before newline")
+	}
+	c.write(1, []byte(".trycloudflare.com\n"))
+	u, ok := c.firstURL()
+	if !ok || u != "https://foo.trycloudflare.com" {
+		t.Fatalf("firstURL = %q, %v; want full split URL", u, ok)
+	}
+
+	c2 := &lineCollector{urlCh: make(chan string, 1)}
+	c2.write(1, []byte("https://no-newline.example"))
+	if _, ok := c2.firstURL(); ok {
+		t.Fatal("partial URL without newline should wait for flush")
+	}
+	c2.flush()
+	u2, ok2 := c2.firstURL()
+	if !ok2 || u2 != "https://no-newline.example" {
+		t.Fatalf("flushed URL = %q, %v", u2, ok2)
+	}
+}
+
 func TestStartRespectsContextCancel(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell-script based test")

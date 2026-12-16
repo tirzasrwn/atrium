@@ -110,6 +110,7 @@ func Start(ctx context.Context, name, localURL string) (publicURL string, stop f
 		case <-waitCh:
 			// cmd.Wait has returned, so os/exec copy goroutines are done and
 			// all output has been processed by the writers.
+			lines.flush()
 			if u, ok := lines.firstURL(); ok {
 				return u, stop, nil
 			}
@@ -166,14 +167,24 @@ func (c *lineCollector) write(stream int, p []byte) {
 		c.scanLocked(string(buf[:idx]))
 		buf = buf[idx+1:]
 	}
-	if len(buf) > 0 {
-		// Helpers sometimes print a URL without a trailing newline.
-		c.scanLocked(string(buf))
-		if len(buf) > 4096 {
-			buf = buf[len(buf)-4096:]
-		}
+	if len(buf) > 4096 {
+		// Keep a bounded tail of a long line; scan it only once complete or on exit.
+		buf = buf[len(buf)-4096:]
 	}
 	c.pending[stream-1] = buf
+}
+
+// flush scans any buffered partial lines when the helper exits (some helpers
+// print the URL without a trailing newline). Call after command output closes.
+func (c *lineCollector) flush() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := range c.pending {
+		if len(c.pending[i]) > 0 {
+			c.scanLocked(string(c.pending[i]))
+			c.pending[i] = nil
+		}
+	}
 }
 
 func (c *lineCollector) scanLocked(line string) {
