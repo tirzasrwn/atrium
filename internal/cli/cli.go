@@ -16,6 +16,7 @@ import (
 	"atrium/internal/client"
 	"atrium/internal/config"
 	"atrium/internal/model"
+	"atrium/internal/security"
 )
 
 // stdin is overridable in tests; nil means os.Stdin.
@@ -299,7 +300,8 @@ func roomClient(opts *options) (*client.Client, config.RoomConfig, string, error
 	if err != nil {
 		return nil, config.RoomConfig{}, "", err
 	}
-	return client.New(cfg.BaseURL, cfg.ParticipantToken), cfg, dir, nil
+	base := config.ResolveBaseURLWithFallback(opts.values["url"], cfg.BaseURL)
+	return client.New(base, cfg.ParticipantToken), cfg, dir, nil
 }
 
 func cmdJoin(opts *options, rest []string, stdout io.Writer) error {
@@ -444,6 +446,9 @@ func cmdPost(opts *options, rest []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if err := security.CheckMessage(body, atts); err != nil {
+		return err
+	}
 	id, err := resolveID(opts)
 	if err != nil {
 		return err
@@ -480,6 +485,9 @@ func cmdReply(opts *options, rest []string, stdout io.Writer) error {
 	}
 	atts, err := parseAttachments(opts.lists["attach"])
 	if err != nil {
+		return err
+	}
+	if err := security.CheckMessage(body, atts); err != nil {
 		return err
 	}
 	typ := opts.values["type"]
@@ -623,9 +631,18 @@ func cmdStatus(opts *options, rest []string, stdout io.Writer) error {
 	default:
 		return badRequest("invalid status %q; want open, acknowledged, or resolved", state)
 	}
-	c, _, _, err := roomClient(opts)
+	dir, err := config.ConfigDir(opts.values["config-dir"])
 	if err != nil {
 		return err
+	}
+	var c *client.Client
+	if token, tokErr := config.ResolveAdminToken(opts.values["admin-token"], dir); tokErr == nil && token != "" {
+		c = client.New(config.ResolveBaseURL(opts.values["url"], dir), token)
+	} else {
+		c, _, _, err = roomClient(opts)
+		if err != nil {
+			return err
+		}
 	}
 	msg, err := c.UpdateStatus(context.Background(), id, state)
 	if err != nil {
@@ -725,6 +742,12 @@ func cmdAdminToken(opts *options, rest []string, stdout io.Writer) error {
 		uses, err := parseUses(opts)
 		if err != nil {
 			return err
+		}
+		if kind == model.TokenKindInvite {
+			if opts.has("uses") && uses != 1 {
+				return badRequest("invite tokens are single-use; --uses must be 1")
+			}
+			uses = 1
 		}
 		return adminCreateToken(opts, stdout, model.CreateTokenRequest{Kind: kind, Owner: owner, Uses: uses})
 	case "rotate":

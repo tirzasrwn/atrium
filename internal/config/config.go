@@ -223,22 +223,32 @@ func ResolveAdminToken(flag, configDir string) (string, error) {
 	return tok, nil
 }
 
-// ResolveBaseURL resolves flag > env ATR_URL > first room config > localhost default.
-func ResolveBaseURL(flag, configDir string) string {
+// ResolveBaseURLWithFallback resolves flag > env ATR_URL > fallback > localhost default.
+func ResolveBaseURLWithFallback(flag, fallback string) string {
 	if u := normalizeBaseURL(flag); u != "" {
 		return u
 	}
 	if u := normalizeBaseURL(os.Getenv("ATR_URL")); u != "" {
 		return u
 	}
+	if u := normalizeBaseURL(fallback); u != "" {
+		return u
+	}
+	return DefaultBaseURL
+}
+
+// ResolveBaseURL resolves flag > env ATR_URL > first room config > localhost default.
+func ResolveBaseURL(flag, configDir string) string {
+	fallback := ""
 	if rooms, err := ListRooms(configDir); err == nil {
 		for _, r := range rooms {
 			if u := normalizeBaseURL(r.BaseURL); u != "" {
-				return u
+				fallback = u
+				break
 			}
 		}
 	}
-	return DefaultBaseURL
+	return ResolveBaseURLWithFallback(flag, fallback)
 }
 
 func normalizeBaseURL(raw string) string {
