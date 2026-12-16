@@ -36,8 +36,15 @@ type Service struct {
 	msgMu      sync.Mutex
 	msgBuckets map[string]*security.Bucket
 
-	threadMu        sync.Mutex
-	threadResumedAt map[string]time.Time
+	// authMu serializes join/invite claim critical sections so a name check,
+	// token consume, and identity creation cannot interleave.
+	authMu sync.Mutex
+
+	// followMu protects the in-memory thread follow cache used by realtime
+	// subscriber matching, keeping the hub goroutine free of DB queries.
+	followMu          sync.RWMutex
+	follows           map[string]map[string]struct{}
+	nameToParticipant map[string]string
 }
 
 var _ model.Service = (*Service)(nil)
@@ -89,10 +96,10 @@ func New(st *store.Store, cfg model.Config) (*Service, error) {
 	}
 	cfg = applyDefaults(cfg)
 	ctx := context.Background()
-	if _, err := st.EnsureRoom(ctx, cfg.HostName); err != nil {
+	if _, err := st.UpsertHostHuman(ctx, cfg.HostName); err != nil {
 		return nil, err
 	}
-	if _, err := st.UpsertHostHuman(ctx, cfg.HostName); err != nil {
+	if _, err := st.EnsureRoom(ctx, cfg.HostName); err != nil {
 		return nil, err
 	}
 	if cfg.AdminToken != "" {
@@ -101,16 +108,95 @@ func New(st *store.Store, cfg model.Config) (*Service, error) {
 		}
 	}
 	s := &Service{
-		st:              st,
-		cfg:             cfg,
-		hub:             realtime.NewHub(),
-		done:            make(chan struct{}),
-		notifyCh:        make(chan struct{}),
-		nudgeBuckets:    map[string]*security.Bucket{},
-		msgBuckets:      map[string]*security.Bucket{},
-		threadResumedAt: map[string]time.Time{},
+		st:                st,
+		cfg:               cfg,
+		hub:               realtime.NewHub(),
+		done:              make(chan struct{}),
+		notifyCh:          make(chan struct{}),
+		nudgeBuckets:      map[string]*security.Bucket{},
+		msgBuckets:        map[string]*security.Bucket{},
+		follows:           map[string]map[string]struct{}{},
+		nameToParticipant: map[string]string{},
+	}
+	if err := s.seedFollowCache(ctx); err != nil {
+		s.Close()
+		return nil, err
 	}
 	return s, nil
+}
+
+// seedFollowCache rebuilds thread-follow state from persisted history and
+// registers active participant names. This runs outside the hub goroutine.
+func (s *Service) seedFollowCache(ctx context.Context) error {
+	participants, err := s.st.Participants(ctx, time.Time{})
+	if err != nil {
+		return err
+	}
+	msgs, err := s.st.ListMessages(ctx, model.ListMessagesFilter{})
+	if err != nil {
+		return err
+	}
+	s.followMu.Lock()
+	defer s.followMu.Unlock()
+	for _, p := range participants {
+		s.nameToParticipant[strings.ToLower(p.Name)] = p.ID
+	}
+	for _, m := range msgs {
+		s.recordFollowLocked(m)
+	}
+	return nil
+}
+
+func (s *Service) registerParticipant(p model.Participant) {
+	s.followMu.Lock()
+	s.nameToParticipant[strings.ToLower(p.Name)] = p.ID
+	s.followMu.Unlock()
+}
+
+func (s *Service) recordFollowLocked(m model.Message) {
+	threadID := m.ThreadID
+	if threadID == "" {
+		threadID = m.ID
+	}
+	if threadID == "" {
+		return
+	}
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" || strings.EqualFold(name, "all") {
+			return
+		}
+		id := s.nameToParticipant[strings.ToLower(name)]
+		if id == "" {
+			return
+		}
+		set := s.follows[id]
+		if set == nil {
+			set = map[string]struct{}{}
+			s.follows[id] = set
+		}
+		set[threadID] = struct{}{}
+	}
+	add(m.From)
+	add(m.To)
+}
+
+// recordFollow marks the message sender and direct recipient participants as
+// followers of the message's thread.
+func (s *Service) recordFollow(m model.Message) {
+	s.followMu.Lock()
+	s.recordFollowLocked(m)
+	s.followMu.Unlock()
+}
+
+func (s *Service) isFollowing(participantID, threadID string) bool {
+	if participantID == "" || threadID == "" {
+		return false
+	}
+	s.followMu.RLock()
+	_, ok := s.follows[participantID][threadID]
+	s.followMu.RUnlock()
+	return ok
 }
 
 // Config returns the effective configuration after defaults were applied.

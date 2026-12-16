@@ -37,6 +37,12 @@ func (s *Store) EnsureRoom(ctx context.Context, hostName string) (model.Room, er
 
 	room, _, err := getRoom(ctx, tx)
 	if err == nil {
+		if hostName != "" && room.HostName != hostName {
+			if _, err := tx.ExecContext(ctx, `UPDATE rooms SET host_name = ? WHERE id = ?`, hostName, room.ID); err != nil {
+				return model.Room{}, fmt.Errorf("update room host name: %w", err)
+			}
+			room.HostName = hostName
+		}
 		if err := tx.Commit(); err != nil {
 			return model.Room{}, fmt.Errorf("commit ensure room: %w", err)
 		}

@@ -177,7 +177,11 @@ func (s *Store) ListMessages(ctx context.Context, filter model.ListMessagesFilte
 		query += ` AND seq > ?`
 		args = append(args, filter.Since)
 	}
-	query += ` ORDER BY seq ASC`
+	if filter.Desc {
+		query += ` ORDER BY seq DESC`
+	} else {
+		query += ` ORDER BY seq ASC`
+	}
 	if filter.Limit > 0 {
 		query += ` LIMIT ?`
 		args = append(args, filter.Limit)
@@ -294,7 +298,8 @@ func (s *Store) ResumeThread(ctx context.Context, id string) (model.Thread, erro
 		return model.Thread{}, notFound("thread "+id, err)
 	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE threads SET paused = 0, paused_at = NULL WHERE id = ?`, id,
+		`UPDATE threads SET paused = 0, paused_at = NULL, resumed_at = ? WHERE id = ?`,
+		formatTime(time.Now()), id,
 	); err != nil {
 		return model.Thread{}, fmt.Errorf("resume thread: %w", err)
 	}
@@ -312,9 +317,14 @@ func (s *Store) ResumeThread(ctx context.Context, id string) (model.Thread, erro
 func (s *Store) CountRepliesSince(ctx context.Context, threadID string, since time.Time) (int, error) {
 	var count int64
 	err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM messages
-		 WHERE thread_id = ? AND id <> ? AND created_at >= ?`,
-		threadID, threadID, formatTime(since),
+		`SELECT COUNT(*) FROM messages m
+		 JOIN threads t ON t.id = m.thread_id
+		 WHERE m.thread_id = ? AND m.id <> ?
+		   AND m.created_at > CASE
+		       WHEN t.resumed_at IS NOT NULL AND t.resumed_at > ? THEN t.resumed_at
+		       ELSE ?
+		   END`,
+		threadID, threadID, formatTime(since), formatTime(since),
 	).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("count thread replies: %w", err)

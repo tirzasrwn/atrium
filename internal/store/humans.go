@@ -29,6 +29,9 @@ func (s *Store) UpsertHostHuman(ctx context.Context, name string) (model.Human, 
 	switch {
 	case err == nil:
 		if currentName != name {
+			if nameReserved(name) {
+				return model.Human{}, ErrNameTaken
+			}
 			var found int
 			err := tx.QueryRowContext(ctx, `
 				SELECT 1 FROM humans WHERE name = ? COLLATE NOCASE AND id <> ?
@@ -43,6 +46,9 @@ func (s *Store) UpsertHostHuman(ctx context.Context, name string) (model.Human, 
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE humans SET name = ? WHERE id = ?`, name, id); err != nil {
 				return model.Human{}, fmt.Errorf("update host name: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE rooms SET host_name = ?`, name); err != nil {
+				return model.Human{}, fmt.Errorf("update room host name: %w", err)
 			}
 		}
 		if err := tx.Commit(); err != nil {
@@ -66,6 +72,9 @@ func (s *Store) UpsertHostHuman(ctx context.Context, name string) (model.Human, 
 		id, name, model.RoleHost, formatTime(now),
 	); err != nil {
 		return model.Human{}, fmt.Errorf("insert host human: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE rooms SET host_name = ?`, name); err != nil {
+		return model.Human{}, fmt.Errorf("update room host name: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return model.Human{}, fmt.Errorf("commit upsert host: %w", err)

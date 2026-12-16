@@ -191,3 +191,36 @@ drained:
 	// slow remains open; just make sure Close cleans it up
 	_ = slow
 }
+
+func TestHubActiveParticipants(t *testing.T) {
+	h := NewHub()
+	defer h.Close()
+	if ids := h.ActiveParticipants(); len(ids) != 0 {
+		t.Fatalf("active = %v, want empty", ids)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	_ = h.Subscribe(ctx, Subscriber{Kind: model.ActorParticipant, ParticipantID: "p1", HumanID: "h1"})
+	_ = h.Subscribe(context.Background(), Subscriber{Kind: model.ActorParticipant, ParticipantID: "p1", HumanID: "h1"})
+	_ = h.Subscribe(context.Background(), Subscriber{Kind: model.ActorParticipant, ParticipantID: "p2", HumanID: "h2"})
+	ids := h.ActiveParticipants()
+	if len(ids) != 2 {
+		t.Fatalf("active ids = %v, want 2 distinct", ids)
+	}
+	cancel()
+	deadline := time.Now().Add(time.Second)
+	for {
+		ids = h.ActiveParticipants()
+		if len(ids) == 2 {
+			// p1 still has a second subscriber; now close p2 via kick.
+			h.CloseParticipant("p2")
+			ids = h.ActiveParticipants()
+		}
+		if len(ids) == 1 && ids[0] == "p1" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("active ids = %v, want [p1]", ids)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

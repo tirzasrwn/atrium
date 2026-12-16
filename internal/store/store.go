@@ -258,9 +258,15 @@ func nullableString(s string) any {
 	return s
 }
 
-func ensureNameFree(ctx context.Context, q dbtx, name string) error {
-	if strings.TrimSpace(name) == "" {
-		return errors.New("store: name is required")
+// nameReserved reports whether name collides with a reserved broadcast
+// recipient. Reserved names are rejected with ErrNameTaken / name_taken.
+func nameReserved(name string) bool {
+	return strings.EqualFold(strings.TrimSpace(name), "all")
+}
+
+func nameTakenQuery(ctx context.Context, q dbtx, name string) (bool, error) {
+	if nameReserved(name) {
+		return true, nil
 	}
 	var found int
 	err := q.QueryRowContext(ctx, `
@@ -269,10 +275,35 @@ func ensureNameFree(ctx context.Context, q dbtx, name string) error {
 		SELECT 1 FROM participants WHERE name = ? COLLATE NOCASE
 		LIMIT 1`, name, name).Scan(&found)
 	if err == nil {
-		return ErrNameTaken
+		return true, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	return false, nil
+}
+
+// NameTaken reports whether name is reserved or already held by any human or
+// participant, including revoked participants. Matching is case-insensitive
+// across both namespaces, identical to the create-path uniqueness check.
+func (s *Store) NameTaken(ctx context.Context, name string) (bool, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false, nil
+	}
+	return nameTakenQuery(ctx, s.db, name)
+}
+
+func ensureNameFree(ctx context.Context, q dbtx, name string) error {
+	if strings.TrimSpace(name) == "" {
+		return errors.New("store: name is required")
+	}
+	taken, err := nameTakenQuery(ctx, q, name)
+	if err != nil {
 		return err
+	}
+	if taken {
+		return ErrNameTaken
 	}
 	return nil
 }
