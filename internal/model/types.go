@@ -154,6 +154,7 @@ type ListMessagesFilter struct {
 	Type     string
 	Since    int64
 	Limit    int
+	Desc     bool
 }
 
 type StatusRequest struct {
