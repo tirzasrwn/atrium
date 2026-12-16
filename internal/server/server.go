@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"flag"
 	"fmt"
@@ -113,6 +114,9 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		ListenAddr:     actualAddr,
 		SkillMD:        assets.Skill(),
 		RenderMarkdown: markdown.Render,
+		IsAdminToken: func(tok string) bool {
+			return subtle.ConstantTimeCompare([]byte(tok), []byte(adminToken)) == 1
+		},
 	}, svc).Handler()
 
 	httpSrv := &http.Server{
@@ -154,10 +158,9 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "Room ID: %s\n", roomID)
 	fmt.Fprintf(stdout, "Room URL: %s/r/%s\n", currentBase, roomID)
 	fmt.Fprintf(stdout, "Admin token: %s\n", adminToken)
-	fmt.Fprintf(stdout, "Admin link: %s/admin#%s\n", currentBase, adminToken)
+	fmt.Fprintf(stdout, "Admin link (local only): %s/admin#%s\n", localURL, adminToken)
 	fmt.Fprintf(stdout, "DB: %s\n", *dbPath)
 	fmt.Fprintf(stdout, "Config dir: %s\n", cfgDir)
-	_ = stdout
 	logger.Info("server started", "addr", actualAddr, "room_id", roomID, "public_url", currentBase)
 
 	var exitCode int
@@ -171,6 +174,9 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	if closer, ok := any(svc).(interface{ Close() }); ok {
+		closer.Close()
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = httpSrv.Shutdown(shutdownCtx)
 	cancel()
@@ -183,17 +189,20 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	if roomID != "" {
 		if md, err := svc.ExportMarkdown(expCtx); err != nil {
 			fmt.Fprintf(stderr, "atr serve: export failed: %v\n", err)
+			if exitCode == 0 {
+				exitCode = 1
+			}
 		} else if path, err := writeExport(*exportDir, roomID, md); err != nil {
 			fmt.Fprintf(stderr, "atr serve: write export: %v\n", err)
+			if exitCode == 0 {
+				exitCode = 1
+			}
 		} else {
 			fmt.Fprintf(stdout, "Exported: %s\n", path)
 		}
 	}
 	expCancel()
 
-	if closer, ok := any(svc).(interface{ Close() error }); ok {
-		_ = closer.Close()
-	}
 	logger.Info("server stopped")
 	return exitCode
 }
