@@ -420,6 +420,230 @@ func TestStatusValidationAndCall(t *testing.T) {
 	}
 }
 
+func TestStatusUsesAdminTokenResolutionOrder(t *testing.T) {
+	clearAtriumEnv(t)
+	dir := t.TempDir()
+	var mu sync.Mutex
+	var auths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		auths = append(auths, r.Header.Get("Authorization"))
+		mu.Unlock()
+		var req model.StatusRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		respondJSON(w, http.StatusOK, model.Message{ID: "m9", Status: req.State})
+	}))
+	defer srv.Close()
+	saveTestRoom(t, dir, srv.URL, "ptoken-1")
+	if err := os.WriteFile(filepath.Join(dir, "admin-token"), []byte("file-admin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, _, errOut := runCLI(t, "", "status", "m9", "acknowledged", "--config-dir", dir, "--json")
+	if code != 0 {
+		t.Fatalf("file admin exit=%d stderr=%s", code, errOut)
+	}
+	t.Setenv("ATR_ADMIN_TOKEN", "env-admin")
+	code, _, errOut = runCLI(t, "", "status", "m9", "acknowledged", "--config-dir", dir, "--json")
+	if code != 0 {
+		t.Fatalf("env admin exit=%d stderr=%s", code, errOut)
+	}
+	code, _, errOut = runCLI(t, "", "status", "m9", "resolved", "--config-dir", dir, "--admin-token", "flag-admin", "--json")
+	if code != 0 {
+		t.Fatalf("flag admin exit=%d stderr=%s", code, errOut)
+	}
+	want := []string{"Bearer file-admin", "Bearer env-admin", "Bearer flag-admin"}
+	if len(auths) != len(want) {
+		t.Fatalf("auths = %v", auths)
+	}
+	for i := range want {
+		if auths[i] != want[i] {
+			t.Fatalf("auths = %v, want %v", auths, want)
+		}
+	}
+}
+
+func TestStatusAdminWithoutRoomConfigAndErrorNoFallback(t *testing.T) {
+	clearAtriumEnv(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "admin-token"), []byte("file-admin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var auths []string
+	fail := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		auths = append(auths, r.Header.Get("Authorization"))
+		mu.Unlock()
+		if fail {
+			respondJSON(w, http.StatusForbidden, model.Error{Code: "status_forbidden", Message: "not sender or host"})
+			return
+		}
+		respondJSON(w, http.StatusOK, model.Message{ID: "m9", Status: "resolved"})
+	}))
+	defer srv.Close()
+
+	code, out, errOut := runCLI(t, "", "status", "m9", "resolved", "--config-dir", dir, "--url", srv.URL, "--json")
+	if code != 0 {
+		t.Fatalf("admin status without room exit=%d stderr=%s", code, errOut)
+	}
+	var msg model.Message
+	if err := json.Unmarshal([]byte(out), &msg); err != nil || msg.Status != "resolved" {
+		t.Fatalf("stdout=%q err=%v", out, err)
+	}
+
+	fail = true
+	code, _, errOut = runCLI(t, "", "status", "m9", "resolved", "--config-dir", dir, "--url", srv.URL, "--json")
+	if code == 0 {
+		t.Fatal("admin status failure must fail")
+	}
+	var me model.Error
+	if err := json.Unmarshal([]byte(errOut), &me); err != nil || me.Code != "status_forbidden" {
+		t.Fatalf("stderr=%q err=%v", errOut, err)
+	}
+	if len(auths) != 2 || auths[0] != "Bearer file-admin" || auths[1] != "Bearer file-admin" {
+		t.Fatalf("auths = %v", auths)
+	}
+}
+
+func TestPostAndReplyRejectSecretsEarly(t *testing.T) {
+	clearAtriumEnv(t)
+	dir := t.TempDir()
+	attachPath := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(attachPath, []byte("-----BEGIN RSA PRIVATE KEY-----\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var req model.PostMessageRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		respondJSON(w, http.StatusOK, model.Message{ID: req.ID, ThreadID: req.ThreadID, Body: req.Body, Type: req.Type, To: req.To})
+	}))
+	defer srv.Close()
+	saveTestRoom(t, dir, srv.URL, "ptoken-1")
+
+	checkSecret := func(code int, errOut string) {
+		t.Helper()
+		if code == 0 {
+			t.Fatalf("expected failure, stderr=%s", errOut)
+		}
+		var me model.Error
+		if err := json.Unmarshal([]byte(errOut), &me); err != nil {
+			t.Fatalf("stderr json: %v %q", err, errOut)
+		}
+		if me.Code != model.CodeSecretDetected {
+			t.Fatalf("code=%q want %q (%s)", me.Code, model.CodeSecretDetected, errOut)
+		}
+	}
+
+	code, _, errOut := runCLI(t, "", "post", "--to", "all", "--type", "chat", "--body", "password=hunter2hunter2", "--config-dir", dir, "--json")
+	checkSecret(code, errOut)
+	code, _, errOut = runCLI(t, "", "post", "--to", "all", "--type", "chat", "--body", "ok", "--attach", "secret.txt="+attachPath, "--config-dir", dir, "--json")
+	checkSecret(code, errOut)
+	code, _, errOut = runCLI(t, "token=supersecret123\n", "post", "--to", "all", "--type", "chat", "--body", "-", "--config-dir", dir, "--json")
+	checkSecret(code, errOut)
+	code, _, errOut = runCLI(t, "", "reply", "root-1", "--body", "sk-abcdefghijklmnop", "--config-dir", dir, "--json")
+	checkSecret(code, errOut)
+	if calls != 0 {
+		t.Fatalf("server called %d times on secret input", calls)
+	}
+
+	code, _, errOut = runCLI(t, "", "post", "--to", "all", "--type", "chat", "--body", "normal update", "--config-dir", dir, "--json")
+	if code != 0 {
+		t.Fatalf("normal post exit=%d stderr=%s", code, errOut)
+	}
+	if calls != 1 {
+		t.Fatalf("calls = %d", calls)
+	}
+}
+
+func TestURLFlagAndEnvOverrideSavedRoomBaseURL(t *testing.T) {
+	clearAtriumEnv(t)
+	dir := t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer ptoken-1" {
+			t.Errorf("auth = %q", r.Header.Get("Authorization"))
+		}
+		respondJSON(w, http.StatusOK, map[string]any{"messages": []model.Message{{ID: "m1", Body: "hello"}}})
+	}))
+	defer srv.Close()
+	saveTestRoom(t, dir, "http://127.0.0.1:1", "ptoken-1")
+
+	code, out, errOut := runCLI(t, "", "read", "--url", srv.URL, "--config-dir", dir, "--json")
+	if code != 0 {
+		t.Fatalf("--url override exit=%d stderr=%s", code, errOut)
+	}
+	if !strings.Contains(out, `"m1"`) {
+		t.Fatalf("stdout = %q", out)
+	}
+
+	code, out, errOut = runCLI(t, "", "read", "--config-dir", dir, "--json")
+	if code == 0 {
+		t.Fatal("unreachable saved room base URL must fail without override")
+	}
+
+	t.Setenv("ATR_URL", srv.URL)
+	code, out, errOut = runCLI(t, "", "read", "--config-dir", dir, "--json")
+	if code != 0 {
+		t.Fatalf("ATR_URL override exit=%d stderr=%s", code, errOut)
+	}
+	if !strings.Contains(out, `"m1"`) {
+		t.Fatalf("stdout = %q", out)
+	}
+
+	t.Setenv("ATR_URL", "http://127.0.0.1:1")
+	code, out, errOut = runCLI(t, "", "read", "--url", srv.URL, "--config-dir", dir, "--json")
+	if code != 0 {
+		t.Fatalf("--url must beat ATR_URL: exit=%d stderr=%s", code, errOut)
+	}
+}
+
+func TestAdminTokenNewInviteUsesRules(t *testing.T) {
+	clearAtriumEnv(t)
+	dir := t.TempDir()
+	var mu sync.Mutex
+	var reqs []model.CreateTokenRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req model.CreateTokenRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		reqs = append(reqs, req)
+		mu.Unlock()
+		respondJSON(w, http.StatusOK, model.IssuedToken{
+			TokenInfo: model.TokenInfo{ID: "tok-invite", Kind: req.Kind, UsesLeft: req.Uses},
+			Secret:    "invite-secret",
+		})
+	}))
+	defer srv.Close()
+	base := []string{"--url", srv.URL, "--admin-token", "admin-secret", "--config-dir", dir, "--json"}
+
+	code, _, errOut := runCLI(t, "", append([]string{"admin", "token", "new", "--kind", "invite", "--uses", "2"}, base...)...)
+	if code == 0 {
+		t.Fatal("invite --uses 2 must fail")
+	}
+	var me model.Error
+	if err := json.Unmarshal([]byte(errOut), &me); err != nil || me.Code != model.CodeBadRequest {
+		t.Fatalf("stderr=%q err=%v", errOut, err)
+	}
+	if len(reqs) != 0 {
+		t.Fatalf("server called on invalid invite uses: %+v", reqs)
+	}
+
+	code, _, errOut = runCLI(t, "", append([]string{"admin", "token", "new", "--kind", "invite", "--uses", "1"}, base...)...)
+	if code != 0 {
+		t.Fatalf("invite --uses 1 exit=%d stderr=%s", code, errOut)
+	}
+	code, _, errOut = runCLI(t, "", append([]string{"admin", "token", "new", "--kind", "invite"}, base...)...)
+	if code != 0 {
+		t.Fatalf("invite default exit=%d stderr=%s", code, errOut)
+	}
+	if len(reqs) != 2 || reqs[0].Kind != "invite" || reqs[0].Uses != 1 || reqs[1].Kind != "invite" || reqs[1].Uses != 1 {
+		t.Fatalf("reqs = %+v", reqs)
+	}
+}
+
 func TestLeaveDeletesConfigAndKeepsOnTransportError(t *testing.T) {
 	clearAtriumEnv(t)
 	dir := t.TempDir()
