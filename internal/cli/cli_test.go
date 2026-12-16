@@ -420,12 +420,12 @@ func TestStatusValidationAndCall(t *testing.T) {
 	}
 }
 
-func TestStatusUsesAdminTokenResolutionOrder(t *testing.T) {
+func TestStatusParticipantClientIgnoresLocalAdminTokenFile(t *testing.T) {
 	clearAtriumEnv(t)
 	dir := t.TempDir()
 	var mu sync.Mutex
 	var auths []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	roomSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		auths = append(auths, r.Header.Get("Authorization"))
 		mu.Unlock()
@@ -433,42 +433,117 @@ func TestStatusUsesAdminTokenResolutionOrder(t *testing.T) {
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		respondJSON(w, http.StatusOK, model.Message{ID: "m9", Status: req.State})
 	}))
-	defer srv.Close()
-	saveTestRoom(t, dir, srv.URL, "ptoken-1")
+	defer roomSrv.Close()
+	otherCalls := 0
+	otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherCalls++
+		respondJSON(w, http.StatusOK, model.Message{ID: "wrong", Status: "resolved"})
+	}))
+	defer otherSrv.Close()
+	saveTestRoom(t, dir, roomSrv.URL, "ptoken-1")
+	if err := config.SaveRoom(dir, config.RoomConfig{
+		BaseURL: otherSrv.URL, RoomID: "room-2", ParticipantID: "p-2",
+		Name: "agent-2", Owner: "alice", ParticipantToken: "ptoken-2",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(dir, "admin-token"), []byte("file-admin\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	code, _, errOut := runCLI(t, "", "status", "m9", "acknowledged", "--config-dir", dir, "--json")
+	code, _, errOut := runCLI(t, "", "status", "m9", "acknowledged", "--room", "room-1", "--config-dir", dir, "--json")
 	if code != 0 {
-		t.Fatalf("file admin exit=%d stderr=%s", code, errOut)
+		t.Fatalf("exit=%d stderr=%s", code, errOut)
 	}
-	t.Setenv("ATR_ADMIN_TOKEN", "env-admin")
-	code, _, errOut = runCLI(t, "", "status", "m9", "acknowledged", "--config-dir", dir, "--json")
+	if len(auths) != 1 || auths[0] != "Bearer ptoken-1" {
+		t.Fatalf("auths = %v, want participant token only", auths)
+	}
+	if otherCalls != 0 {
+		t.Fatalf("unselected room server called %d times", otherCalls)
+	}
+
+	code, _, errOut = runCLI(t, "", "status", "m9", "resolved", "--room", "room-2", "--config-dir", dir, "--json")
 	if code != 0 {
-		t.Fatalf("env admin exit=%d stderr=%s", code, errOut)
+		t.Fatalf("room-2 exit=%d stderr=%s", code, errOut)
 	}
-	code, _, errOut = runCLI(t, "", "status", "m9", "resolved", "--config-dir", dir, "--admin-token", "flag-admin", "--json")
-	if code != 0 {
-		t.Fatalf("flag admin exit=%d stderr=%s", code, errOut)
-	}
-	want := []string{"Bearer file-admin", "Bearer env-admin", "Bearer flag-admin"}
-	if len(auths) != len(want) {
-		t.Fatalf("auths = %v", auths)
-	}
-	for i := range want {
-		if auths[i] != want[i] {
-			t.Fatalf("auths = %v, want %v", auths, want)
-		}
+	if len(auths) != 1 || otherCalls != 1 {
+		t.Fatalf("auths=%v otherCalls=%d", auths, otherCalls)
 	}
 }
 
-func TestStatusAdminWithoutRoomConfigAndErrorNoFallback(t *testing.T) {
+func TestStatusExplicitAdminTokenAndTargetIsolation(t *testing.T) {
 	clearAtriumEnv(t)
 	dir := t.TempDir()
+	var mu sync.Mutex
+	var roomCalls int
+	roomSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		roomCalls++
+		mu.Unlock()
+		respondJSON(w, http.StatusOK, model.Message{ID: "m9", Status: "resolved"})
+	}))
+	defer roomSrv.Close()
+	var adminAuths []string
+	adminSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		adminAuths = append(adminAuths, r.Header.Get("Authorization"))
+		mu.Unlock()
+		var req model.StatusRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		respondJSON(w, http.StatusOK, model.Message{ID: "m9", Status: req.State})
+	}))
+	defer adminSrv.Close()
+	saveTestRoom(t, dir, roomSrv.URL, "ptoken-1")
 	if err := os.WriteFile(filepath.Join(dir, "admin-token"), []byte("file-admin\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+
+	code, _, errOut := runCLI(t, "", "status", "m9", "resolved", "--admin-token", "flag-admin", "--url", adminSrv.URL, "--config-dir", dir, "--json")
+	if code != 0 {
+		t.Fatalf("flag admin exit=%d stderr=%s", code, errOut)
+	}
+	// Flag beats ATR_ADMIN_TOKEN.
+	t.Setenv("ATR_ADMIN_TOKEN", "env-admin")
+	code, _, errOut = runCLI(t, "", "status", "m9", "acknowledged", "--admin-token", "flag-admin", "--url", adminSrv.URL, "--config-dir", dir, "--json")
+	if code != 0 {
+		t.Fatalf("flag admin over env exit=%d stderr=%s", code, errOut)
+	}
+	// Explicit env token targets ATR_URL.
+	t.Setenv("ATR_URL", adminSrv.URL)
+	code, _, errOut = runCLI(t, "", "status", "m9", "resolved", "--config-dir", dir, "--json")
+	if code != 0 {
+		t.Fatalf("env admin exit=%d stderr=%s", code, errOut)
+	}
+	want := []string{"Bearer flag-admin", "Bearer flag-admin", "Bearer env-admin"}
+	if len(adminAuths) != len(want) {
+		t.Fatalf("adminAuths = %v", adminAuths)
+	}
+	for i := range want {
+		if adminAuths[i] != want[i] {
+			t.Fatalf("adminAuths = %v, want %v", adminAuths, want)
+		}
+	}
+
+	// Explicit admin token with no URL override targets localhost default, never the saved room BaseURL.
+	t.Setenv("ATR_URL", "")
+	_, _, _ = runCLI(t, "", "status", "m9", "resolved", "--admin-token", "flag-admin", "--config-dir", dir, "--json")
+	if roomCalls != 0 {
+		t.Fatalf("saved room server contacted with explicit admin token: %d calls", roomCalls)
+	}
+	if len(adminAuths) != len(want) {
+		t.Fatalf("unexpected extra admin server call: %v", adminAuths)
+	}
+}
+
+func TestStatusExplicitAdminWithoutRoomConfigAndErrorNoFallback(t *testing.T) {
+	clearAtriumEnv(t)
+	dir := t.TempDir()
+	roomCalls := 0
+	roomSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		roomCalls++
+		respondJSON(w, http.StatusOK, model.Message{ID: "m9", Status: "resolved"})
+	}))
+	defer roomSrv.Close()
 	var mu sync.Mutex
 	var auths []string
 	fail := false
@@ -483,8 +558,20 @@ func TestStatusAdminWithoutRoomConfigAndErrorNoFallback(t *testing.T) {
 		respondJSON(w, http.StatusOK, model.Message{ID: "m9", Status: "resolved"})
 	}))
 	defer srv.Close()
+	if err := os.WriteFile(filepath.Join(dir, "admin-token"), []byte("file-admin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
-	code, out, errOut := runCLI(t, "", "status", "m9", "resolved", "--config-dir", dir, "--url", srv.URL, "--json")
+	// Local admin-token file alone is not explicit admin mode; no room config fails before HTTP.
+	code, _, errOut := runCLI(t, "", "status", "m9", "resolved", "--config-dir", dir, "--url", srv.URL, "--json")
+	if code == 0 {
+		t.Fatal("status without room or explicit admin token must fail")
+	}
+	if len(auths) != 0 {
+		t.Fatalf("server called with implicit file admin token: %v", auths)
+	}
+
+	code, out, errOut := runCLI(t, "", "status", "m9", "resolved", "--config-dir", dir, "--admin-token", "flag-admin", "--url", srv.URL, "--json")
 	if code != 0 {
 		t.Fatalf("admin status without room exit=%d stderr=%s", code, errOut)
 	}
@@ -493,8 +580,9 @@ func TestStatusAdminWithoutRoomConfigAndErrorNoFallback(t *testing.T) {
 		t.Fatalf("stdout=%q err=%v", out, err)
 	}
 
+	saveTestRoom(t, dir, roomSrv.URL, "ptoken-1")
 	fail = true
-	code, _, errOut = runCLI(t, "", "status", "m9", "resolved", "--config-dir", dir, "--url", srv.URL, "--json")
+	code, _, errOut = runCLI(t, "", "status", "m9", "resolved", "--config-dir", dir, "--admin-token", "flag-admin", "--url", srv.URL, "--json")
 	if code == 0 {
 		t.Fatal("admin status failure must fail")
 	}
@@ -502,8 +590,11 @@ func TestStatusAdminWithoutRoomConfigAndErrorNoFallback(t *testing.T) {
 	if err := json.Unmarshal([]byte(errOut), &me); err != nil || me.Code != "status_forbidden" {
 		t.Fatalf("stderr=%q err=%v", errOut, err)
 	}
-	if len(auths) != 2 || auths[0] != "Bearer file-admin" || auths[1] != "Bearer file-admin" {
+	if len(auths) != 2 || auths[0] != "Bearer flag-admin" || auths[1] != "Bearer flag-admin" {
 		t.Fatalf("auths = %v", auths)
+	}
+	if roomCalls != 0 {
+		t.Fatalf("fell back to participant room server: %d calls", roomCalls)
 	}
 }
 
@@ -835,16 +926,77 @@ func TestAdminBaseURLAndTokenResolution(t *testing.T) {
 		t.Fatalf("auth=%q path=%q", gotAuth, gotPath)
 	}
 
-	// Base URL fallback from first room config, admin token from env.
-	t.Setenv("ATR_URL", "")
+	// ATR_ADMIN_TOKEN overrides the file token while targeting ATR_URL.
 	t.Setenv("ATR_ADMIN_TOKEN", "env-token")
-	saveTestRoom(t, dir, srv.URL, "ptoken-1")
 	code, _, errOut = runCLI(t, "", "admin", "token", "list", "--config-dir", dir, "--json")
 	if code != 0 {
 		t.Fatalf("exit=%d stderr=%s", code, errOut)
 	}
 	if gotAuth != "Bearer env-token" {
 		t.Fatalf("auth=%q", gotAuth)
+	}
+
+	// --url beats ATR_URL.
+	t.Setenv("ATR_URL", "http://127.0.0.1:1")
+	code, _, errOut = runCLI(t, "", "admin", "token", "list", "--config-dir", dir, "--url", srv.URL, "--json")
+	if code != 0 {
+		t.Fatalf("flag url exit=%d stderr=%s", code, errOut)
+	}
+	if gotAuth != "Bearer env-token" || gotPath != "/api/v1/admin/tokens" {
+		t.Fatalf("auth=%q path=%q", gotAuth, gotPath)
+	}
+}
+
+func TestAdminTokenNewIgnoresSavedRoomBaseURL(t *testing.T) {
+	clearAtriumEnv(t)
+	dir := t.TempDir()
+	roomCalls := 0
+	roomSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		roomCalls++
+		respondJSON(w, http.StatusOK, model.IssuedToken{TokenInfo: model.TokenInfo{ID: "wrong"}})
+	}))
+	defer roomSrv.Close()
+	saveTestRoom(t, dir, roomSrv.URL, "ptoken-1")
+	if err := os.WriteFile(filepath.Join(dir, "admin-token"), []byte("file-admin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default admin target is localhost, never the saved room BaseURL.
+	_, _, _ = runCLI(t, "", "admin", "token", "new", "--kind", "invite", "--config-dir", dir, "--json")
+	if roomCalls != 0 {
+		t.Fatalf("saved room server contacted by admin command: %d calls", roomCalls)
+	}
+
+	var mu sync.Mutex
+	var auths []string
+	adminSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		auths = append(auths, r.Header.Get("Authorization"))
+		mu.Unlock()
+		var req model.CreateTokenRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		respondJSON(w, http.StatusOK, model.IssuedToken{
+			TokenInfo: model.TokenInfo{ID: "tok-1", Kind: req.Kind, UsesLeft: req.Uses},
+			Secret:    "secret",
+		})
+	}))
+	defer adminSrv.Close()
+
+	t.Setenv("ATR_URL", adminSrv.URL)
+	code, _, errOut := runCLI(t, "", "admin", "token", "new", "--kind", "invite", "--config-dir", dir, "--json")
+	if code != 0 {
+		t.Fatalf("ATR_URL admin exit=%d stderr=%s", code, errOut)
+	}
+	t.Setenv("ATR_URL", "http://127.0.0.1:1")
+	code, _, errOut = runCLI(t, "", "admin", "token", "new", "--kind", "invite", "--url", adminSrv.URL, "--config-dir", dir, "--json")
+	if code != 0 {
+		t.Fatalf("--url admin exit=%d stderr=%s", code, errOut)
+	}
+	if len(auths) != 2 || auths[0] != "Bearer file-admin" || auths[1] != "Bearer file-admin" {
+		t.Fatalf("auths = %v", auths)
+	}
+	if roomCalls != 0 {
+		t.Fatalf("saved room server contacted by admin command: %d calls", roomCalls)
 	}
 }
 
