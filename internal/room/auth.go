@@ -58,6 +58,8 @@ func (s *Service) ExchangeToken(ctx context.Context, token, name string) (model.
 	}
 
 	hash := security.HashToken(token)
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
 	info, err := s.st.TokenByHash(ctx, hash)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -75,12 +77,7 @@ func (s *Service) ExchangeToken(ctx context.Context, token, name string) (model.
 	if name == "" {
 		return model.SessionAuth{}, model.E(model.CodeBadRequest, "name is required")
 	}
-	if _, err := s.st.GetHumanByName(ctx, name, time.Time{}); err == nil {
-		return model.SessionAuth{}, model.E(model.CodeNameTaken, "name already taken")
-	} else if !errors.Is(err, store.ErrNotFound) {
-		return model.SessionAuth{}, err
-	}
-	if err := s.checkParticipantNameFree(ctx, name); err != nil {
+	if err := s.checkNameFree(ctx, name); err != nil {
 		return model.SessionAuth{}, err
 	}
 
@@ -92,6 +89,7 @@ func (s *Service) ExchangeToken(ctx context.Context, token, name string) (model.
 		return model.SessionAuth{}, nameTakenError(err)
 	}
 	_ = s.audit(ctx, model.Actor{Kind: model.ActorSystem, HumanName: human.Name}, "invite_claim", info.ID, human.ID)
+	s.publish(model.Event{Type: "humans"})
 	return s.createSession(ctx, human, model.SessionObsrv)
 }
 
@@ -204,6 +202,8 @@ func (s *Service) Join(ctx context.Context, req model.JoinRequest) (model.JoinRe
 		return model.JoinResponse{}, model.E(model.CodeInvalidToken, "invalid token")
 	}
 	hash := security.HashToken(req.Token)
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
 	info, err := s.st.TokenByHash(ctx, hash)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -232,13 +232,9 @@ func (s *Service) Join(ctx context.Context, req model.JoinRequest) (model.JoinRe
 		}
 		return model.JoinResponse{}, err
 	}
-	// Pre-check both name namespaces so a taken name never consumes the token.
-	if _, err := s.st.GetHumanByName(ctx, name, time.Time{}); err == nil {
-		return model.JoinResponse{}, model.E(model.CodeNameTaken, "name already taken")
-	} else if !errors.Is(err, store.ErrNotFound) {
-		return model.JoinResponse{}, err
-	}
-	if err := s.checkParticipantNameFree(ctx, name); err != nil {
+	// Pre-check both name namespaces (including revoked participants and the
+	// reserved "all" name) so a taken name never consumes the token.
+	if err := s.checkNameFree(ctx, name); err != nil {
 		return model.JoinResponse{}, err
 	}
 
@@ -257,9 +253,11 @@ func (s *Service) Join(ctx context.Context, req model.JoinRequest) (model.JoinRe
 	if err != nil {
 		return model.JoinResponse{}, err
 	}
+	s.registerParticipant(participant)
 	actor := model.Actor{Kind: model.ActorSystem, HumanName: participant.Name}
 	_ = s.audit(ctx, actor, "join", participant.Name, "owner="+ownerHuman.Name)
 	s.publish(model.Event{Type: "participants"})
+	s.publish(model.Event{Type: "humans"})
 	return model.JoinResponse{
 		RoomID:           room.ID,
 		ParticipantID:    participant.ID,
@@ -269,18 +267,15 @@ func (s *Service) Join(ctx context.Context, req model.JoinRequest) (model.JoinRe
 	}, nil
 }
 
-// checkParticipantNameFree rejects names already held by an active participant.
-// Revoked participant names still occupy the unique index and are caught by
-// CreateParticipant's ErrNameTaken after token consumption.
-func (s *Service) checkParticipantNameFree(ctx context.Context, name string) error {
-	participants, err := s.st.Participants(ctx, time.Time{})
+// checkNameFree rejects reserved names and names held by any human or
+// participant (including revoked participants), matching store uniqueness.
+func (s *Service) checkNameFree(ctx context.Context, name string) error {
+	taken, err := s.st.NameTaken(ctx, name)
 	if err != nil {
 		return err
 	}
-	for _, p := range participants {
-		if strings.EqualFold(p.Name, name) {
-			return model.E(model.CodeNameTaken, "name already taken")
-		}
+	if taken {
+		return model.E(model.CodeNameTaken, "name already taken")
 	}
 	return nil
 }
@@ -306,6 +301,7 @@ func (s *Service) Leave(ctx context.Context, actor model.Actor) error {
 	s.hub.CloseParticipant(participant.ID)
 	_ = s.audit(ctx, actor, "leave", participant.Name, "")
 	s.publish(model.Event{Type: "participants"})
+	s.publish(model.Event{Type: "humans"})
 	return nil
 }
 
@@ -321,10 +317,12 @@ func (s *Service) CreateToken(ctx context.Context, actor model.Actor, req model.
 	if req.Kind == model.TokenKindAgent && owner == "" {
 		return model.IssuedToken{}, model.E(model.CodeBadRequest, "owner is required for agent tokens")
 	}
+	uses := req.Uses
 	if req.Kind == model.TokenKindInvite {
 		owner = ""
+		// Human invite tokens are always single-use regardless of req.Uses.
+		uses = 1
 	}
-	uses := req.Uses
 	if uses == 0 {
 		uses = 1
 	}
@@ -369,6 +367,9 @@ func (s *Service) RotateToken(ctx context.Context, actor model.Actor, tokenID st
 		return model.IssuedToken{}, err
 	}
 	uses := old.UsesLeft
+	if old.Kind == model.TokenKindInvite {
+		uses = 1
+	}
 	if uses <= 0 {
 		uses = 1
 	}

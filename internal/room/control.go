@@ -3,6 +3,7 @@ package room
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -135,6 +136,7 @@ func (s *Service) Kick(ctx context.Context, actor model.Actor, participantID str
 	s.hub.CloseParticipant(p.ID)
 	_ = s.audit(ctx, actor, "kick", p.Name, "")
 	s.publish(model.Event{Type: "participants"})
+	s.publish(model.Event{Type: "humans"})
 	return nil
 }
 
@@ -200,19 +202,9 @@ func (s *Service) ResumeThread(ctx context.Context, actor model.Actor, threadID 
 		}
 		return err
 	}
-	s.threadMu.Lock()
-	s.threadResumedAt[th.ID] = time.Now().UTC()
-	s.threadMu.Unlock()
 	_ = s.audit(ctx, actor, "resume_thread", th.ID, "")
 	s.publish(model.Event{Type: "thread", Thread: &th})
 	return nil
-}
-
-func (s *Service) threadResumed(threadID string) (time.Time, bool) {
-	s.threadMu.Lock()
-	defer s.threadMu.Unlock()
-	t, ok := s.threadResumedAt[threadID]
-	return t, ok
 }
 
 func (s *Service) findParticipant(ctx context.Context, ref string) (model.Participant, error) {
@@ -363,6 +355,7 @@ func (s *Service) Nudge(ctx context.Context, actor model.Actor, req model.NudgeR
 	if !created {
 		return inserted, nil
 	}
+	s.recordFollow(inserted)
 	_ = s.audit(ctx, actor, "nudge", target.Name, "thread="+inserted.ThreadID)
 	s.publish(model.Event{Type: "message", Seq: inserted.Seq, Message: &inserted})
 	return inserted, nil
@@ -372,9 +365,7 @@ func (s *Service) Nudge(ctx context.Context, actor model.Actor, req model.NudgeR
 // thread when another reply would exceed cfg.ThreadReplyLimit.
 func (s *Service) checkReplyLimit(ctx context.Context, threadID string, now time.Time) error {
 	since := now.Add(-s.cfg.ThreadReplyWindow)
-	if resumedAt, ok := s.threadResumed(threadID); ok && resumedAt.After(since) {
-		since = resumedAt
-	}
+	// CountRepliesSince enforces the persisted thread resume baseline.
 	count, err := s.st.CountRepliesSince(ctx, threadID, since)
 	if err != nil {
 		return err
@@ -538,7 +529,8 @@ func (s *Service) PostMessage(ctx context.Context, actor model.Actor, req model.
 	if isReply {
 		action = "reply"
 	}
-	_ = s.audit(ctx, actor, action, to, req.Type+" thread="+msg.ThreadID)
+	s.recordFollow(msg)
+	_ = s.audit(ctx, actor, action, to, fmt.Sprintf("%s thread=%s msg=%s seq=%d", req.Type, msg.ThreadID, msg.ID, msg.Seq))
 	s.publish(model.Event{Type: "message", Seq: msg.Seq, Message: &msg})
 	return msg, nil
 }
@@ -611,12 +603,34 @@ func (s *Service) resolveReplyTo(ctx context.Context, threadID, explicit, self s
 	return "all", nil
 }
 
+// authenticatedActor reports whether the actor kind may read room history.
+func authenticatedActor(actor model.Actor) bool {
+	return actor.Kind == model.ActorParticipant || actor.Kind == model.ActorSession || actor.Kind == model.ActorAdminToken
+}
+
 // ListMessages returns messages matching filter to any authenticated actor.
 func (s *Service) ListMessages(ctx context.Context, actor model.Actor, filter model.ListMessagesFilter) ([]model.Message, error) {
-	if actor.Kind != model.ActorParticipant && actor.Kind != model.ActorSession && actor.Kind != model.ActorAdminToken {
+	if !authenticatedActor(actor) {
 		return nil, model.E(model.CodeForbidden, "authentication required")
 	}
 	return s.st.ListMessages(ctx, filter)
+}
+
+// GetMessage returns a single message by ID to any authenticated actor. It is
+// a concrete Service method (not part of model.Service) used by the HTTP layer
+// for single-row attachment lookups.
+func (s *Service) GetMessage(ctx context.Context, actor model.Actor, id string) (model.Message, error) {
+	if !authenticatedActor(actor) {
+		return model.Message{}, model.E(model.CodeForbidden, "authentication required")
+	}
+	msg, err := s.st.MessageByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return model.Message{}, model.E(model.CodeNotFound, "message not found")
+		}
+		return model.Message{}, err
+	}
+	return msg, nil
 }
 
 // Wait long-polls for messages addressed to the participant or replies in
@@ -804,12 +818,38 @@ func (s *Service) AuditLog(ctx context.Context, actor model.Actor) ([]model.Audi
 	return s.st.AuditLog(ctx)
 }
 
-// Metrics returns basic counters to admin actors.
+// Metrics returns basic counters to admin actors. ActiveParticipants overlays
+// SSE-connected participants so a stream counts active even if its last REST
+// request is older than the online window.
 func (s *Service) Metrics(ctx context.Context, actor model.Actor) (model.Metrics, error) {
 	if err := requireAdmin(actor); err != nil {
 		return model.Metrics{}, err
 	}
-	return s.st.Metrics(ctx, s.onlineSince())
+	since := s.onlineSince()
+	m, err := s.st.Metrics(ctx, since)
+	if err != nil {
+		return model.Metrics{}, err
+	}
+	participants, err := s.st.Participants(ctx, since)
+	if err != nil {
+		return model.Metrics{}, err
+	}
+	hubActive := map[string]struct{}{}
+	for _, id := range s.hub.ActiveParticipants() {
+		hubActive[id] = struct{}{}
+	}
+	active := 0
+	for _, p := range participants {
+		if p.Online {
+			active++
+			continue
+		}
+		if _, ok := hubActive[p.ID]; ok {
+			active++
+		}
+	}
+	m.ActiveParticipants = active
+	return m, nil
 }
 
 // ExportMarkdown renders the full room transcript. Callers enforce admin auth.
@@ -854,21 +894,17 @@ func (s *Service) Subscribe(ctx context.Context, actor model.Actor) (<-chan mode
 			return nil, err
 		}
 		name := p.Name
+		participantID := p.ID
+		// Match runs on the hub goroutine and must stay pure in-memory: direct
+		// address checks plus the Service follow cache, never store queries.
 		info.Match = func(ev model.Event) bool {
 			if ev.Type == "message" && ev.Message != nil {
 				m := ev.Message
 				if strings.EqualFold(m.To, name) || strings.EqualFold(m.To, "all") || strings.EqualFold(m.From, name) {
 					return true
 				}
-				if m.ThreadID != "" && m.ID != m.ThreadID {
-					msgs, err := s.st.ListMessages(context.Background(), model.ListMessagesFilter{ThreadID: m.ThreadID})
-					if err == nil {
-						for _, tm := range msgs {
-							if strings.EqualFold(tm.From, name) || strings.EqualFold(tm.To, name) {
-								return true
-							}
-						}
-					}
+				if m.ThreadID != "" && m.ID != m.ThreadID && s.isFollowing(participantID, m.ThreadID) {
+					return true
 				}
 				return false
 			}

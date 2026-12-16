@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -592,8 +593,13 @@ func TestOpenConfiguresPragmasAndMigrations(t *testing.T) {
 	if stats := st.db.Stats(); stats.MaxOpenConnections != 1 {
 		t.Fatalf("MaxOpenConnections = %d, want 1", stats.MaxOpenConnections)
 	}
+	var count int
+	mustNoErr(t, st.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count), "schema_migrations count")
+	if count != 2 {
+		t.Fatalf("migration count = %d, want 2", count)
+	}
 	var version string
-	mustNoErr(t, st.db.QueryRow(`SELECT version FROM schema_migrations LIMIT 1`).Scan(&version), "schema_migrations")
+	mustNoErr(t, st.db.QueryRow(`SELECT version FROM schema_migrations ORDER BY version LIMIT 1`).Scan(&version), "schema_migrations")
 	if version != "0001_init.sql" {
 		t.Fatalf("migration version = %q", version)
 	}
@@ -694,5 +700,168 @@ func TestMessageSeqPersistsAcrossRestart(t *testing.T) {
 	mustNoErr(t, err, "insert b restart")
 	if !created || next.Seq != 2 {
 		t.Fatalf("next seq = %+v created=%v", next, created)
+	}
+}
+
+func TestListMessagesDescOrderWithFiltersSinceAndLimit(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTest(t)
+	_, err := st.EnsureRoom(ctx, "host")
+	mustNoErr(t, err, "EnsureRoom")
+	t0 := time.Now().UTC()
+	for i := 1; i <= 4; i++ {
+		threadID := ""
+		if i == 2 || i == 3 {
+			threadID = "desc-1"
+		}
+		_, _, err := st.InsertMessage(ctx, MessageInput{
+			ID: fmt.Sprintf("desc-%d", i), ThreadID: threadID, From: "a", To: "all",
+			Type: model.MessageTypeChat, Body: "m", CreatedAt: t0.Add(time.Duration(i) * time.Second),
+		})
+		mustNoErr(t, err, fmt.Sprintf("InsertMessage %d", i))
+	}
+	desc, err := st.ListMessages(ctx, model.ListMessagesFilter{Desc: true})
+	mustNoErr(t, err, "ListMessages desc")
+	assertSeqOrder(t, desc, []int64{4, 3, 2, 1})
+	descSince, err := st.ListMessages(ctx, model.ListMessagesFilter{Desc: true, Since: 2})
+	mustNoErr(t, err, "ListMessages desc since")
+	assertSeqOrder(t, descSince, []int64{4, 3})
+	descLimit, err := st.ListMessages(ctx, model.ListMessagesFilter{Desc: true, Limit: 2})
+	mustNoErr(t, err, "ListMessages desc limit")
+	assertSeqOrder(t, descLimit, []int64{4, 3})
+	descThread, err := st.ListMessages(ctx, model.ListMessagesFilter{Desc: true, ThreadID: "desc-1"})
+	mustNoErr(t, err, "ListMessages desc thread")
+	assertSeqOrder(t, descThread, []int64{3, 2, 1})
+	asc, err := st.ListMessages(ctx, model.ListMessagesFilter{Limit: 2})
+	mustNoErr(t, err, "ListMessages asc default")
+	assertSeqOrder(t, asc, []int64{1, 2})
+}
+
+func TestNameTakenIncludesRevokedAndReservesAll(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTest(t)
+	_, err := st.EnsureRoom(ctx, "host")
+	mustNoErr(t, err, "EnsureRoom")
+	_, err = st.UpsertHostHuman(ctx, "host")
+	mustNoErr(t, err, "UpsertHostHuman")
+	alice, err := st.CreateHuman(ctx, "Alice", model.RoleObserver)
+	mustNoErr(t, err, "CreateHuman")
+	agent, err := st.CreateParticipant(ctx, "Agent-A", alice.ID, "tok-a")
+	mustNoErr(t, err, "CreateParticipant")
+	mustNoErr(t, st.RevokeParticipant(ctx, agent.ID), "RevokeParticipant")
+
+	for _, name := range []string{"alice", "HOST", "agent-a", "AGENT-A", "all", "ALL", " all "} {
+		taken, err := st.NameTaken(ctx, name)
+		mustNoErr(t, err, "NameTaken "+name)
+		if !taken {
+			t.Fatalf("NameTaken(%q) = false, want true", name)
+		}
+	}
+	taken, err := st.NameTaken(ctx, "nobody")
+	mustNoErr(t, err, "NameTaken nobody")
+	if taken {
+		t.Fatal("NameTaken(nobody) = true")
+	}
+	if _, err := st.CreateHuman(ctx, "all", model.RoleObserver); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("CreateHuman all err = %v", err)
+	}
+	if _, err := st.CreateParticipant(ctx, "ALL", alice.ID, "tok-all"); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("CreateParticipant all err = %v", err)
+	}
+	if _, err := st.UpsertHostHuman(ctx, "ALl"); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("UpsertHostHuman all err = %v", err)
+	}
+}
+
+func TestResumeThreadBaselinePersistsAcrossRestart(t *testing.T) {
+	ctx := context.Background()
+	st, path := openTest(t)
+	_, err := st.EnsureRoom(ctx, "host")
+	mustNoErr(t, err, "EnsureRoom")
+	t0 := time.Now().UTC()
+	_, _, err = st.InsertMessage(ctx, MessageInput{
+		ID: "rb-root", From: "a", To: "b", Type: model.MessageTypeQuestion, Body: "root",
+		CreatedAt: t0.Add(-2 * time.Minute),
+	})
+	mustNoErr(t, err, "InsertMessage root")
+	_, _, err = st.InsertMessage(ctx, MessageInput{
+		ID: "rb-old", ThreadID: "rb-root", From: "b", To: "a", Type: model.MessageTypeAnswer, Body: "old",
+		CreatedAt: t0.Add(-time.Minute),
+	})
+	mustNoErr(t, err, "InsertMessage old reply")
+	count, err := st.CountRepliesSince(ctx, "rb-root", t0.Add(-time.Hour))
+	mustNoErr(t, err, "CountRepliesSince before resume")
+	if count != 1 {
+		t.Fatalf("replies before resume = %d, want 1", count)
+	}
+	if _, err := st.PauseThread(ctx, "rb-root"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ResumeThread(ctx, "rb-root"); err != nil {
+		t.Fatal(err)
+	}
+	count, err = st.CountRepliesSince(ctx, "rb-root", t0.Add(-time.Hour))
+	mustNoErr(t, err, "CountRepliesSince after resume")
+	if count != 0 {
+		t.Fatalf("replies after resume = %d, want 0 (old replies excluded by baseline)", count)
+	}
+	_, _, err = st.InsertMessage(ctx, MessageInput{
+		ID: "rb-new", ThreadID: "rb-root", From: "b", To: "a", Type: model.MessageTypeAnswer, Body: "new",
+		CreatedAt: time.Now().Add(time.Second),
+	})
+	mustNoErr(t, err, "InsertMessage new reply")
+	count, err = st.CountRepliesSince(ctx, "rb-root", t0.Add(-time.Hour))
+	mustNoErr(t, err, "CountRepliesSince new reply")
+	if count != 1 {
+		t.Fatalf("replies after new reply = %d, want 1", count)
+	}
+
+	mustNoErr(t, st.Close(), "Close")
+	st, err = Open(path)
+	mustNoErr(t, err, "Open restart")
+	t.Cleanup(func() { _ = st.Close() })
+	count, err = st.CountRepliesSince(ctx, "rb-root", t0.Add(-time.Hour))
+	mustNoErr(t, err, "CountRepliesSince after restart")
+	if count != 1 {
+		t.Fatalf("replies after restart = %d, want 1 (baseline persisted)", count)
+	}
+}
+
+func TestUpsertHostHumanUpdatesRoomHostName(t *testing.T) {
+	ctx := context.Background()
+	st, path := openTest(t)
+	room, err := st.EnsureRoom(ctx, "host")
+	mustNoErr(t, err, "EnsureRoom")
+	if _, err := st.UpsertHostHuman(ctx, "host"); err != nil {
+		t.Fatal(err)
+	}
+	renamed, err := st.UpsertHostHuman(ctx, "newhost")
+	mustNoErr(t, err, "UpsertHostHuman rename")
+	if renamed.Name != "newhost" || renamed.Role != model.RoleHost {
+		t.Fatalf("renamed host = %+v", renamed)
+	}
+	got, err := st.Room(ctx)
+	mustNoErr(t, err, "Room")
+	if got.ID != room.ID || got.HostName != "newhost" {
+		t.Fatalf("room after host rename = %+v, want host_name newhost", got)
+	}
+	again, err := st.EnsureRoom(ctx, "newhost")
+	mustNoErr(t, err, "EnsureRoom newhost")
+	if again.ID != room.ID || again.HostName != "newhost" {
+		t.Fatalf("EnsureRoom newhost = %+v", again)
+	}
+	mustNoErr(t, st.Close(), "Close")
+	st, err = Open(path)
+	mustNoErr(t, err, "Open restart")
+	t.Cleanup(func() { _ = st.Close() })
+	got, err = st.Room(ctx)
+	mustNoErr(t, err, "Room restart")
+	if got.HostName != "newhost" {
+		t.Fatalf("room host_name after restart = %q", got.HostName)
+	}
+	ensured, err := st.EnsureRoom(ctx, "changed")
+	mustNoErr(t, err, "EnsureRoom changed")
+	if ensured.HostName != "changed" {
+		t.Fatalf("EnsureRoom changed host_name = %q", ensured.HostName)
 	}
 }

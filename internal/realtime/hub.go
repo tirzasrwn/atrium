@@ -36,6 +36,7 @@ const (
 	cmdCloseHuman
 	cmdHasParticipant
 	cmdHasHuman
+	cmdActiveParticipants
 	cmdCount
 )
 
@@ -193,6 +194,24 @@ func (h *Hub) HasParticipant(participantID string) bool {
 	}
 }
 
+// ActiveParticipants returns the distinct participant IDs with at least one
+// active subscriber stream.
+func (h *Hub) ActiveParticipants() []string {
+	reply := make(chan any, 1)
+	select {
+	case h.cmd <- command{kind: cmdActiveParticipants, reply: reply}:
+	case <-h.done:
+		return nil
+	}
+	select {
+	case v := <-reply:
+		ids, _ := v.([]string)
+		return ids
+	case <-h.done:
+		return nil
+	}
+}
+
 // HasHuman reports whether an active UI stream exists for humanID.
 func (h *Hub) HasHuman(humanID string) bool {
 	reply := make(chan any, 1)
@@ -287,6 +306,20 @@ func (h *Hub) run() {
 					}
 				}
 				c.reply <- found
+			case cmdActiveParticipants:
+				seen := map[string]struct{}{}
+				ids := []string{}
+				for _, s := range subs {
+					if s.info.ParticipantID == "" {
+						continue
+					}
+					if _, ok := seen[s.info.ParticipantID]; ok {
+						continue
+					}
+					seen[s.info.ParticipantID] = struct{}{}
+					ids = append(ids, s.info.ParticipantID)
+				}
+				c.reply <- ids
 			case cmdCount:
 				c.reply <- len(subs)
 			}
