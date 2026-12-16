@@ -110,13 +110,13 @@ func TestMessagesDescAndFilters(t *testing.T) {
 	h := newHandler(testConfig(), f)
 
 	req := httptest.NewRequest(http.MethodGet,
-		"/api/v1/messages?order=desc&from=qa&to=dev&type=chat&thread_id=t1&since=5&limit=20", nil)
+		"/api/v1/messages?order=desc&from=qa&to=dev&type=chat&thread_id=t1&since=5&before=42&limit=20", nil)
 	addSession(req, "sess-obs")
 	rec := serve(h, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("messages status = %d body=%s", rec.Code, rec.Body.String())
 	}
-	want := model.ListMessagesFilter{ThreadID: "t1", From: "qa", To: "dev", Type: "chat", Since: 5, Limit: 20, Desc: true}
+	want := model.ListMessagesFilter{ThreadID: "t1", From: "qa", To: "dev", Type: "chat", Since: 5, Before: 42, Limit: 20, Desc: true}
 	if f.listFilter != want {
 		t.Fatalf("filter = %+v want %+v", f.listFilter, want)
 	}
@@ -128,6 +128,18 @@ func TestMessagesDescAndFilters(t *testing.T) {
 	serve(h2, req)
 	if !f2.listFilter.Desc {
 		t.Fatalf("desc=1 did not set Desc")
+	}
+
+	for _, raw := range []string{"0", "-5", "abc"} {
+		f3 := newFake()
+		h3 := newHandler(testConfig(), f3)
+		req = httptest.NewRequest(http.MethodGet, "/api/v1/messages?before="+raw, nil)
+		addSession(req, "sess-obs")
+		rec = serve(h3, req)
+		wantError(t, rec, http.StatusBadRequest, model.CodeBadRequest)
+		if f3.listCalled {
+			t.Fatalf("invalid before=%q still called ListMessages", raw)
+		}
 	}
 }
 
@@ -196,16 +208,21 @@ func TestCookieSecureLocalHTTPOverHTTPSBase(t *testing.T) {
 	cfg := testConfig()
 
 	cases := []struct {
-		name   string
-		base   string
-		host   string
-		secure bool
+		name      string
+		base      string
+		host      string
+		remote    string
+		forwarded bool
+		secure    bool
 	}{
-		{"https base localhost", "https://tunnel.example", "127.0.0.1:8787", false},
-		{"https base localhost name", "https://tunnel.example", "localhost:8787", false},
-		{"https base ipv6", "https://tunnel.example", "[::1]:8787", false},
-		{"https base public", "https://tunnel.example", "public.example", true},
-		{"http base", "http://tunnel.example", "public.example", false},
+		{"https base localhost loopback", "https://tunnel.example", "127.0.0.1:8787", "127.0.0.1:5555", false, false},
+		{"https base localhost name loopback", "https://tunnel.example", "localhost:8787", "127.0.0.1:5555", false, false},
+		{"https base ipv6 loopback", "https://tunnel.example", "[::1]:8787", "[::1]:5555", false, false},
+		{"https base loopback host forwarded", "https://tunnel.example", "127.0.0.1:8787", "127.0.0.1:5555", true, true},
+		{"https base public", "https://tunnel.example", "public.example", "203.0.113.1:1234", false, true},
+		{"https base public host direct loopback", "https://tunnel.example", "public.example", "127.0.0.1:5555", false, false},
+		{"http base forwarded", "http://tunnel.example", "127.0.0.1:8787", "127.0.0.1:5555", true, false},
+		{"http base public", "http://tunnel.example", "public.example", "203.0.113.1:1234", false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -213,6 +230,10 @@ func TestCookieSecureLocalHTTPOverHTTPSBase(t *testing.T) {
 			h := newHandler(cfg, f)
 			req := httptest.NewRequest(http.MethodPost, "/auth/exchange", strings.NewReader(`{"token":"invite-token","name":"alice"}`))
 			req.Host = tc.host
+			req.RemoteAddr = tc.remote
+			if tc.forwarded {
+				req.Header.Set("X-Forwarded-For", "203.0.113.1")
+			}
 			rec := serve(h, req)
 			if rec.Code != http.StatusOK {
 				t.Fatalf("exchange = %d %s", rec.Code, rec.Body.String())
@@ -295,6 +316,9 @@ func TestUIStaticAssertions(t *testing.T) {
 		`$("admin-tools-section").hidden = !admin`,
 		`params.set("order", "desc")`,
 		`params.set("limit", "200")`,
+		`params.set("before", String(before))`,
+		`$("load-older-btn")`,
+		`loadOlderMessages`,
 		`setInterval(refreshPresence, 5000)`,
 		`visibilitychange`,
 		`clearHash()`,
@@ -311,6 +335,7 @@ func TestUIStaticAssertions(t *testing.T) {
 	for _, needle := range []string{
 		`id="filter-form"`, `id="filter-from"`, `id="filter-to"`, `id="filter-type"`, `id="filter-thread"`,
 		`id="filter-apply"`, `id="filter-clear"`,
+		`id="load-older-btn"`, `Load older messages`,
 	} {
 		if !strings.Contains(html, needle) {
 			t.Fatalf("index.html missing %q", needle)

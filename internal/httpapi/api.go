@@ -3,7 +3,6 @@ package httpapi
 import (
 	"context"
 	"io"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -45,16 +44,7 @@ func (s *Server) cookieSecure(r *http.Request) bool {
 	if !strings.HasPrefix(strings.ToLower(s.baseURL()), "https://") {
 		return false
 	}
-	if r != nil && r.TLS == nil {
-		host := r.Host
-		if h, _, err := net.SplitHostPort(host); err == nil {
-			host = h
-		}
-		if isLoopbackHost(host) {
-			return false
-		}
-	}
-	return true
+	return !isLocalRequest(r)
 }
 
 func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
@@ -141,6 +131,14 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		filter.Since = v
+	}
+	if raw := q.Get("before"); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v <= 0 {
+			writeError(w, model.E(model.CodeBadRequest, "invalid before"))
+			return
+		}
+		filter.Before = v
 	}
 	if strings.EqualFold(q.Get("order"), "desc") || q.Get("desc") == "1" || strings.EqualFold(q.Get("desc"), "true") {
 		filter.Desc = true
