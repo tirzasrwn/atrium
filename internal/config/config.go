@@ -237,18 +237,10 @@ func ResolveBaseURLWithFallback(flag, fallback string) string {
 	return DefaultBaseURL
 }
 
-// ResolveBaseURL resolves flag > env ATR_URL > first room config > localhost default.
-func ResolveBaseURL(flag, configDir string) string {
-	fallback := ""
-	if rooms, err := ListRooms(configDir); err == nil {
-		for _, r := range rooms {
-			if u := normalizeBaseURL(r.BaseURL); u != "" {
-				fallback = u
-				break
-			}
-		}
-	}
-	return ResolveBaseURLWithFallback(flag, fallback)
+// ResolveAdminBaseURL resolves flag > env ATR_URL > localhost default.
+// Admin commands never inherit a saved room config's BaseURL.
+func ResolveAdminBaseURL(flag string) string {
+	return ResolveBaseURLWithFallback(flag, "")
 }
 
 func normalizeBaseURL(raw string) string {

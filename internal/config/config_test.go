@@ -189,24 +189,21 @@ func TestResolveAdminToken(t *testing.T) {
 	}
 }
 
-func TestResolveBaseURL(t *testing.T) {
+func TestResolveAdminBaseURL(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("ATR_URL", "")
-
-	if got := ResolveBaseURL("", dir); got != "http://127.0.0.1:8787" {
-		t.Fatalf("default = %q", got)
-	}
 	if err := SaveRoom(dir, RoomConfig{RoomID: "r1", BaseURL: "https://room.example/"}); err != nil {
 		t.Fatal(err)
 	}
-	if got := ResolveBaseURL("", dir); got != "https://room.example" {
-		t.Fatalf("room fallback = %q", got)
+
+	if got := ResolveAdminBaseURL(""); got != DefaultBaseURL {
+		t.Fatalf("default = %q", got)
 	}
 	t.Setenv("ATR_URL", "http://env.example/")
-	if got := ResolveBaseURL("", dir); got != "http://env.example" {
+	if got := ResolveAdminBaseURL(""); got != "http://env.example" {
 		t.Fatalf("env = %q", got)
 	}
-	if got := ResolveBaseURL("http://flag.example/", dir); got != "http://flag.example" {
+	if got := ResolveAdminBaseURL("http://flag.example/"); got != "http://flag.example" {
 		t.Fatalf("flag = %q", got)
 	}
 }

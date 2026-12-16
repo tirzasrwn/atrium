@@ -631,14 +631,15 @@ func cmdStatus(opts *options, rest []string, stdout io.Writer) error {
 	default:
 		return badRequest("invalid status %q; want open, acknowledged, or resolved", state)
 	}
-	dir, err := config.ConfigDir(opts.values["config-dir"])
-	if err != nil {
-		return err
+	adminToken := strings.TrimSpace(opts.values["admin-token"])
+	if adminToken == "" {
+		adminToken = strings.TrimSpace(os.Getenv("ATR_ADMIN_TOKEN"))
 	}
 	var c *client.Client
-	if token, tokErr := config.ResolveAdminToken(opts.values["admin-token"], dir); tokErr == nil && token != "" {
-		c = client.New(config.ResolveBaseURL(opts.values["url"], dir), token)
+	if adminToken != "" {
+		c = client.New(config.ResolveAdminBaseURL(opts.values["url"]), adminToken)
 	} else {
+		var err error
 		c, _, _, err = roomClient(opts)
 		if err != nil {
 			return err
@@ -702,7 +703,7 @@ func adminClient(opts *options) (*client.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	base := config.ResolveBaseURL(opts.values["url"], dir)
+	base := config.ResolveAdminBaseURL(opts.values["url"])
 	return client.New(base, token), nil
 }
 
