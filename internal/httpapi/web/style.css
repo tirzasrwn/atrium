@@ -252,6 +252,7 @@ button.danger { color: var(--danger); }
 .filter-bar label { margin-top: 0; }
 .filter-actions { display: flex; gap: 6px; }
 .filter-actions button { margin-top: 0; }
+.load-older { margin-bottom: 8px; }
 @media (max-width: 760px) {
   .filter-bar { grid-template-columns: 1fr 1fr; }
 }

@@ -14,12 +14,17 @@
     messages: [],
     tokens: [],
     filters: { from: "", to: "", type: "", thread_id: "" },
+    oldestSeq: null,
+    hasMore: false,
     events: null
   };
+
+  const PAGE_SIZE = 200;
 
   let pendingToken = "";
   let refreshTimer = null;
   let refreshing = false;
+  let filterVersion = 0;
 
   function isAdmin() {
     return !!(state.session && state.session.role === "admin");
@@ -140,10 +145,11 @@
     renderNudgeThreads();
   }
 
-  function messagesQuery() {
+  function messagesQuery(before) {
     const params = new URLSearchParams();
     params.set("limit", "200");
     params.set("order", "desc");
+    if (before != null) params.set("before", String(before));
     const f = state.filters;
     ["from", "to", "type", "thread_id"].forEach(function (key) {
       const value = (f[key] || "").trim();
@@ -163,11 +169,83 @@
     el.textContent = parts.length ? "Filters: " + parts.join(" · ") : "";
   }
 
-  async function loadMessages() {
+  function mergeMessages(existing, incoming) {
+    const byId = new Map();
+    existing.forEach(function (msg) {
+      byId.set(msg.id, msg);
+    });
+    incoming.forEach(function (msg) {
+      byId.set(msg.id, msg);
+    });
+    return Array.from(byId.values()).sort(function (a, b) {
+      return (a.seq || 0) - (b.seq || 0);
+    });
+  }
+
+  function updateOldestSeq() {
+    let oldest = null;
+    for (const msg of state.messages) {
+      if (msg.seq == null) continue;
+      if (oldest === null || msg.seq < oldest) oldest = msg.seq;
+    }
+    state.oldestSeq = oldest;
+  }
+
+  function updateLoadOlderControl() {
+    const btn = $("load-older-btn");
+    if (!btn) return;
+    btn.hidden = !state.hasMore;
+    btn.disabled = !state.hasMore || state.oldestSeq == null;
+  }
+
+  async function loadLatestMessages(reset) {
+    const version = filterVersion;
     const data = await apiGet("/api/v1/messages?" + messagesQuery());
-    state.messages = data.messages || [];
+    if (version !== filterVersion) return;
+    const incoming = data.messages || [];
+    if (reset) {
+      state.messages = mergeMessages([], incoming);
+      state.hasMore = incoming.length === PAGE_SIZE;
+    } else {
+      const hadMessages = state.messages.length > 0;
+      state.messages = mergeMessages(state.messages, incoming);
+      if (!hadMessages) state.hasMore = incoming.length === PAGE_SIZE;
+    }
+    updateOldestSeq();
     renderFilterStatus();
     renderFeed();
+  }
+
+  async function loadMessages() {
+    return loadLatestMessages(false);
+  }
+
+  async function loadOlderMessages() {
+    if (!state.hasMore || state.oldestSeq == null) return;
+    const version = filterVersion;
+    const btn = $("load-older-btn");
+    if (btn) btn.disabled = true;
+    try {
+      const data = await apiGet("/api/v1/messages?" + messagesQuery(state.oldestSeq));
+      if (version !== filterVersion) return;
+      const incoming = data.messages || [];
+      state.messages = mergeMessages(state.messages, incoming);
+      state.hasMore = incoming.length === PAGE_SIZE;
+      updateOldestSeq();
+      renderFeed();
+    } finally {
+      if (version === filterVersion) updateLoadOlderControl();
+    }
+  }
+
+  async function reloadMessagesForFilters() {
+    filterVersion += 1;
+    state.messages = [];
+    state.oldestSeq = null;
+    state.hasMore = false;
+    renderFilterStatus();
+    renderFeed();
+    await loadLatestMessages(true);
   }
 
   async function loadTokens() {
@@ -330,6 +408,7 @@
   function renderFeed() {
     const feed = $("feed");
     feed.replaceChildren();
+    updateLoadOlderControl();
     const messages = state.messages.slice().sort(function (a, b) {
       return (a.seq || 0) - (b.seq || 0);
     });
@@ -638,7 +717,7 @@
     if (refreshing || document.hidden) return;
     refreshing = true;
     try {
-      await Promise.all([loadParticipants(), loadHumans(), loadThreads()]);
+      await Promise.all([loadParticipants(), loadHumans(), loadThreads(), loadMessages()]);
     } catch (_) {
       // Periodic refresh failures are transient; next tick retries.
     } finally {
@@ -722,7 +801,7 @@
         type: $("filter-type").value,
         thread_id: $("filter-thread").value.trim()
       };
-      runAction(loadMessages);
+      runAction(reloadMessagesForFilters);
     });
 
     $("filter-clear").addEventListener("click", function () {
@@ -731,7 +810,13 @@
       $("filter-type").value = "";
       $("filter-thread").value = "";
       state.filters = { from: "", to: "", type: "", thread_id: "" };
-      runAction(loadMessages);
+      runAction(reloadMessagesForFilters);
+    });
+
+    $("load-older-btn").addEventListener("click", function () {
+      loadOlderMessages().catch(function (err) {
+        showNotice(err && err.message ? err.message : String(err), true);
+      });
     });
 
     $("token-kind").addEventListener("change", updateTokenForm);
