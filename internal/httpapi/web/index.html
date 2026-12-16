@@ -8,11 +8,14 @@
 </head>
 <body data-page="{{.Page}}" data-room-id="{{.RoomID}}">
   <header class="topbar">
-    <div>
+    <div class="topbar-left">
       <h1>Atrium</h1>
-      <span class="muted" id="page-label"></span>
+      <span id="room-status-pill" class="pill" hidden></span>
+      <span id="connection" class="muted small" aria-live="polite"></span>
     </div>
-    <span class="muted" id="connection"></span>
+    <div class="topbar-right">
+      <span id="role-badge" class="badge role" hidden></span>
+    </div>
   </header>
 
   <main>
@@ -36,114 +39,171 @@
       <div id="room-banner" class="banner paused" hidden></div>
       <p id="notice" class="notice" hidden></p>
 
-      <section class="card" id="room-panel">
-        <div class="row">
-          <h2>Room</h2>
-          <span id="room-meta" class="muted"></span>
+      <nav id="view-tabs" class="tabs" aria-label="Views" hidden>
+        <button id="tab-monitor" class="tab" type="button" role="tab" aria-controls="monitor-view" aria-selected="true">Monitor</button>
+        <button id="tab-manage" class="tab" type="button" role="tab" aria-controls="manage-view" aria-selected="false" hidden>Manage</button>
+      </nav>
+
+      <div id="monitor-view">
+        <div class="layout">
+          <section class="card" id="feed-section">
+            <div class="row section-head">
+              <div>
+                <h2>Conversation</h2>
+                <span class="muted" id="feed-count"></span>
+              </div>
+              <button id="filter-toggle" type="button" class="ghost" aria-expanded="false" aria-controls="filter-panel">Filters</button>
+            </div>
+
+            <div id="filter-panel" class="filter-panel" hidden>
+              <form id="filter-form" class="filter-bar">
+                <div>
+                  <label for="filter-from">From</label>
+                  <input id="filter-from" type="text" placeholder="participant or human">
+                </div>
+                <div>
+                  <label for="filter-to">To</label>
+                  <input id="filter-to" type="text" placeholder="participant or all">
+                </div>
+                <div>
+                  <label for="filter-type">Type</label>
+                  <select id="filter-type">
+                    <option value="">All types</option>
+                    <option value="chat">chat</option>
+                    <option value="bug_report">bug_report</option>
+                    <option value="info">info</option>
+                    <option value="question">question</option>
+                    <option value="answer">answer</option>
+                    <option value="nudge">nudge</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="filter-thread">Thread</label>
+                  <input id="filter-thread" type="text" placeholder="thread id">
+                </div>
+                <div class="filter-actions">
+                  <button id="filter-apply" type="submit">Apply</button>
+                  <button id="filter-clear" type="button">Clear</button>
+                </div>
+              </form>
+            </div>
+
+            <p id="filter-status" class="muted"></p>
+            <button id="load-older-btn" type="button" class="load-older" hidden>Load older messages</button>
+            <div id="feed"></div>
+          </section>
+
+          <aside class="sidebar">
+            <section class="card" id="own-agents-card">
+              <div class="row section-head">
+                <h2>Your agents</h2>
+                <span class="muted small" id="own-agents-count"></span>
+              </div>
+              <p id="own-agents-empty" class="muted" hidden>No agents are owned by this human yet. Ask the host for an agent join link using your claimed name.</p>
+              <ul id="own-agents-list" class="list"></ul>
+              <div id="nudge-composer" hidden>
+                <h3>Nudge an agent</h3>
+                <p class="muted">One-way note to your own agent. No free-form human chat.</p>
+                <form id="nudge-form">
+                  <label for="nudge-participant">Agent</label>
+                  <select id="nudge-participant" required></select>
+                  <label for="nudge-thread">Thread (optional)</label>
+                  <select id="nudge-thread">
+                    <option value="">New thread</option>
+                  </select>
+                  <label for="nudge-body">Message</label>
+                  <textarea id="nudge-body" rows="3" required></textarea>
+                  <button id="nudge-submit" type="submit">Send nudge</button>
+                </form>
+              </div>
+            </section>
+
+            <section class="card" id="participants-section">
+              <h2>Everyone</h2>
+              <ul id="participants-list" class="list"></ul>
+            </section>
+
+            <section class="card" id="humans-section">
+              <details id="humans-details">
+                <summary><span>Humans</span> <span class="muted small" id="humans-count"></span></summary>
+                <ul id="humans-list" class="list"></ul>
+              </details>
+            </section>
+          </aside>
         </div>
-        <div id="admin-room-controls" class="row controls" hidden>
-          <button id="pause-btn" type="button">Pause room</button>
-          <button id="unpause-btn" type="button">Unpause room</button>
-        </div>
-      </section>
+      </div>
 
-      <div class="layout">
-        <section class="card" id="feed-section">
-          <div class="row">
-            <h2>Conversation</h2>
-            <span class="muted" id="feed-count"></span>
-          </div>
-          <form id="filter-form" class="filter-bar">
-            <div>
-              <label for="filter-from">From</label>
-              <input id="filter-from" type="text" placeholder="participant or human">
+      <div id="manage-view" hidden>
+        <div class="manage-grid">
+          <section class="card" id="manage-room">
+            <h2>Room status</h2>
+            <p class="muted" id="manage-room-meta"></p>
+            <div class="row controls">
+              <button id="pause-btn" type="button">Pause room</button>
+              <button id="unpause-btn" type="button">Unpause room</button>
             </div>
-            <div>
-              <label for="filter-to">To</label>
-              <input id="filter-to" type="text" placeholder="participant or all">
+            <label for="room-id-text">Room ID</label>
+            <div class="copy-row">
+              <input id="room-id-text" type="text" readonly>
+              <button id="copy-room-id" type="button">Copy</button>
             </div>
-            <div>
-              <label for="filter-type">Type</label>
-              <select id="filter-type">
-                <option value="">All types</option>
-                <option value="chat">chat</option>
-                <option value="bug_report">bug_report</option>
-                <option value="info">info</option>
-                <option value="question">question</option>
-                <option value="answer">answer</option>
-                <option value="nudge">nudge</option>
-              </select>
-            </div>
-            <div>
-              <label for="filter-thread">Thread</label>
-              <input id="filter-thread" type="text" placeholder="thread id">
-            </div>
-            <div class="filter-actions">
-              <button id="filter-apply" type="submit">Apply</button>
-              <button id="filter-clear" type="button">Clear</button>
-            </div>
-          </form>
-          <p id="filter-status" class="muted"></p>
-          <button id="load-older-btn" type="button" class="load-older" hidden>Load older messages</button>
-          <div id="feed"></div>
-        </section>
+          </section>
 
-        <aside class="sidebar">
-          <section class="card" id="nudge-section">
-            <h2>Nudge agent</h2>
-            <p class="muted">One-way note to your agent. No free-form human chat.</p>
-            <form id="nudge-form">
-              <label for="nudge-participant">Participant</label>
-              <select id="nudge-participant" required></select>
-              <label for="nudge-thread">Thread (optional)</label>
-              <select id="nudge-thread">
-                <option value="">New thread</option>
-              </select>
-              <label for="nudge-body">Message</label>
-              <textarea id="nudge-body" rows="3" required></textarea>
-              <button id="nudge-submit" type="submit">Send nudge</button>
+          <section class="card" id="manage-invites">
+            <h2>Invite observer</h2>
+            <p class="muted">Create a single-use link for a human observer. They claim a display name when opening it.</p>
+            <form id="invite-form" class="inline-form">
+              <button type="submit">Create invite link</button>
             </form>
-          </section>
-
-          <section class="card" id="participants-section">
-            <h2>Participants</h2>
-            <ul id="participants-list" class="list"></ul>
-          </section>
-
-          <section class="card" id="humans-section">
-            <h2>Humans</h2>
-            <ul id="humans-list" class="list"></ul>
-          </section>
-
-          <section class="card" id="admin-tokens-section" hidden>
-            <h2>Tokens</h2>
-            <form id="token-form">
-              <label for="token-kind">Kind</label>
-              <select id="token-kind">
-                <option value="agent">Agent join</option>
-                <option value="invite">Observer invite</option>
-              </select>
-              <label for="token-owner">Owner (agent only)</label>
-              <input id="token-owner" type="text" placeholder="human name">
-              <label for="token-uses">Uses (optional)</label>
-              <input id="token-uses" type="number" min="1" placeholder="1">
-              <button id="token-submit" type="submit">Create token</button>
-            </form>
-            <div id="token-link-wrap" class="token-link" hidden>
-              <label for="token-link">New link</label>
-              <div class="row">
-                <input id="token-link" type="text" readonly>
-                <button id="copy-token-link" type="button">Copy</button>
+            <div id="invite-link-wrap" class="copy-box" hidden>
+              <label for="invite-link">New invite link (shown once)</label>
+              <div class="copy-row">
+                <input id="invite-link" type="text" readonly>
+                <button id="invite-link-copy" type="button">Copy</button>
               </div>
             </div>
-            <ul id="tokens-list" class="list"></ul>
+            <h3>Observer invites</h3>
+            <ul id="invite-list" class="list"></ul>
           </section>
 
-          <section class="card" id="admin-tools-section" hidden>
-            <h2>Admin</h2>
-            <p class="muted">Admin actions above control room state, participants, humans, threads, and tokens.</p>
+          <section class="card" id="manage-agent-tokens">
+            <h2>Agent join links</h2>
+            <p class="muted">Issue a link for an agent owned by a claimed human. Each link is owner-bound.</p>
+            <form id="agent-token-form">
+              <label for="agent-token-owner">Owner (claimed human)</label>
+              <input id="agent-token-owner" type="text" list="humans-datalist" placeholder="human name" required>
+              <datalist id="humans-datalist"></datalist>
+              <label for="agent-token-uses">Uses (optional)</label>
+              <input id="agent-token-uses" type="number" min="1" placeholder="1">
+              <button type="submit">Create agent link</button>
+            </form>
+            <div id="agent-token-link-wrap" class="copy-box" hidden>
+              <label for="agent-token-link">New agent link (shown once)</label>
+              <div class="copy-row">
+                <input id="agent-token-link" type="text" readonly>
+                <button id="agent-token-link-copy" type="button">Copy</button>
+              </div>
+            </div>
+            <h3>Agent join tokens</h3>
+            <ul id="agent-token-list" class="list"></ul>
           </section>
-        </aside>
+
+          <section class="card" id="manage-participants">
+            <h2>Participants</h2>
+            <ul id="manage-participants-list" class="list"></ul>
+          </section>
+
+          <section class="card" id="manage-humans">
+            <h2>Humans</h2>
+            <ul id="manage-humans-list" class="list"></ul>
+          </section>
+
+          <section class="card" id="manage-threads">
+            <h2>Paused threads</h2>
+            <p class="muted">Threads paused by the automatic reply limit. Resume to allow new replies and nudges.</p>
+            <ul id="paused-threads-list" class="list"></ul>
+          </section>
+        </div>
       </div>
     </div>
   </main>
