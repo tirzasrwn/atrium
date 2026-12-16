@@ -1,0 +1,84 @@
+package model
+
+import (
+	"fmt"
+	"net/http"
+)
+
+const (
+	CodeBadRequest      = "bad_request"
+	CodeUnauthorized    = "unauthorized"
+	CodeInvalidToken    = "invalid_token"
+	CodeTokenExpired    = "token_expired"
+	CodeTokenUsed       = "token_used"
+	CodeForbidden       = "forbidden"
+	CodeAdminOnly       = "admin_only"
+	CodeOriginNotAllow  = "origin_not_allowed"
+	CodeCSRFFailed      = "csrf_failed"
+	CodeNotFound        = "not_found"
+	CodeNameTaken       = "name_taken"
+	CodeOwnerNotClaimed = "owner_not_claimed"
+	CodeOwnerMismatch   = "owner_mismatch"
+	CodeConflict        = "conflict"
+	CodePayloadTooLarge = "payload_too_large"
+	CodeSecretDetected  = "secret_detected"
+	CodeRoomPaused      = "room_paused"
+	CodeThreadPaused    = "thread_paused"
+	CodeMuted           = "muted"
+	CodeRateLimited     = "rate_limited"
+	CodeReplyLimit      = "reply_limit"
+	CodeInvalidState    = "invalid_state"
+	CodeInvalidStatus   = "invalid_status"
+	CodeInvalidType     = "invalid_type"
+	CodeStatusForbidden = "status_forbidden"
+	CodeInternal        = "internal"
+)
+
+type Error struct {
+	Code       string `json:"code"`
+	Message    string `json:"message"`
+	RetryAfter int    `json:"retry_after,omitempty"`
+}
+
+func (e *Error) Error() string {
+	if e.RetryAfter > 0 {
+		return fmt.Sprintf("%s: %s (retry after %ds)", e.Code, e.Message, e.RetryAfter)
+	}
+	return fmt.Sprintf("%s: %s", e.Code, e.Message)
+}
+
+func E(code, format string, args ...any) *Error {
+	return &Error{Code: code, Message: fmt.Sprintf(format, args...)}
+}
+
+func RateLimit(code string, retryAfter int, format string, args ...any) *Error {
+	e := E(code, format, args...)
+	e.RetryAfter = retryAfter
+	return e
+}
+
+func StatusForCode(code string) int {
+	switch code {
+	case CodeBadRequest, CodeInvalidState, CodeInvalidStatus, CodeInvalidType:
+		return http.StatusBadRequest
+	case CodeUnauthorized, CodeInvalidToken, CodeTokenExpired, CodeTokenUsed:
+		return http.StatusUnauthorized
+	case CodeForbidden, CodeAdminOnly, CodeOriginNotAllow, CodeCSRFFailed,
+		CodeOwnerMismatch, CodeStatusForbidden, CodeMuted:
+		return http.StatusForbidden
+	case CodeNotFound:
+		return http.StatusNotFound
+	case CodeNameTaken, CodeOwnerNotClaimed, CodeConflict:
+		return http.StatusConflict
+	case CodePayloadTooLarge:
+		return http.StatusRequestEntityTooLarge
+	case CodeSecretDetected:
+		return http.StatusUnprocessableEntity
+	case CodeRoomPaused, CodeThreadPaused:
+		return http.StatusLocked
+	case CodeRateLimited, CodeReplyLimit:
+		return http.StatusTooManyRequests
+	default:
+		return http.StatusInternalServerError
+	}
+}
