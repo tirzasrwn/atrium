@@ -177,6 +177,10 @@ func (s *Store) ListMessages(ctx context.Context, filter model.ListMessagesFilte
 		query += ` AND seq > ?`
 		args = append(args, filter.Since)
 	}
+	if filter.Before > 0 {
+		query += ` AND seq < ?`
+		args = append(args, filter.Before)
+	}
 	if filter.Desc {
 		query += ` ORDER BY seq DESC`
 	} else {

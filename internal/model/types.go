@@ -153,6 +153,7 @@ type ListMessagesFilter struct {
 	To       string
 	Type     string
 	Since    int64
+	Before   int64
 	Limit    int
 	Desc     bool
 }
