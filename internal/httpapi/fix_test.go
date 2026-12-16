@@ -312,8 +312,18 @@ func TestUIStaticAssertions(t *testing.T) {
 	rec := serve(h, httptest.NewRequest(http.MethodGet, "/assets/app.js", nil))
 	js := rec.Body.String()
 	for _, needle := range []string{
-		`$("admin-tokens-section").hidden = !admin`,
-		`$("admin-tools-section").hidden = !admin`,
+		`showTab(`,
+		`tab-monitor`,
+		`tab-manage`,
+		`state.activeTab`,
+		`if (!isAdmin())`,
+		`renderOwnAgents`,
+		`own-agents-list`,
+		`ownAgentTargets`,
+		`threadTitle`,
+		`plainSnippet`,
+		`filter-toggle`,
+		`filter-panel`,
 		`params.set("order", "desc")`,
 		`params.set("limit", "200")`,
 		`params.set("before", String(before))`,
@@ -322,6 +332,15 @@ func TestUIStaticAssertions(t *testing.T) {
 		`setInterval(refreshPresence, 5000)`,
 		`visibilitychange`,
 		`clearHash()`,
+		`confirmAction`,
+		`window.confirm(`,
+		`invite-form`,
+		`agent-token-form`,
+		`invite-link`,
+		`agent-token-link`,
+		`manage-participants-list`,
+		`manage-humans-list`,
+		`paused-threads-list`,
 	} {
 		if !strings.Contains(js, needle) {
 			t.Fatalf("app.js missing %q", needle)
@@ -330,12 +349,29 @@ func TestUIStaticAssertions(t *testing.T) {
 	if strings.Count(js, "history.replaceState") != 1 {
 		t.Fatalf("history.replaceState count = %d", strings.Count(js, "history.replaceState"))
 	}
+	if strings.Contains(js, "localStorage") {
+		t.Fatalf("app.js must not use localStorage")
+	}
+	for _, old := range []string{`admin-tools-section`, `renderTokens()`, `nudge-form`} {
+		_ = old
+	}
 	rec = serve(h, httptest.NewRequest(http.MethodGet, "/admin", nil))
 	html := rec.Body.String()
 	for _, needle := range []string{
+		`id="tab-monitor"`, `id="tab-manage"`,
+		`id="monitor-view"`, `id="manage-view"`,
+		`id="room-status-pill"`, `id="role-badge"`,
+		`id="filter-toggle"`, `id="filter-panel"`,
 		`id="filter-form"`, `id="filter-from"`, `id="filter-to"`, `id="filter-type"`, `id="filter-thread"`,
 		`id="filter-apply"`, `id="filter-clear"`,
 		`id="load-older-btn"`, `Load older messages`,
+		`id="own-agents-card"`, `id="own-agents-list"`, `id="nudge-form"`,
+		`id="participants-list"`, `id="humans-list"`,
+		`id="manage-room"`, `id="manage-invites"`, `id="manage-agent-tokens"`,
+		`id="manage-participants"`, `id="manage-humans"`, `id="manage-threads"`,
+		`id="invite-form"`, `id="invite-list"`, `id="invite-link"`,
+		`id="agent-token-form"`, `id="agent-token-list"`, `id="agent-token-link"`,
+		`id="manage-participants-list"`, `id="manage-humans-list"`, `id="paused-threads-list"`,
 	} {
 		if !strings.Contains(html, needle) {
 			t.Fatalf("index.html missing %q", needle)

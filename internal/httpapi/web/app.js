@@ -16,6 +16,7 @@
     filters: { from: "", to: "", type: "", thread_id: "" },
     oldestSeq: null,
     hasMore: false,
+    activeTab: "monitor",
     events: null
   };
 
@@ -24,7 +25,9 @@
   let pendingToken = "";
   let refreshTimer = null;
   let refreshing = false;
+  let loadOlderBusy = false;
   let filterVersion = 0;
+  let noticeTimer = null;
 
   function isAdmin() {
     return !!(state.session && state.session.role === "admin");
@@ -32,6 +35,12 @@
 
   function humanName() {
     return state.session && state.session.human ? state.session.human.name : "";
+  }
+
+  function ownAgentTargets() {
+    const myName = humanName();
+    if (!myName) return [];
+    return state.participants.filter(function (p) { return p.owner === myName; });
   }
 
   function setConnection(text) {
@@ -42,9 +51,19 @@
   function showNotice(message, isError) {
     const el = $("notice");
     if (!el) return;
+    if (noticeTimer) clearTimeout(noticeTimer);
     el.textContent = message || "";
     el.hidden = !message;
     el.classList.toggle("error", !!isError);
+    if (message) {
+      noticeTimer = setTimeout(function () {
+        el.hidden = true;
+      }, isError ? 8000 : 4500);
+    }
+  }
+
+  function confirmAction(message) {
+    return window.confirm(message);
   }
 
   function showAuthMessage(message) {
@@ -129,6 +148,7 @@
     const data = await apiGet("/api/v1/participants");
     state.participants = data.participants || [];
     renderParticipants();
+    renderOwnAgents();
     renderNudgeOptions();
   }
 
@@ -143,6 +163,7 @@
     state.threads = data.threads || [];
     renderFeed();
     renderNudgeThreads();
+    renderManageThreads();
   }
 
   function messagesQuery(before) {
@@ -195,7 +216,7 @@
     const btn = $("load-older-btn");
     if (!btn) return;
     btn.hidden = !state.hasMore;
-    btn.disabled = !state.hasMore || state.oldestSeq == null;
+    btn.disabled = !state.hasMore || state.oldestSeq == null || loadOlderBusy;
   }
 
   async function loadLatestMessages(reset) {
@@ -221,10 +242,10 @@
   }
 
   async function loadOlderMessages() {
-    if (!state.hasMore || state.oldestSeq == null) return;
+    if (loadOlderBusy || !state.hasMore || state.oldestSeq == null) return;
+    loadOlderBusy = true;
     const version = filterVersion;
-    const btn = $("load-older-btn");
-    if (btn) btn.disabled = true;
+    updateLoadOlderControl();
     try {
       const data = await apiGet("/api/v1/messages?" + messagesQuery(state.oldestSeq));
       if (version !== filterVersion) return;
@@ -234,6 +255,7 @@
       updateOldestSeq();
       renderFeed();
     } finally {
+      loadOlderBusy = false;
       if (version === filterVersion) updateLoadOlderControl();
     }
   }
@@ -265,21 +287,64 @@
     await Promise.all(tasks);
   }
 
+  function renderTopbar() {
+    const admin = isAdmin();
+    const badge = $("role-badge");
+    if (badge) {
+      badge.hidden = !state.session;
+      badge.textContent = state.session ? (admin ? "Host" : "Observer") : "";
+    }
+    const pill = $("room-status-pill");
+    if (pill) {
+      if (state.room) {
+        const paused = state.room.status === "paused";
+        pill.hidden = false;
+        pill.className = "pill " + (paused ? "paused" : "active");
+        pill.textContent = paused ? "Room: Paused" : "Room: Active";
+      } else {
+        pill.hidden = true;
+      }
+    }
+  }
+
+  function showTab(name) {
+    if (!isAdmin()) {
+      name = "monitor";
+      state.activeTab = "monitor";
+    } else if (name !== "manage") {
+      state.activeTab = "monitor";
+    } else {
+      state.activeTab = "manage";
+    }
+    const admin = isAdmin();
+    $("view-tabs").hidden = !admin;
+    $("tab-manage").hidden = !admin;
+    $("tab-monitor").setAttribute("aria-selected", String(state.activeTab === "monitor"));
+    $("tab-manage").setAttribute("aria-selected", String(state.activeTab === "manage"));
+    $("monitor-view").hidden = state.activeTab !== "monitor";
+    $("manage-view").hidden = state.activeTab !== "manage";
+    if (state.activeTab === "manage") {
+      loadTokens().catch(function () {});
+    }
+  }
+
   function renderRoom() {
     const room = state.room;
     if (!room) return;
-    $("room-meta").textContent = "Room " + room.id + " · " + room.status + " · host " + room.host_name;
+    renderTopbar();
     const paused = room.status === "paused";
     const banner = $("room-banner");
     banner.hidden = !paused;
     banner.textContent = paused ? "Room is paused — agents cannot post or nudge until the host unpauses." : "";
-    const admin = isAdmin();
-    $("admin-room-controls").hidden = !admin;
-    $("admin-tokens-section").hidden = !admin;
-    $("admin-tools-section").hidden = !admin;
-    if (admin) {
-      $("pause-btn").disabled = paused;
-      $("unpause-btn").disabled = !paused;
+    const meta = $("manage-room-meta");
+    if (meta) meta.textContent = "Room " + room.id + " · " + room.status + " · host " + room.host_name;
+    const roomIdInput = $("room-id-text");
+    if (roomIdInput) roomIdInput.value = room.id || "";
+    if (isAdmin()) {
+      const pauseBtn = $("pause-btn");
+      const unpauseBtn = $("unpause-btn");
+      if (pauseBtn) pauseBtn.disabled = paused;
+      if (unpauseBtn) unpauseBtn.disabled = !paused;
     }
   }
 
@@ -294,8 +359,101 @@
     }
   }
 
+  function makeDot(online) {
+    const dot = document.createElement("span");
+    dot.className = "dot " + (online ? "online" : "offline");
+    dot.title = online ? "online" : "offline";
+    return dot;
+  }
+
   function renderParticipants() {
     const list = $("participants-list");
+    if (!list) return;
+    list.replaceChildren();
+    if (!state.participants.length) {
+      const li = document.createElement("li");
+      li.className = "muted";
+      li.textContent = "No participants yet.";
+      list.append(li);
+    } else {
+      for (const p of state.participants) {
+        const li = document.createElement("li");
+        const info = document.createElement("div");
+        info.className = "item-info";
+        const title = document.createElement("div");
+        title.className = "item-title";
+        title.append(makeDot(p.online));
+        title.append(document.createTextNode(p.name));
+        const sub = document.createElement("div");
+        sub.className = "muted";
+        sub.textContent = (p.owner ? "owner " + p.owner : "no owner") +
+          (p.muted ? " · muted" : "") + (p.online ? " · online" : " · offline");
+        info.append(title, sub);
+        li.append(info);
+        list.append(li);
+      }
+    }
+    renderManageParticipants();
+  }
+
+  function renderOwnAgents() {
+    const list = $("own-agents-list");
+    if (!list) return;
+    const own = ownAgentTargets();
+    const count = $("own-agents-count");
+    const empty = $("own-agents-empty");
+    const composer = $("nudge-composer");
+    if (count) count.textContent = own.length ? String(own.length) : "";
+    if (empty) empty.hidden = own.length > 0;
+    if (composer) composer.hidden = own.length === 0;
+    list.replaceChildren();
+    for (const p of own) {
+      const li = document.createElement("li");
+      const info = document.createElement("div");
+      info.className = "item-info";
+      const title = document.createElement("div");
+      title.className = "item-title";
+      title.append(makeDot(p.online));
+      title.append(document.createTextNode(p.name));
+      const sub = document.createElement("div");
+      sub.className = "muted";
+      sub.textContent = (p.online ? "online" : "offline") + (p.muted ? " · muted" : "");
+      info.append(title, sub);
+      li.append(info);
+
+      const actions = document.createElement("div");
+      actions.className = "item-actions";
+      const muteBtn = document.createElement("button");
+      muteBtn.type = "button";
+      muteBtn.textContent = p.muted ? "Unmute" : "Mute";
+      muteBtn.addEventListener("click", function () {
+        const action = p.muted ? "unmute" : "mute";
+        runAction(async function () {
+          await apiPost("/api/v1/participants/" + encodeURIComponent(p.id) + "/" + action, {});
+          await loadParticipants();
+        }, muteBtn);
+      });
+      const nudgeBtn = document.createElement("button");
+      nudgeBtn.type = "button";
+      nudgeBtn.textContent = "Nudge";
+      nudgeBtn.addEventListener("click", function () {
+        const select = $("nudge-participant");
+        if (select && Array.from(select.options).some(function (o) { return o.value === p.name; })) {
+          select.value = p.name;
+          renderNudgeThreads();
+        }
+        const body = $("nudge-body");
+        if (body) body.focus();
+      });
+      actions.append(muteBtn, nudgeBtn);
+      li.append(actions);
+      list.append(li);
+    }
+  }
+
+  function renderManageParticipants() {
+    const list = $("manage-participants-list");
+    if (!list || !isAdmin()) return;
     list.replaceChildren();
     if (!state.participants.length) {
       const li = document.createElement("li");
@@ -304,18 +462,13 @@
       list.append(li);
       return;
     }
-    const admin = isAdmin();
-    const myName = humanName();
     for (const p of state.participants) {
       const li = document.createElement("li");
-      const dot = document.createElement("span");
-      dot.className = "dot " + (p.online ? "online" : "offline");
-      dot.title = p.online ? "online" : "offline";
       const info = document.createElement("div");
       info.className = "item-info";
       const title = document.createElement("div");
       title.className = "item-title";
-      title.append(dot);
+      title.append(makeDot(p.online));
       title.append(document.createTextNode(p.name));
       const sub = document.createElement("div");
       sub.className = "muted";
@@ -326,87 +479,157 @@
 
       const actions = document.createElement("div");
       actions.className = "item-actions";
-      if (admin || (p.owner && p.owner === myName)) {
-        const muteBtn = document.createElement("button");
-        muteBtn.type = "button";
-        muteBtn.textContent = p.muted ? "Unmute" : "Mute";
-        muteBtn.addEventListener("click", function () {
-          const action = p.muted ? "unmute" : "mute";
-          runAction(async function () {
-            await apiPost("/api/v1/participants/" + encodeURIComponent(p.id) + "/" + action, {});
-            await loadParticipants();
-          }, muteBtn);
-        });
-        actions.append(muteBtn);
-      }
-      if (admin) {
-        const kickBtn = document.createElement("button");
-        kickBtn.type = "button";
-        kickBtn.className = "danger";
-        kickBtn.textContent = "Kick";
-        kickBtn.addEventListener("click", function () {
-          runAction(async function () {
-            await apiPost("/api/v1/participants/" + encodeURIComponent(p.id) + "/kick", {});
-            await Promise.all([loadParticipants(), loadHumans()]);
-          }, kickBtn);
-        });
-        actions.append(kickBtn);
-      }
+      const muteBtn = document.createElement("button");
+      muteBtn.type = "button";
+      muteBtn.textContent = p.muted ? "Unmute" : "Mute";
+      muteBtn.addEventListener("click", function () {
+        const action = p.muted ? "unmute" : "mute";
+        runAction(async function () {
+          await apiPost("/api/v1/participants/" + encodeURIComponent(p.id) + "/" + action, {});
+          await loadParticipants();
+        }, muteBtn);
+      });
+      const kickBtn = document.createElement("button");
+      kickBtn.type = "button";
+      kickBtn.className = "danger";
+      kickBtn.textContent = "Kick";
+      kickBtn.addEventListener("click", function () {
+        if (!confirmAction("Kick " + p.name + "? Their token is revoked immediately; history stays.")) return;
+        runAction(async function () {
+          await apiPost("/api/v1/participants/" + encodeURIComponent(p.id) + "/kick", {});
+          showNotice("Kicked " + p.name + ".");
+          await Promise.all([loadParticipants(), loadHumans()]);
+        }, kickBtn);
+      });
+      actions.append(muteBtn, kickBtn);
       li.append(actions);
       list.append(li);
     }
   }
 
   function renderHumans() {
-    const list = $("humans-list");
-    list.replaceChildren();
-    if (!state.humans.length) {
-      const li = document.createElement("li");
-      li.className = "muted";
-      li.textContent = "No humans yet.";
-      list.append(li);
-      return;
+    const names = $("humans-datalist");
+    if (names) {
+      names.replaceChildren();
+      for (const h of state.humans) {
+        const opt = document.createElement("option");
+        opt.value = h.name;
+        names.append(opt);
+      }
     }
-    const admin = isAdmin();
-    for (const h of state.humans) {
-      const li = document.createElement("li");
-      const dot = document.createElement("span");
-      dot.className = "dot " + (h.online ? "online" : "offline");
-      dot.title = h.online ? "online" : "offline";
-      const info = document.createElement("div");
-      info.className = "item-info";
-      const title = document.createElement("div");
-      title.className = "item-title";
-      title.append(dot);
-      title.append(document.createTextNode(h.name));
-      const sub = document.createElement("div");
-      sub.className = "muted";
-      const agents = Array.isArray(h.agents) && h.agents.length ? " · agents: " + h.agents.join(", ") : "";
-      sub.textContent = (h.role || "human") + (h.online ? " · online" : " · offline") + agents;
-      info.append(title, sub);
-      li.append(info);
-      if (admin) {
+    const count = $("humans-count");
+    if (count) count.textContent = state.humans.length ? String(state.humans.length) : "";
+
+    const sidebar = $("humans-list");
+    if (sidebar) {
+      sidebar.replaceChildren();
+      if (!state.humans.length) {
+        const li = document.createElement("li");
+        li.className = "muted";
+        li.textContent = "No humans yet.";
+        sidebar.append(li);
+      } else {
+        for (const h of state.humans) {
+          const li = document.createElement("li");
+          const info = document.createElement("div");
+          info.className = "item-info";
+          const title = document.createElement("div");
+          title.className = "item-title";
+          title.append(makeDot(h.online));
+          title.append(document.createTextNode(h.name));
+          const sub = document.createElement("div");
+          sub.className = "muted";
+          const agents = Array.isArray(h.agents) && h.agents.length ? " · agents: " + h.agents.join(", ") : "";
+          sub.textContent = (h.role || "human") + (h.online ? " · online" : " · offline") + agents;
+          info.append(title, sub);
+          li.append(info);
+          sidebar.append(li);
+        }
+      }
+    }
+
+    const manage = $("manage-humans-list");
+    if (manage) {
+      manage.replaceChildren();
+      if (!isAdmin()) return;
+      if (!state.humans.length) {
+        const li = document.createElement("li");
+        li.className = "muted";
+        li.textContent = "No humans yet.";
+        manage.append(li);
+        return;
+      }
+      for (const h of state.humans) {
+        const li = document.createElement("li");
+        const info = document.createElement("div");
+        info.className = "item-info";
+        const title = document.createElement("div");
+        title.className = "item-title";
+        title.append(makeDot(h.online));
+        title.append(document.createTextNode(h.name));
+        const sub = document.createElement("div");
+        sub.className = "muted";
+        const agents = Array.isArray(h.agents) && h.agents.length ? " · agents: " + h.agents.join(", ") : "";
+        sub.textContent = (h.role || "human") + (h.online ? " · online" : " · offline") + agents;
+        info.append(title, sub);
+        li.append(info);
         const actions = document.createElement("div");
         actions.className = "item-actions";
         const revokeBtn = document.createElement("button");
         revokeBtn.type = "button";
         revokeBtn.className = "danger";
         revokeBtn.textContent = "Revoke";
+        revokeBtn.disabled = h.role === "host";
+        revokeBtn.title = h.role === "host" ? "Host identity cannot be revoked" : "";
         revokeBtn.addEventListener("click", function () {
+          if (!confirmAction("Revoke Web UI sessions for " + h.name + "? Their agents keep running until kicked.")) return;
           runAction(async function () {
             await apiPost("/api/v1/humans/" + encodeURIComponent(h.id) + "/revoke", {});
+            showNotice("Revoked human " + h.name + ".");
             await Promise.all([loadHumans(), loadParticipants()]);
           }, revokeBtn);
         });
         actions.append(revokeBtn);
         li.append(actions);
+        manage.append(li);
       }
-      list.append(li);
     }
+  }
+
+  function plainSnippet(markdown, maxLen) {
+    let text = String(markdown || "");
+    text = text.replace(/```[\s\S]*?```/g, " ");
+    text = text.replace(/`([^`]*)`/g, "$1");
+    text = text.replace(/!\[[^\]]*\]\([^)]*\)/g, " ");
+    text = text.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1");
+    text = text.replace(/[#>*_~|]+/g, " ");
+    text = text.replace(/\s+/g, " ").trim();
+    if (!text) return "";
+    if (text.length > maxLen) return text.slice(0, Math.max(1, maxLen - 1)).trim() + "…";
+    return text;
+  }
+
+  function threadTitle(threadId, messages) {
+    const inThread = messages.filter(function (m) {
+      return m.thread_id === threadId || m.id === threadId;
+    });
+    const root = inThread.find(function (m) { return m.id === threadId; }) || inThread.slice().sort(function (a, b) {
+      return (a.seq || 0) - (b.seq || 0);
+    })[0];
+    if (root) {
+      const snippet = plainSnippet(root.body, 80);
+      return {
+        title: snippet || "Thread #" + root.seq,
+        subtitle: "#" + root.seq + " · " + (root.from || "?") + " → " + (root.to || "?"),
+        root: root
+      };
+    }
+    return { title: "Thread #" + threadId, subtitle: "", root: null };
   }
 
   function renderFeed() {
     const feed = $("feed");
+    if (!feed) return;
     feed.replaceChildren();
     updateLoadOlderControl();
     const messages = state.messages.slice().sort(function (a, b) {
@@ -431,13 +654,28 @@
     });
     for (const key of keys) {
       const thread = state.threads.find(function (t) { return t.id === key; });
+      const info = threadTitle(key, messages);
       const section = document.createElement("section");
       section.className = "thread";
       const head = document.createElement("div");
       head.className = "thread-head";
       const title = document.createElement("h3");
-      title.textContent = "Thread " + key;
+      title.className = "thread-title";
+      title.textContent = info.title;
+      title.title = "Thread ID: " + key;
       head.append(title);
+      if (info.root && info.root.type) {
+        const typeBadge = document.createElement("span");
+        typeBadge.className = "badge type type-" + info.root.type;
+        typeBadge.textContent = info.root.type;
+        head.append(typeBadge);
+      }
+      if (info.root && info.root.status) {
+        const statusBadge = document.createElement("span");
+        statusBadge.className = "badge status " + info.root.status;
+        statusBadge.textContent = info.root.status;
+        head.append(statusBadge);
+      }
       if (thread && thread.paused) {
         const badge = document.createElement("span");
         badge.className = "badge warn";
@@ -450,6 +688,7 @@
           resumeBtn.addEventListener("click", function () {
             runAction(async function () {
               await apiPost("/api/v1/admin/threads/" + encodeURIComponent(key) + "/resume", {});
+              showNotice("Thread resumed.");
               await Promise.all([loadThreads(), loadMessages()]);
             }, resumeBtn);
           });
@@ -457,6 +696,12 @@
         }
       }
       section.append(head);
+      if (info.subtitle) {
+        const subtitle = document.createElement("p");
+        subtitle.className = "thread-subtitle";
+        subtitle.textContent = info.subtitle + " · ID " + key;
+        section.append(subtitle);
+      }
       if (thread && thread.paused) {
         const warning = document.createElement("p");
         warning.className = "thread-warning";
@@ -468,18 +713,68 @@
       }
       feed.append(section);
     }
+    renderManageThreads();
+  }
+
+  function renderManageThreads() {
+    const list = $("paused-threads-list");
+    if (!list || !isAdmin()) return;
+    list.replaceChildren();
+    const paused = state.threads.filter(function (t) { return t.paused; });
+    if (!paused.length) {
+      const li = document.createElement("li");
+      li.className = "muted";
+      li.textContent = "No paused threads.";
+      list.append(li);
+      return;
+    }
+    for (const t of paused) {
+      const info = threadTitle(t.id, state.messages);
+      const li = document.createElement("li");
+      const wrap = document.createElement("div");
+      wrap.className = "item-info";
+      const title = document.createElement("div");
+      title.className = "item-title";
+      title.textContent = info.title;
+      const sub = document.createElement("div");
+      sub.className = "muted";
+      sub.textContent = info.subtitle || ("Thread ID " + t.id);
+      wrap.append(title, sub);
+      li.append(wrap);
+      const actions = document.createElement("div");
+      actions.className = "item-actions";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = "Resume thread";
+      btn.addEventListener("click", function () {
+        runAction(async function () {
+          await apiPost("/api/v1/admin/threads/" + encodeURIComponent(t.id) + "/resume", {});
+          showNotice("Thread resumed.");
+          await Promise.all([loadThreads(), loadMessages()]);
+        }, btn);
+      });
+      actions.append(btn);
+      li.append(actions);
+      list.append(li);
+    }
   }
 
   function renderMessage(msg) {
     const article = document.createElement("article");
-    article.className = "message";
+    article.className = "message" + (msg.id !== msg.thread_id ? " reply" : "");
 
     const meta = document.createElement("div");
     meta.className = "meta";
-    const head = document.createElement("span");
-    head.textContent = "#" + (msg.seq != null ? msg.seq : "-") + " · " +
-      (msg.from || "?") + " → " + (msg.to || "?") + " · " + (msg.type || "chat");
-    meta.append(head);
+    const sender = document.createElement("span");
+    sender.className = "sender";
+    sender.textContent = (msg.from || "?") + " → " + (msg.to || "?");
+    meta.append(sender);
+    if (msg.type) {
+      const typeBadge = document.createElement("span");
+      typeBadge.className = "badge type type-" + msg.type;
+      typeBadge.textContent = msg.type;
+      meta.append(typeBadge);
+    }
     if (msg.status) {
       const badge = document.createElement("span");
       badge.className = "badge status " + msg.status;
@@ -487,7 +782,6 @@
       meta.append(badge);
     }
     const time = document.createElement("time");
-    time.className = "muted";
     time.dateTime = msg.created_at || "";
     time.textContent = formatTime(msg.created_at);
     meta.append(time);
@@ -518,6 +812,10 @@
     if (isAdmin() && (msg.type === "bug_report" || msg.type === "question")) {
       const controls = document.createElement("div");
       controls.className = "status-controls";
+      const label = document.createElement("span");
+      label.className = "muted small";
+      label.textContent = "Set status:";
+      controls.append(label);
       ["open", "acknowledged", "resolved"].forEach(function (st) {
         const btn = document.createElement("button");
         btn.type = "button";
@@ -526,6 +824,7 @@
         btn.addEventListener("click", function () {
           runAction(async function () {
             await apiPost("/api/v1/messages/" + encodeURIComponent(msg.id) + "/status", { state: st });
+            showNotice("Message status set to " + st + ".");
             await loadMessages();
           }, btn);
         });
@@ -538,49 +837,62 @@
 
   function renderNudgeOptions() {
     const select = $("nudge-participant");
+    if (!select) return;
     const previous = select.value;
-    select.replaceChildren();
-    if (!state.participants.length) {
-      const opt = document.createElement("option");
-      opt.value = "";
-      opt.textContent = "No participants";
-      select.append(opt);
-      return;
-    }
-    const myName = humanName();
-    const sorted = state.participants.slice().sort(function (a, b) {
-      const ownA = a.owner === myName ? 0 : 1;
-      const ownB = b.owner === myName ? 0 : 1;
-      if (ownA !== ownB) return ownA - ownB;
+    const own = ownAgentTargets().slice().sort(function (a, b) {
       return (a.name || "").localeCompare(b.name || "");
     });
-    for (const p of sorted) {
+    select.replaceChildren();
+    if (!own.length) {
       const opt = document.createElement("option");
-      opt.value = p.name;
-      opt.textContent = p.name + " · " + (p.owner || "no owner") +
-        (p.owner === myName ? " (yours)" : "") + (p.muted ? " · muted" : "");
+      opt.value = "";
+      opt.textContent = "No owned agents";
       select.append(opt);
-    }
-    if (previous && Array.from(select.options).some(function (o) { return o.value === previous; })) {
-      select.value = previous;
+      select.disabled = true;
     } else {
-      const own = sorted.find(function (p) { return p.owner === myName; });
-      if (own) select.value = own.name;
+      select.disabled = false;
+      for (const p of own) {
+        const opt = document.createElement("option");
+        opt.value = p.name;
+        opt.textContent = p.name + (p.online ? " (online)" : " (offline)") + (p.muted ? " · muted" : "");
+        select.append(opt);
+      }
+      if (previous && own.some(function (p) { return p.name === previous; })) {
+        select.value = previous;
+      } else {
+        select.value = own[0].name;
+      }
     }
+    renderNudgeThreads();
   }
 
   function renderNudgeThreads() {
     const select = $("nudge-thread");
+    if (!select) return;
     const previous = select.value;
+    const target = $("nudge-participant") ? $("nudge-participant").value : "";
     select.replaceChildren();
     const none = document.createElement("option");
     none.value = "";
     none.textContent = "New thread";
     select.append(none);
-    for (const t of state.threads) {
+    if (!target) return;
+    const seen = new Set();
+    const threadIds = [];
+    for (const msg of state.messages) {
+      if (msg.from === target || msg.to === target) {
+        const key = msg.thread_id || msg.id;
+        if (key && !seen.has(key)) {
+          seen.add(key);
+          threadIds.push(key);
+        }
+      }
+    }
+    for (const id of threadIds) {
+      const info = threadTitle(id, state.messages);
       const opt = document.createElement("option");
-      opt.value = t.id;
-      opt.textContent = t.id + (t.paused ? " (paused)" : "");
+      opt.value = id;
+      opt.textContent = info.title + (info.subtitle ? " (" + info.subtitle + ")" : "");
       select.append(opt);
     }
     if (previous && Array.from(select.options).some(function (o) { return o.value === previous; })) {
@@ -588,9 +900,12 @@
     }
   }
 
-  function showTokenLink(link) {
-    const wrap = $("token-link-wrap");
-    const input = $("token-link");
+  function showLink(kind, link) {
+    const wrapId = kind === "invite" ? "invite-link-wrap" : "agent-token-link-wrap";
+    const inputId = kind === "invite" ? "invite-link" : "agent-token-link";
+    const wrap = $(wrapId);
+    const input = $(inputId);
+    if (!wrap || !input) return;
     if (!link) {
       wrap.hidden = true;
       input.value = "";
@@ -602,24 +917,26 @@
     input.select();
   }
 
-  function renderTokens() {
-    const list = $("tokens-list");
+  function renderTokenList(listId, kind) {
+    const list = $(listId);
+    if (!list) return;
     list.replaceChildren();
     if (!isAdmin()) return;
-    if (!state.tokens.length) {
+    const tokens = state.tokens.filter(function (t) { return t.kind === kind; });
+    if (!tokens.length) {
       const li = document.createElement("li");
       li.className = "muted";
-      li.textContent = "No tokens yet.";
+      li.textContent = kind === "invite" ? "No observer invites yet." : "No agent join tokens yet.";
       list.append(li);
       return;
     }
-    for (const token of state.tokens) {
+    for (const token of tokens) {
       const li = document.createElement("li");
       const info = document.createElement("div");
       info.className = "item-info";
       const title = document.createElement("div");
       title.className = "item-title";
-      title.textContent = token.kind + " · " + token.id;
+      title.textContent = token.id;
       const sub = document.createElement("div");
       sub.className = "muted";
       sub.textContent = (token.owner ? "owner " + token.owner + " · " : "") +
@@ -634,9 +951,11 @@
         rotateBtn.type = "button";
         rotateBtn.textContent = "Rotate";
         rotateBtn.addEventListener("click", function () {
+          if (!confirmAction("Rotate this " + kind + " link? The old link stops working immediately.")) return;
           runAction(async function () {
             const issued = await apiPost("/api/v1/admin/tokens/" + encodeURIComponent(token.id) + "/rotate", {});
-            showTokenLink(issued && issued.link ? issued.link : "");
+            showLink(kind, issued && issued.link ? issued.link : "");
+            showNotice("New link created; the old one is revoked.");
             await loadTokens();
           }, rotateBtn);
         });
@@ -645,8 +964,10 @@
         revokeBtn.className = "danger";
         revokeBtn.textContent = "Revoke";
         revokeBtn.addEventListener("click", function () {
+          if (!confirmAction("Revoke this " + kind + " link?")) return;
           runAction(async function () {
             await apiPost("/api/v1/admin/tokens/" + encodeURIComponent(token.id) + "/revoke", {});
+            showNotice("Link revoked.");
             await loadTokens();
           }, revokeBtn);
         });
@@ -657,18 +978,22 @@
     }
   }
 
-  function updateTokenForm() {
-    const agent = $("token-kind").value === "agent";
-    $("token-owner").disabled = !agent;
-    $("token-uses").disabled = !agent;
+  function renderTokens() {
+    if (!isAdmin()) {
+      renderTokenList("invite-list", "invite");
+      renderTokenList("agent-token-list", "agent");
+      return;
+    }
+    renderTokenList("invite-list", "invite");
+    renderTokenList("agent-token-list", "agent");
   }
 
   function openEvents() {
     if (state.events) state.events.close();
     const es = new EventSource("/api/v1/ui/events");
     state.events = es;
-    es.onopen = function () { setConnection("live"); };
-    es.onerror = function () { setConnection("reconnecting"); };
+    es.onopen = function () { setConnection("Live"); };
+    es.onerror = function () { setConnection("Reconnecting…"); };
     es.onmessage = function (event) {
       let ev;
       try { ev = JSON.parse(event.data); } catch (_) { return; }
@@ -733,14 +1058,30 @@
     });
   }
 
+  async function copyInputValue(inputId, okMessage) {
+    const input = $(inputId);
+    if (!input || !input.value) return;
+    try {
+      await navigator.clipboard.writeText(input.value);
+      showNotice(okMessage);
+    } catch (_) {
+      input.focus();
+      input.select();
+      try {
+        document.execCommand("copy");
+        showNotice(okMessage);
+      } catch (__) {
+        showNotice("Select and copy the value manually.");
+      }
+    }
+  }
+
   async function start() {
     $("claim-view").hidden = true;
     $("auth-view").hidden = true;
     $("app-view").hidden = false;
-    $("page-label").textContent = isAdmin() ? "admin" : "observer";
-    renderRoom();
-    $("admin-tokens-section").hidden = !isAdmin();
-    $("admin-tools-section").hidden = !isAdmin();
+    renderTopbar();
+    showTab(state.activeTab);
     await refreshAll().catch(function (err) {
       showNotice(err && err.message ? err.message : String(err), true);
     });
@@ -770,27 +1111,15 @@
       }
     });
 
-    $("nudge-form").addEventListener("submit", function (e) {
-      e.preventDefault();
-      const participant = $("nudge-participant").value;
-      const body = $("nudge-body").value.trim();
-      const threadId = $("nudge-thread").value;
-      if (!participant) {
-        showNotice("Select a participant first.", true);
-        return;
-      }
-      if (!body) {
-        showNotice("Write a nudge message.", true);
-        return;
-      }
-      const payload = { participant: participant, body: body };
-      if (threadId) payload.thread_id = threadId;
-      const btn = $("nudge-submit");
-      runAction(async function () {
-        await apiPost("/api/v1/nudge", payload);
-        $("nudge-body").value = "";
-        await loadMessages();
-      }, btn);
+    $("tab-monitor").addEventListener("click", function () { showTab("monitor"); });
+    $("tab-manage").addEventListener("click", function () { showTab("manage"); });
+
+    $("filter-toggle").addEventListener("click", function () {
+      const panel = $("filter-panel");
+      const show = panel.hidden;
+      panel.hidden = !show;
+      $("filter-toggle").setAttribute("aria-expanded", String(show));
+      $("filter-toggle").textContent = show ? "Hide filters" : "Filters";
     });
 
     $("filter-form").addEventListener("submit", function (e) {
@@ -819,58 +1148,83 @@
       });
     });
 
-    $("token-kind").addEventListener("change", updateTokenForm);
+    $("nudge-participant").addEventListener("change", renderNudgeThreads);
 
-    $("token-form").addEventListener("submit", function (e) {
+    $("nudge-form").addEventListener("submit", function (e) {
       e.preventDefault();
-      const kind = $("token-kind").value;
-      const payload = { kind: kind };
-      if (kind === "agent") {
-        const owner = $("token-owner").value.trim();
-        if (!owner) {
-          showNotice("Owner is required for agent tokens.", true);
-          return;
-        }
-        payload.owner = owner;
-        const usesRaw = $("token-uses").value.trim();
-        if (usesRaw) {
-          const uses = parseInt(usesRaw, 10);
-          if (!Number.isFinite(uses) || uses < 1) {
-            showNotice("Uses must be a positive number.", true);
-            return;
-          }
-          payload.uses = uses;
-        }
+      const participant = $("nudge-participant").value;
+      const body = $("nudge-body").value.trim();
+      const threadId = $("nudge-thread").value;
+      if (!participant) {
+        showNotice("Select one of your agents first.", true);
+        return;
       }
-      const btn = $("token-submit");
+      if (!body) {
+        showNotice("Write a nudge message.", true);
+        return;
+      }
+      const payload = { participant: participant, body: body };
+      if (threadId) payload.thread_id = threadId;
+      const btn = $("nudge-submit");
       runAction(async function () {
-        const issued = await apiPost("/api/v1/admin/tokens", payload);
-        showTokenLink(issued && issued.link ? issued.link : "");
+        await apiPost("/api/v1/nudge", payload);
+        $("nudge-body").value = "";
+        showNotice("Nudge sent to " + participant + ".");
+        await loadMessages();
+      }, btn);
+    });
+
+    $("invite-form").addEventListener("submit", function (e) {
+      e.preventDefault();
+      const btn = e.currentTarget.querySelector('button[type="submit"]');
+      runAction(async function () {
+        const issued = await apiPost("/api/v1/admin/tokens", { kind: "invite", uses: 1 });
+        showLink("invite", issued && issued.link ? issued.link : "");
+        showNotice("Observer invite link created.");
         await loadTokens();
       }, btn);
     });
 
-    $("copy-token-link").addEventListener("click", async function () {
-      const input = $("token-link");
-      if (!input.value) return;
-      try {
-        await navigator.clipboard.writeText(input.value);
-        showNotice("Link copied.");
-      } catch (_) {
-        input.focus();
-        input.select();
-        try {
-          document.execCommand("copy");
-          showNotice("Link copied.");
-        } catch (__) {
-          showNotice("Select and copy the link manually.");
-        }
+    $("agent-token-form").addEventListener("submit", function (e) {
+      e.preventDefault();
+      const owner = $("agent-token-owner").value.trim();
+      if (!owner) {
+        showNotice("Owner is required for agent join links.", true);
+        return;
       }
+      const payload = { kind: "agent", owner: owner };
+      const usesRaw = $("agent-token-uses").value.trim();
+      if (usesRaw) {
+        const uses = parseInt(usesRaw, 10);
+        if (!Number.isFinite(uses) || uses < 1) {
+          showNotice("Uses must be a positive number.", true);
+          return;
+        }
+        payload.uses = uses;
+      }
+      const btn = e.currentTarget.querySelector('button[type="submit"]');
+      runAction(async function () {
+        const issued = await apiPost("/api/v1/admin/tokens", payload);
+        showLink("agent", issued && issued.link ? issued.link : "");
+        showNotice("Agent join link created.");
+        await loadTokens();
+      }, btn);
+    });
+
+    $("copy-room-id").addEventListener("click", function () {
+      copyInputValue("room-id-text", "Room ID copied.");
+    });
+    $("invite-link-copy").addEventListener("click", function () {
+      copyInputValue("invite-link", "Invite link copied.");
+    });
+    $("agent-token-link-copy").addEventListener("click", function () {
+      copyInputValue("agent-token-link", "Agent link copied.");
     });
 
     $("pause-btn").addEventListener("click", function (e) {
       runAction(async function () {
         await apiPost("/api/v1/admin/pause", {});
+        showNotice("Room paused.");
         await loadRoom();
       }, e.currentTarget);
     });
@@ -878,6 +1232,7 @@
     $("unpause-btn").addEventListener("click", function (e) {
       runAction(async function () {
         await apiPost("/api/v1/admin/unpause", {});
+        showNotice("Room unpaused.");
         await loadRoom();
       }, e.currentTarget);
     });
@@ -917,6 +1272,5 @@
   }
 
   bindEvents();
-  updateTokenForm();
   boot();
 })();
