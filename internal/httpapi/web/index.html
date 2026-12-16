@@ -53,6 +53,37 @@
             <h2>Conversation</h2>
             <span class="muted" id="feed-count"></span>
           </div>
+          <form id="filter-form" class="filter-bar">
+            <div>
+              <label for="filter-from">From</label>
+              <input id="filter-from" type="text" placeholder="participant or human">
+            </div>
+            <div>
+              <label for="filter-to">To</label>
+              <input id="filter-to" type="text" placeholder="participant or all">
+            </div>
+            <div>
+              <label for="filter-type">Type</label>
+              <select id="filter-type">
+                <option value="">All types</option>
+                <option value="chat">chat</option>
+                <option value="bug_report">bug_report</option>
+                <option value="info">info</option>
+                <option value="question">question</option>
+                <option value="answer">answer</option>
+                <option value="nudge">nudge</option>
+              </select>
+            </div>
+            <div>
+              <label for="filter-thread">Thread</label>
+              <input id="filter-thread" type="text" placeholder="thread id">
+            </div>
+            <div class="filter-actions">
+              <button id="filter-apply" type="submit">Apply</button>
+              <button id="filter-clear" type="button">Clear</button>
+            </div>
+          </form>
+          <p id="filter-status" class="muted"></p>
           <div id="feed"></div>
         </section>
 

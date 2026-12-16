@@ -242,6 +242,19 @@ button.danger { color: var(--danger); }
 }
 .dot.online { background: var(--online); }
 .dot.offline { background: var(--offline); }
+.filter-bar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+  gap: 8px;
+  align-items: end;
+  margin-bottom: 8px;
+}
+.filter-bar label { margin-top: 0; }
+.filter-actions { display: flex; gap: 6px; }
+.filter-actions button { margin-top: 0; }
+@media (max-width: 760px) {
+  .filter-bar { grid-template-columns: 1fr 1fr; }
+}
 .token-link { margin-top: 14px; }
 .token-link .row { flex-wrap: nowrap; }
 .token-link input { min-width: 0; }

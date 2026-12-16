@@ -106,7 +106,7 @@ func (s *Server) requireAdmin(r *http.Request, write bool) (model.Actor, bool, e
 		return model.Actor{}, false, err
 	}
 	if bearer {
-		if !isLoopbackRemote(r.RemoteAddr) {
+		if !isLocalRequest(r) {
 			return model.Actor{}, false, model.E(model.CodeAdminOnly, "admin endpoints require loopback or admin session")
 		}
 		actor, errAdmin := s.svc.AuthenticateAdminToken(r.Context(), token)
@@ -197,6 +197,29 @@ func checkCSRF(r *http.Request, actor model.Actor) error {
 		return model.E(model.CodeCSRFFailed, "csrf token missing or invalid")
 	}
 	return nil
+}
+
+// isLocalRequest reports whether a request reached the server directly over
+// loopback, with no tunnel/proxy forwarding headers. Local tunnels connect from
+// loopback too, so forwarding headers must disqualify them.
+func isLocalRequest(r *http.Request) bool {
+	if r == nil || !isLoopbackRemote(r.RemoteAddr) {
+		return false
+	}
+	for _, h := range []string{
+		"Forwarded",
+		"X-Forwarded-For",
+		"X-Real-Ip",
+		"Cf-Connecting-Ip",
+		"True-Client-Ip",
+		"X-Forwarded-Host",
+		"X-Forwarded-Proto",
+	} {
+		if strings.TrimSpace(r.Header.Get(h)) != "" {
+			return false
+		}
+	}
+	return true
 }
 
 func isLoopbackRemote(remoteAddr string) bool {

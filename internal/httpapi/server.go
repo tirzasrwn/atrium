@@ -31,6 +31,9 @@ type Config struct {
 	ListenAddr     string
 	SkillMD        string
 	RenderMarkdown func(string) string
+	// IsAdminToken optionally reports whether a token string is the server
+	// admin token. Used to reject admin exchange from non-local requests.
+	IsAdminToken func(string) bool
 }
 
 // Server exposes the Atrium REST, SSE, and embedded Web UI handler.

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -14,7 +15,16 @@ func (s *Server) handleUIEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	s.serveSSE(w, r, actor)
+	s.serveSSE(w, r, actor, func(ctx context.Context) error {
+		_, present, err := s.cookieSession(r.WithContext(ctx))
+		if err != nil {
+			return err
+		}
+		if !present {
+			return model.E(model.CodeUnauthorized, "session required")
+		}
+		return nil
+	})
 }
 
 func (s *Server) handleAgentEvents(w http.ResponseWriter, r *http.Request) {
@@ -23,12 +33,29 @@ func (s *Server) handleAgentEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	s.serveSSE(w, r, actor)
+	s.serveSSE(w, r, actor, func(ctx context.Context) error {
+		_, err := s.svc.AuthenticateParticipant(ctx, actorToken(r))
+		return err
+	})
 }
 
-func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, actor model.Actor) {
-	ch, err := s.svc.Subscribe(r.Context(), actor)
+func actorToken(r *http.Request) string {
+	token, _, _ := bearerToken(r)
+	return token
+}
+
+// serveSSE subscribes, then re-validates credentials to close the revoke/kick
+// race between initial auth and subscription registration.
+func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, actor model.Actor, revalidate func(context.Context) error) {
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	ch, err := s.svc.Subscribe(ctx, actor)
 	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := revalidate(ctx); err != nil {
+		cancel()
 		writeError(w, err)
 		return
 	}
@@ -46,7 +73,7 @@ func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, actor model.Ac
 	flusher.Flush()
 	for {
 		select {
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return
 		case ev, ok := <-ch:
 			if !ok {
