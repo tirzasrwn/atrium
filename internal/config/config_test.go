@@ -47,6 +47,14 @@ func TestParseJoinArg(t *testing.T) {
 		t.Fatalf("got base=%q token=%q", base, token)
 	}
 
+	base, token, err = ParseJoinArg("https://atrium.example:8443/join/room-1#sec%2Bret", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base != "https://atrium.example:8443" || token != "sec+ret" {
+		t.Fatalf("join path: got base=%q token=%q", base, token)
+	}
+
 	base, token, err = ParseJoinArg("bare-token", "http://127.0.0.1:8787/")
 	if err != nil {
 		t.Fatal(err)
@@ -60,6 +68,12 @@ func TestParseJoinArg(t *testing.T) {
 	}
 	if _, _, err := ParseJoinArg("https://host/r/room-1", ""); err == nil {
 		t.Fatal("link without fragment must fail")
+	}
+	if _, _, err := ParseJoinArg("https://host/join/room-1#tok", ""); err != nil {
+		t.Fatalf("join path link must work: %v", err)
+	}
+	if _, _, err := ParseJoinArg("https://host/join/#tok", ""); err == nil {
+		t.Fatal("join path without room id must fail")
 	}
 	if _, _, err := ParseJoinArg("ftp://host/r/room-1#tok", ""); err == nil {
 		t.Fatal("non-http link must fail")

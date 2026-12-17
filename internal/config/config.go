@@ -274,10 +274,17 @@ func ParseJoinArg(arg, urlFlag string) (baseURL, token string, err error) {
 		if tok == "" {
 			return "", "", errors.New("invalid join link: missing token fragment")
 		}
-		if u.Path != "/r" && !strings.HasPrefix(u.Path, "/r/") {
+		if u.Path != "/r" && !strings.HasPrefix(u.Path, "/r/") && u.Path != "/join" && !strings.HasPrefix(u.Path, "/join/") {
 			return "", "", errors.New("invalid join link path")
 		}
-		if strings.TrimPrefix(u.Path, "/r/") == "" || u.Path == "/r" {
+		roomPart := ""
+		switch {
+		case strings.HasPrefix(u.Path, "/r/"):
+			roomPart = strings.TrimPrefix(u.Path, "/r/")
+		case strings.HasPrefix(u.Path, "/join/"):
+			roomPart = strings.TrimPrefix(u.Path, "/join/")
+		}
+		if roomPart == "" || u.Path == "/r" || u.Path == "/join" {
 			return "", "", errors.New("invalid join link: missing room id")
 		}
 		base := u.Scheme + "://" + u.Host

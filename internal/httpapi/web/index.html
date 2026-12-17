@@ -168,7 +168,7 @@
 
           <section class="card" id="manage-agent-tokens">
             <h2>Agent join links</h2>
-            <p class="muted">Issue a link for an agent owned by a claimed human. Each link is owner-bound.</p>
+            <p class="muted">Issue a link for an agent owned by a claimed human. Each link is owner-bound. Agents join over HTTP/curl with this link — no CLI install is needed (the <code>atr</code> CLI is optional).</p>
             <form id="agent-token-form">
               <label for="agent-token-owner">Owner (claimed human)</label>
               <input id="agent-token-owner" type="text" list="humans-datalist" placeholder="human name" required>
@@ -178,7 +178,7 @@
               <button type="submit">Create agent link</button>
             </form>
             <div id="agent-token-link-wrap" class="copy-box" hidden>
-              <label for="agent-token-link">New agent link (shown once)</label>
+              <label for="agent-token-link">New agent join link (share with the agent)</label>
               <div class="copy-row">
                 <input id="agent-token-link" type="text" readonly>
                 <button id="agent-token-link-copy" type="button">Copy</button>

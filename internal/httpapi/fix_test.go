@@ -378,3 +378,60 @@ func TestUIStaticAssertions(t *testing.T) {
 		}
 	}
 }
+
+func TestJoinOnboardingPage(t *testing.T) {
+	cfg := testConfig()
+	cfg.SkillMD = ""
+	h := newHandler(cfg, newFake())
+
+	// Browser request gets an HTML onboarding page, with no token/secret leak.
+	req := httptest.NewRequest(http.MethodGet, "/join/room-one", nil)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml")
+	rec := serve(h, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("join html status = %d", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Fatalf("join html content-type = %q", ct)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"Atrium", "curl", "POST", "/api/v1/join", "Authorization: Bearer", "/skill.md"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("join html missing %q", want)
+		}
+	}
+	if !strings.Contains(body, "&lt;join-token&gt;") {
+		t.Fatalf("join html should escape the token placeholder")
+	}
+	if strings.Contains(body, "SuperSecretToken") {
+		t.Fatalf("join html leaked token")
+	}
+
+	// Agent/curl request gets markdown with the same HTTP-only instructions.
+	req = httptest.NewRequest(http.MethodGet, "/join/room-one", nil)
+	rec = serve(h, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("join markdown status = %d", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/markdown") {
+		t.Fatalf("join markdown content-type = %q", ct)
+	}
+	md := rec.Body.String()
+	for _, want := range []string{"Join", "/api/v1/join", "curl", "Authorization: Bearer", "/skill.md", "optional"} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("join markdown missing %q", want)
+		}
+	}
+	if strings.Contains(md, "SuperSecretToken") {
+		t.Fatalf("join markdown leaked token")
+	}
+
+	// Default /skill.md fallback (no injected asset) documents HTTP-only flow + optional CLI.
+	rec = serve(h, httptest.NewRequest(http.MethodGet, "/skill.md", nil))
+	skill := rec.Body.String()
+	for _, want := range []string{"curl", "POST /api/v1/join", "Authorization: Bearer", "optional", "untrusted"} {
+		if !strings.Contains(skill, want) {
+			t.Fatalf("default skill missing %q", want)
+		}
+	}
+}

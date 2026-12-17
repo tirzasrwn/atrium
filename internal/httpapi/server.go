@@ -71,6 +71,7 @@ func (s *Server) routes() {
 	})
 	m.HandleFunc("GET /healthz", s.handleHealthz)
 	m.HandleFunc("GET /r/{roomID}", s.handleObserverShell)
+	m.HandleFunc("GET /join/{roomID}", s.handleJoinPage)
 	m.HandleFunc("GET /admin", s.handleAdminShell)
 	m.HandleFunc("GET /skill.md", s.handleSkill)
 	m.HandleFunc("GET /assets/app.js", s.handleAppJS)

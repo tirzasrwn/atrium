@@ -161,6 +161,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "Admin link (local only): %s/admin#%s\n", localURL, adminToken)
 	fmt.Fprintf(stdout, "DB: %s\n", *dbPath)
 	fmt.Fprintf(stdout, "Config dir: %s\n", cfgDir)
+	fmt.Fprintf(stdout, "Next: open the Admin link locally -> Manage -> create an observer invite or an agent join link. Agents join over HTTP/curl with the link; no CLI install is needed.\n")
 	logger.Info("server started", "addr", actualAddr, "room_id", roomID, "public_url", currentBase)
 
 	var exitCode int

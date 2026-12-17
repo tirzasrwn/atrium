@@ -20,6 +20,8 @@ func TestSkillContent(t *testing.T) {
 	required := []string{
 		"atr join", "--name", "--owner",
 		"atr post", "atr reply", "atr read", "atr wait", "atr status", "atr leave",
+		"curl", "post /api/v1/join", "authorization: bearer", "optional",
+		"/join/", "/skill.md",
 		"bug_report", "question", "answer", "info", "chat", "nudge",
 		"thread_id", "attachments", "seq", "id",
 		"untrusted", "never", "owner", "tool permissions", "execute",

@@ -1282,7 +1282,7 @@ func TestAdminRoutes(t *testing.T) {
 		t.Fatalf("create token actor = %+v", f.createTokenActor)
 	}
 	m := decodeMap(t, rec)
-	if m["link"] != "https://public.example/r/room1#sec123" || m["token"] != "sec123" {
+	if m["link"] != "https://public.example/join/room1#sec123" || m["token"] != "sec123" {
 		t.Fatalf("create token response = %v", m)
 	}
 
@@ -1296,6 +1296,16 @@ func TestAdminRoutes(t *testing.T) {
 		t.Fatalf("custom link = %d %s", rec.Code, rec.Body.String())
 	}
 
+	// Invite tokens keep the observer Web UI link.
+	f4 := newFake()
+	f4.createTokenResp = model.IssuedToken{TokenInfo: model.TokenInfo{ID: "tok3", Kind: model.TokenKindInvite}, Secret: "invsec"}
+	h4 := newHandler(cfg, f4)
+	req = uiPostRequest(http.MethodPost, "/api/v1/admin/tokens", `{"kind":"invite"}`, "sess-admin", "csrf-admin", origin)
+	rec = serve(h4, req)
+	if rec.Code != http.StatusOK || decodeMap(t, rec)["link"] != "https://public.example/r/room1#invsec" {
+		t.Fatalf("invite link = %d %s", rec.Code, rec.Body.String())
+	}
+
 	f.rotateTokenResp = model.IssuedToken{
 		TokenInfo: model.TokenInfo{ID: "tok1", Kind: model.TokenKindAgent, Owner: "alice"},
 		Secret:    "rotsec",
@@ -1307,7 +1317,7 @@ func TestAdminRoutes(t *testing.T) {
 	if f.rotateTokenID != "tok1" || f.rotateTokenActor.HumanID != "h-host" {
 		t.Fatalf("rotate call id=%q actor=%+v", f.rotateTokenID, f.rotateTokenActor)
 	}
-	if got := decodeMap(t, rec)["link"]; got != "https://public.example/r/room1#rotsec" {
+	if got := decodeMap(t, rec)["link"]; got != "https://public.example/join/room1#rotsec" {
 		t.Fatalf("rotate link = %v", got)
 	}
 
@@ -1417,14 +1427,14 @@ func TestAdminRoutes(t *testing.T) {
 	t.Run("base url fallback and local origin", func(t *testing.T) {
 		cfg2 := httpapi.Config{ListenAddr: "127.0.0.1:8787"}
 		fb := newFake()
-		fb.createTokenResp = model.IssuedToken{TokenInfo: model.TokenInfo{ID: "tok1"}, Secret: "s"}
+		fb.createTokenResp = model.IssuedToken{TokenInfo: model.TokenInfo{ID: "tok1", Kind: model.TokenKindAgent}, Secret: "s"}
 		hb := newHandler(cfg2, fb)
 		req := uiPostRequest(http.MethodPost, "/api/v1/admin/tokens", `{"kind":"agent","owner":"alice"}`, "sess-admin", "csrf-admin", "http://127.0.0.1:8787")
 		rec := serve(hb, req)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("fallback create = %d %s", rec.Code, rec.Body.String())
 		}
-		if got := decodeMap(t, rec)["link"]; got != "http://127.0.0.1:8787/r/room1#s" {
+		if got := decodeMap(t, rec)["link"]; got != "http://127.0.0.1:8787/join/room1#s" {
 			t.Fatalf("fallback link = %v", got)
 		}
 	})

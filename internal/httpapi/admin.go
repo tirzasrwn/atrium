@@ -126,6 +126,9 @@ func (s *Server) fillTokenLink(ctx context.Context, issued *model.IssuedToken) e
 		return err
 	}
 	issued.Link = s.baseURL() + "/r/" + room.ID + "#" + issued.Secret
+	if issued.Kind == model.TokenKindAgent {
+		issued.Link = s.baseURL() + "/join/" + room.ID + "#" + issued.Secret
+	}
 	return nil
 }
 
