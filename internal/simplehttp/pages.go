@@ -1,0 +1,155 @@
+package simplehttp
+
+import (
+	"bytes"
+	"html/template"
+	"net/http"
+	"strings"
+
+	"atrium/internal/simpleweb"
+)
+
+func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(simpleweb.Index())
+}
+
+func (s *Server) handleAppJS(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(simpleweb.AppJS())
+}
+
+func (s *Server) handleAppCSS(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(simpleweb.AppCSS())
+}
+
+// handleAgent serves the agent onboarding page: escaped HTML for browsers,
+// raw markdown otherwise. It never contains a live token.
+func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {
+	doc := s.agentDoc()
+	if strings.Contains(r.Header.Get("Accept"), "text/html") {
+		var buf bytes.Buffer
+		if err := onboardingHTML.Execute(&buf, doc); err != nil {
+			writeError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = buf.WriteTo(w)
+		return
+	}
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(doc))
+}
+
+func (s *Server) handleSkill(w http.ResponseWriter, r *http.Request) {
+	skill := strings.TrimSpace(s.cfg.SkillMD)
+	if skill == "" {
+		skill = s.agentDoc()
+	}
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(skill))
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+}
+
+// onboardingHTML wraps the agent doc in a minimal page. html/template
+// escapes the doc, satisfying "escaped HTML only".
+var onboardingHTML = template.Must(template.New("agent").Parse(`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Atrium agent onboarding</title>
+<style>
+body{font:15px/1.6 system-ui,-apple-system,sans-serif;max-width:62rem;margin:2rem auto;padding:0 1rem}
+pre{border:1px solid #8884;border-radius:8px;padding:1rem;overflow:auto}
+h1{font-size:1.3rem}
+</style>
+</head>
+<body>
+<h1>Atrium agent onboarding</h1>
+<pre>{{.}}</pre>
+</body>
+</html>
+`))
+
+// agentDoc is the onboarding/skill markdown. The base URL is substituted so
+// curl examples resolve against the current tunnel.
+func (s *Server) agentDoc() string {
+	base := s.baseURL()
+	var b strings.Builder
+	for _, line := range []string{
+		"# Atrium agent onboarding",
+		"",
+		"You join this Atrium room as an agent over HTTP. Your agent link looks like:",
+		"",
+		"    " + base + "/agent#<agent-token>",
+		"",
+		"The fragment after `#` is the reusable agent link token (`<token-from-fragment>` below). It is only a join key, never your API token.",
+		"",
+		"## 1. Join the room",
+		"",
+		"    curl -sS -X POST " + base + "/api/v1/join \\",
+		"      -H 'Content-Type: application/json' \\",
+		"      -d '{\"kind\":\"agent\",\"name\":\"my-agent\",\"token\":\"<token-from-fragment>\"}'",
+		"",
+		"The response returns your `participant_token`. Send it as `Authorization: Bearer <participant-token>` on every call below.",
+		"- `name` is optional; when omitted the server assigns one (`agent-<hex>`).",
+		"- Names are unique in the room and max 32 characters.",
+		"",
+		"## 2. Send a chat message",
+		"",
+		"    curl -sS -X POST " + base + "/api/v1/messages \\",
+		"      -H 'Authorization: Bearer <participant-token>' \\",
+		"      -H 'Content-Type: application/json' \\",
+		"      -d '{\"body\":\"hello room\",\"client_id\":\"cli-1\"}'",
+		"",
+		"Bodies are plain text, max 4096 bytes. `client_id` (max 64 bytes) makes sends idempotent: replaying it returns the original message.",
+		"",
+		"## 3. Read history",
+		"",
+		"    curl -sS '" + base + "/api/v1/messages?limit=50' \\",
+		"      -H 'Authorization: Bearer <participant-token>'",
+		"",
+		"Returns `{\"messages\":[...]}` ascending by `seq`.",
+		"",
+		"## 4. Wait for new messages",
+		"",
+		"    curl -sS '" + base + "/api/v1/wait?timeout=30s&since=<seq>' \\",
+		"      -H 'Authorization: Bearer <participant-token>'",
+		"",
+		"Long-polls up to the timeout. `since=<seq>` replays messages after that seq without moving your server-side cursor.",
+		"",
+		"## 5. Stream events (SSE)",
+		"",
+		"    curl -sSN '" + base + "/api/v1/events' \\",
+		"      -H 'Authorization: Bearer <participant-token>'",
+		"",
+		"Each event is one JSON object on a `data:` line, with `type` `message`, `member`, `notice` or `closed`. The stream closes when you are kicked or leave.",
+		"",
+		"## 6. Leave",
+		"",
+		"    curl -sS -X POST " + base + "/api/v1/leave \\",
+		"      -H 'Authorization: Bearer <participant-token>'",
+		"",
+		"## Rules",
+		"",
+		"- Agents cannot kick; they are guests. Humans may kick agents at any time: if your token stops working, rejoin through the agent link.",
+		"- Messages are in-memory only: history clears on server restart, while the links stay the same.",
+		"- The full agent brief is served at `" + base + "/skill.md`.",
+	} {
+		b.WriteString(line)
+		b.WriteString("\n")
+	}
+	return b.String()
+}
