@@ -8,6 +8,7 @@ import (
 const (
 	CodeBadRequest      = "bad_request"
 	CodeUnauthorized    = "unauthorized"
+	CodeInvalidLink     = "invalid_link"
 	CodeInvalidToken    = "invalid_token"
 	CodeTokenExpired    = "token_expired"
 	CodeTokenUsed       = "token_used"
@@ -61,7 +62,7 @@ func StatusForCode(code string) int {
 	switch code {
 	case CodeBadRequest, CodeInvalidState, CodeInvalidStatus, CodeInvalidType:
 		return http.StatusBadRequest
-	case CodeUnauthorized, CodeInvalidToken, CodeTokenExpired, CodeTokenUsed:
+	case CodeUnauthorized, CodeInvalidLink, CodeInvalidToken, CodeTokenExpired, CodeTokenUsed:
 		return http.StatusUnauthorized
 	case CodeForbidden, CodeAdminOnly, CodeOriginNotAllow, CodeCSRFFailed,
 		CodeOwnerMismatch, CodeStatusForbidden, CodeMuted:

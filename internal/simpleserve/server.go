@@ -121,10 +121,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}()
 
 	var tunnelStop func()
-	if *tunnelFlag || (*publicURL == "" && *tunnelFlag) {
+	if *tunnelFlag && *publicURL == "" {
 		name, ok := tunnel.Detect()
-		if !ok {
-			fmt.Fprintln(stderr, "atr serve: cloudflared not found. Install cloudflared from https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/ or pass --public-url https://<host>")
+		if !ok || name != "cloudflared" {
+			fmt.Fprintln(stderr, "atr serve: cloudflared not found. Install cloudflared from https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/ or pass --public-url https://<host> to bring your own tunnel")
 		} else {
 			pub, stopFn, err := tunnel.Start(ctx, name, localURL)
 			if err != nil {

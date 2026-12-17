@@ -248,8 +248,8 @@ func TestJoinWrongLinkToken(t *testing.T) {
 		} else {
 			_, _, err = s.JoinAgent(tc.token, "n")
 		}
-		if errCode(t, err) != model.CodeInvalidToken {
-			t.Errorf("%s: want invalid_token, got %v", tc.name, err)
+		if errCode(t, err) != model.CodeInvalidLink {
+			t.Errorf("%s: want invalid_link, got %v", tc.name, err)
 		}
 		if strings.Contains(err.Error(), tc.token) {
 			t.Errorf("%s: error echoes raw link token: %q", tc.name, err.Error())

@@ -569,8 +569,8 @@ func TestJoinWrongLinkToken(t *testing.T) {
 			t.Fatalf("join kind %s wrong token: status %d body %s", tc.kind, r.status, r.body)
 		}
 		code, msg := r.errCode(t)
-		if code != model.CodeInvalidToken {
-			t.Fatalf("error code %q, want %q", code, model.CodeInvalidToken)
+		if code != model.CodeInvalidLink {
+			t.Fatalf("error code %q, want %q", code, model.CodeInvalidLink)
 		}
 		if !strings.Contains(msg, "invalid link") {
 			t.Fatalf("message %q must say the link is invalid", msg)

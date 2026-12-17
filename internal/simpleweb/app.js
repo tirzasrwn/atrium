@@ -21,6 +21,8 @@
     messages: new Map(), // message id -> message
     clients: new Map(),  // client_id -> message id (send dedupe)
     members: new Map(),  // member id -> {id,name,kind,online: null|true|false}
+    maxSeq: 0,
+    historyRequested: false,
     es: null,
     reconnectDelay: 750,
     reconnectTimer: null,
@@ -89,6 +91,7 @@
     state.messages.set(m.id, m);
     if (m.client_id) state.clients.set(m.client_id, m.id);
     if (m.from_id) upsertMember({ id: m.from_id, name: m.from, kind: m.from_kind });
+    if (m.seq > state.maxSeq) state.maxSeq = m.seq;
     state.items.push({ kind: "message", message: m });
     return true;
   };
@@ -330,6 +333,11 @@
     if (!ev || typeof ev.type !== "string") return;
     if (ev.type === "message") {
       if (addMessage(ev.message)) renderFeed();
+      // If the stream dropped a message earlier, the next live seq reveals the
+      // gap; refill from history so connected clients self-heal.
+      if (state.historyRequested && ev.message.seq > state.maxSeq + 1) {
+        void refetchHistory();
+      }
     } else if (ev.type === "member") {
       upsertMember(ev.member);
       renderMembers();
@@ -361,6 +369,7 @@
   var refetchHistory = async function () {
     try {
       var data = await api(API.history);
+      state.historyRequested = true;
       mergeHistory((data && data.messages) || []);
     } catch (err) {
       void err; // keep whatever feed we already have

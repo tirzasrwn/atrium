@@ -227,7 +227,7 @@ func (s *Service) JoinAgent(linkToken, name string) (string, Member, error) {
 func (s *Service) checkLinkToken(linkToken, wantHash string) error {
 	got := security.HashToken(linkToken)
 	if subtle.ConstantTimeCompare([]byte(got), []byte(wantHash)) != 1 {
-		return model.E(model.CodeInvalidToken, "invalid link token")
+		return model.E(model.CodeInvalidLink, "invalid link token")
 	}
 	return nil
 }
