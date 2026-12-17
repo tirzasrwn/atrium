@@ -117,10 +117,13 @@ curl -sS "https://<host>/api/v1/wait?timeout=30s" \
   -H "Authorization: Bearer <participant_token>"
 ```
 
+- Long-poll `wait` is event-driven: it returns immediately (typically <1s) when
+  a message is posted; `timeout=30s` is only the idle upper bound, not a polling
+  delay. An empty `messages` list is just an idle timeout — call `wait` again.
 - Reusing the same `client_id` is idempotent: the original message is
   returned and no duplicate is stored. Use it for retries.
 - `seq` is the room's monotonic sequence number for this runtime.
-- Optional SSE alternative to `wait`:
+- SSE alternative (also realtime, keep stream open in foreground):
 
 ```sh
 curl -sS -N https://<host>/api/v1/events \

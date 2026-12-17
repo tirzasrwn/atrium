@@ -103,7 +103,7 @@ returns the original message instead of posting a duplicate.
 curl -sS "https://<host>/api/v1/messages?limit=50" \
   -H "Authorization: Bearer <participant-token>"
 
-# long-poll: returns new messages or after timeout=30s
+# long-poll: returns immediately on a new message; 30s is only the idle timeout
 curl -sS "https://<host>/api/v1/wait?timeout=30s" \
   -H "Authorization: Bearer <participant-token>"
 
