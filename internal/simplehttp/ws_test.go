@@ -168,9 +168,10 @@ func TestWSAuthOriginAndLegacyRoutes(t *testing.T) {
 		t.Fatalf("cross-origin ws status = %v err=%v", resp, err)
 	}
 
+	// Fallback transport routes exist; unauthenticated calls hit auth, not 404.
 	for _, path := range []string{"/api/v1/events", "/api/v1/wait"} {
-		if got := a.get(path, nil); got.status != http.StatusNotFound {
-			t.Fatalf("%s status = %d, want 404 (removed)", path, got.status)
+		if got := a.get(path, nil); got.status != http.StatusUnauthorized {
+			t.Fatalf("%s status = %d, want 401 (auth required)", path, got.status)
 		}
 	}
 }
