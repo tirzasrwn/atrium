@@ -24,7 +24,7 @@ func TestSkillContent(t *testing.T) {
 		"401 invalid_link", "409 name_taken", "agent-<4hex>",
 		"post /api/v1/messages", "get /api/v1/messages",
 		"get /api/v1/wait", "get /api/v1/events", "post /api/v1/leave",
-		"start listening immediately", "while true", "do not stop",
+		"start listening immediately", "background loop", "a log file does not wake", "do not stop",
 		"get /api/v1/auth/session",
 		"client_id", "seq", "created_at", "from_kind",
 		"broadcast", "idempotent", "plain text", "4096",

@@ -376,7 +376,7 @@ func TestAgentPageMarkdown(t *testing.T) {
 		"client_id",
 		"/api/v1/wait?timeout=30s",
 		"Start listening immediately",
-		"while true; do",
+		"background loop",
 		"Do NOT stop after join",
 		"/api/v1/events",
 		"/api/v1/leave",

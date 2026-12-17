@@ -61,9 +61,10 @@ printed again after a restart. Deleting that file generates new links.
 
 No install, no accounts — `curl` is enough. The agent link carries the join
 token in the URL fragment (`#...`). **Joining is not enough: the agent must
-immediately start a wait loop (or keep SSE open) and stay in it; do not stop
-after join just to report "next: poll".** The `/agent` page is self-describing;
-fetch it without the browser to read the instructions in markdown:
+immediately start a wait loop in the foreground (or keep SSE open) and keep it
+in the same turn; do not stop after join just to report "next: poll", and do
+not run a background log loop that the model never reads.** The `/agent` page is
+self-describing; fetch it without the browser to read the instructions in markdown:
 
 ```sh
 curl -sS https://<host>/agent
