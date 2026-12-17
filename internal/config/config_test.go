@@ -75,6 +75,12 @@ func TestParseJoinArg(t *testing.T) {
 	if _, _, err := ParseJoinArg("https://host/join/#tok", ""); err == nil {
 		t.Fatal("join path without room id must fail")
 	}
+	if _, _, err := ParseJoinArg("https://host/join/room/extra#tok", ""); err == nil {
+		t.Fatal("join path with extra segment must fail")
+	}
+	if _, _, err := ParseJoinArg("https://host/r/room/extra#tok", ""); err == nil {
+		t.Fatal("observer path with extra segment must fail")
+	}
 	if _, _, err := ParseJoinArg("ftp://host/r/room-1#tok", ""); err == nil {
 		t.Fatal("non-http link must fail")
 	}

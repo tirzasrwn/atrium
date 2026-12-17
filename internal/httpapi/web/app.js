@@ -52,13 +52,18 @@
     const el = $("notice");
     if (!el) return;
     if (noticeTimer) clearTimeout(noticeTimer);
-    el.textContent = message || "";
+    const text = $("notice-text");
+    if (text) {
+      text.textContent = message || "";
+    } else {
+      el.textContent = message || "";
+    }
     el.hidden = !message;
     el.classList.toggle("error", !!isError);
-    if (message) {
+    if (message && !isError) {
       noticeTimer = setTimeout(function () {
         el.hidden = true;
-      }, isError ? 8000 : 4500);
+      }, 4500);
     }
   }
 
@@ -256,7 +261,7 @@
       renderFeed();
     } finally {
       loadOlderBusy = false;
-      if (version === filterVersion) updateLoadOlderControl();
+      updateLoadOlderControl();
     }
   }
 
@@ -610,21 +615,16 @@
   }
 
   function threadTitle(threadId, messages) {
-    const inThread = messages.filter(function (m) {
-      return m.thread_id === threadId || m.id === threadId;
-    });
-    const root = inThread.find(function (m) { return m.id === threadId; }) || inThread.slice().sort(function (a, b) {
-      return (a.seq || 0) - (b.seq || 0);
-    })[0];
+    const root = messages.find(function (m) { return m.id === threadId; }) || null;
     if (root) {
       const snippet = plainSnippet(root.body, 80);
       return {
-        title: snippet || "Thread #" + root.seq,
-        subtitle: "#" + root.seq + " · " + (root.from || "?") + " → " + (root.to || "?"),
+        title: "#" + root.seq + " · " + (root.from || "?") + " → " + (root.to || "?"),
+        subtitle: snippet || "(no text)",
         root: root
       };
     }
-    return { title: "Thread #" + threadId, subtitle: "", root: null };
+    return { title: "Thread", subtitle: "Root message is outside the loaded page.", root: null };
   }
 
   function renderFeed() {
@@ -632,6 +632,7 @@
     if (!feed) return;
     feed.replaceChildren();
     updateLoadOlderControl();
+    renderNudgeThreads();
     const messages = state.messages.slice().sort(function (a, b) {
       return (a.seq || 0) - (b.seq || 0);
     });
@@ -699,7 +700,7 @@
       if (info.subtitle) {
         const subtitle = document.createElement("p");
         subtitle.className = "thread-subtitle";
-        subtitle.textContent = info.subtitle + " · ID " + key;
+        subtitle.textContent = info.subtitle;
         section.append(subtitle);
       }
       if (thread && thread.paused) {
@@ -1109,6 +1110,10 @@
         $("claim-error").textContent = err && err.message ? err.message : "Could not claim invite.";
         $("claim-error").hidden = false;
       }
+    });
+
+    $("notice-dismiss").addEventListener("click", function () {
+      $("notice").hidden = true;
     });
 
     $("tab-monitor").addEventListener("click", function () { showTab("monitor"); });

@@ -150,6 +150,10 @@ main { max-width: 1440px; margin: 0 auto; padding: 18px 24px 48px; }
   margin-bottom: 16px;
   background: var(--warn-bg);
   color: var(--warn-text);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
 }
 .notice.error { background: var(--paused-bg); color: var(--paused-text); }
 

@@ -284,8 +284,8 @@ func ParseJoinArg(arg, urlFlag string) (baseURL, token string, err error) {
 		case strings.HasPrefix(u.Path, "/join/"):
 			roomPart = strings.TrimPrefix(u.Path, "/join/")
 		}
-		if roomPart == "" || u.Path == "/r" || u.Path == "/join" {
-			return "", "", errors.New("invalid join link: missing room id")
+		if roomPart == "" || u.Path == "/r" || u.Path == "/join" || strings.Contains(roomPart, "/") || roomPart == "." || roomPart == ".." {
+			return "", "", errors.New("invalid join link: missing or invalid room id")
 		}
 		base := u.Scheme + "://" + u.Host
 		if strings.TrimSpace(urlFlag) != "" {

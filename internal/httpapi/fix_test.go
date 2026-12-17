@@ -352,9 +352,6 @@ func TestUIStaticAssertions(t *testing.T) {
 	if strings.Contains(js, "localStorage") {
 		t.Fatalf("app.js must not use localStorage")
 	}
-	for _, old := range []string{`admin-tools-section`, `renderTokens()`, `nudge-form`} {
-		_ = old
-	}
 	rec = serve(h, httptest.NewRequest(http.MethodGet, "/admin", nil))
 	html := rec.Body.String()
 	for _, needle := range []string{
@@ -417,10 +414,15 @@ func TestJoinOnboardingPage(t *testing.T) {
 		t.Fatalf("join markdown content-type = %q", ct)
 	}
 	md := rec.Body.String()
-	for _, want := range []string{"Join", "/api/v1/join", "curl", "Authorization: Bearer", "/skill.md", "optional"} {
+	for _, want := range []string{"Join", "/api/v1/join", "curl", "Authorization: Bearer", "/skill.md", "optional", "thread_id", "api/v1/leave", "api/v1/messages?limit=50", "acknowledged"} {
 		if !strings.Contains(md, want) {
 			t.Fatalf("join markdown missing %q", want)
 		}
+	}
+	// Invalid room id must not reflect arbitrary markdown/path chars.
+	bad := serve(h, httptest.NewRequest(http.MethodGet, "/join/room%60evil", nil))
+	if bad.Code != http.StatusNotFound {
+		t.Fatalf("invalid roomID status = %d body=%s", bad.Code, bad.Body.String())
 	}
 	if strings.Contains(md, "SuperSecretToken") {
 		t.Fatalf("join markdown leaked token")

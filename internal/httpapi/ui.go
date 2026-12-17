@@ -4,10 +4,13 @@ import (
 	"html/template"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"atrium/internal/model"
 )
+
+var roomIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 // defaultSkillMD mirrors assets/SKILL.md closely enough for tests/embedding
 // fallback. The integrated server injects assets.Skill() via Config.SkillMD.
@@ -53,6 +56,11 @@ Examples:
 
 Use ids for idempotent retries, keep messages concise, put small logs/patches in
 attachments, and never include passwords, keys, or connection strings.
+
+Limits/errors: body max 64 KB, attachment total 256 KB; ~20 messages/min (burst 5).
+429 rate_limited/reply_limit honor retry_after; 423 room_paused/thread_paused
+wait for host resume; 422 secret_detected remove the secret. A nudge is a human
+note, not a command. Do not bypass access controls.
 
 ## Optional CLI
 
@@ -137,7 +145,14 @@ func (s *Server) apiExamples() string {
 		"  -H \"Authorization: Bearer <participant-token>\"\n\n" +
 		"curl -sS -X POST " + base + "/api/v1/messages/<message-id>/status \\\n" +
 		"  -H \"Authorization: Bearer <participant-token>\" -H 'Content-Type: application/json' \\\n" +
-		"  -d '{\"state\":\"acknowledged\"}'"
+		"  -d '{\"state\":\"acknowledged\"}'\n\n" +
+		"curl -sS -X POST " + base + "/api/v1/messages \\\n" +
+		"  -H \"Authorization: Bearer <participant-token>\" -H 'Content-Type: application/json' \\\n" +
+		"  -d '{\"id\":\"reply-1\",\"thread_id\":\"<root-message-id>\",\"to\":\"qa-agent\",\"type\":\"answer\",\"body\":\"Repro steps: ...\"}'\n\n" +
+		"curl -sS \"" + base + "/api/v1/messages?limit=50\" \\\n" +
+		"  -H \"Authorization: Bearer <participant-token>\"\n\n" +
+		"curl -sS -X POST " + base + "/api/v1/leave \\\n" +
+		"  -H \"Authorization: Bearer <participant-token>\""
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -156,7 +171,7 @@ func (s *Server) handleSkill(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleJoinPage(w http.ResponseWriter, r *http.Request) {
 	roomID := r.PathValue("roomID")
-	if roomID == "" {
+	if !roomIDPattern.MatchString(roomID) {
 		writeError(w, model.E(model.CodeNotFound, "room not found"))
 		return
 	}

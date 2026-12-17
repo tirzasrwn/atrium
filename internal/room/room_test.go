@@ -519,7 +519,7 @@ func TestTokenAdminCRUD(t *testing.T) {
 }
 
 func TestQueriesAuthAndOnline(t *testing.T) {
-	f := newFixture(t, func(c *model.Config) { c.OnlineWindow = 5 * time.Millisecond })
+	f := newFixture(t, func(c *model.Config) { c.OnlineWindow = 100 * time.Millisecond })
 	admin := f.adminActor()
 	obs, obsSA := f.observer("qa")
 	_, agent, rawAgent := f.join(admin, "qa", "agentqa")
@@ -533,7 +533,7 @@ func TestQueriesAuthAndOnline(t *testing.T) {
 	wantCode(t, err, model.CodeForbidden)
 
 	// Authenticated request touches last_seen, then goes offline after window.
-	time.Sleep(10 * time.Millisecond)
+	time.Sleep(150 * time.Millisecond)
 	ps, err := f.svc.Participants(f.ctx, admin)
 	if err != nil || len(ps) != 1 || ps[0].Online || ps[0].Owner != "qa" || ps[0].Name != "agentqa" {
 		t.Fatalf("participants: %#v err=%v", ps, err)
@@ -549,7 +549,7 @@ func TestQueriesAuthAndOnline(t *testing.T) {
 	if err != nil || len(ps) != 1 || !ps[0].Online {
 		t.Fatalf("fresh auth should be online: %#v err=%v", ps, err)
 	}
-	time.Sleep(10 * time.Millisecond)
+	time.Sleep(150 * time.Millisecond)
 
 	// SSE subscriber counts online even without requests.
 	ctx, cancel := context.WithCancel(context.Background())
@@ -565,7 +565,7 @@ func TestQueriesAuthAndOnline(t *testing.T) {
 	}
 
 	// Humans list and SSE online overlay.
-	time.Sleep(10 * time.Millisecond)
+	time.Sleep(150 * time.Millisecond)
 	hs, err := f.svc.Humans(f.ctx, obs)
 	if err != nil || len(hs) != 2 {
 		t.Fatalf("humans: %#v err=%v", hs, err)
