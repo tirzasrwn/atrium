@@ -1,0 +1,705 @@
+// Package simple implements the in-memory chat-room core for Atrium
+// v1-simple: reusable link tokens, live members, an in-memory message ring,
+// per-member long-poll wait cursors and an SSE event hub. Nothing here is
+// persisted; link/pairing state lives in internal/roomstate.
+package simple
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"atrium/internal/model"
+	"atrium/internal/security"
+)
+
+const (
+	// defaultMaxHistory is used when Config.MaxHistory is unset.
+	defaultMaxHistory = 500
+	// onlineWindow is how long after the last authenticated request or a live
+	// event subscription a member still counts as online.
+	onlineWindow     = 60 * time.Second
+	maxNameRunes     = 32
+	maxBodyBytes     = 4096
+	maxClientIDBytes = 64
+	defaultListLimit = 100
+	maxListLimit     = 500
+	// sseBuffer is the per-subscriber event buffer; events are dropped, not
+	// blocked, for slower readers.
+	sseBuffer = 64
+)
+
+// Event types carried on subscription channels.
+const (
+	EventMessage = "message"
+	EventMember  = "member"
+	EventNotice  = "notice"
+	EventClosed  = "closed"
+)
+
+// Kind is a member kind: KindHuman or KindAgent.
+type Kind string
+
+const (
+	// KindHuman marks chat participants joining via the human link.
+	KindHuman Kind = "human"
+	// KindAgent marks agent participants joining via the agent link.
+	KindAgent Kind = "agent"
+)
+
+// Links carries the room's link token hashes as configured.
+type Links struct {
+	HumanTokenHash string
+	AgentTokenHash string
+}
+
+// Member is a live room participant.
+type Member struct {
+	ID         string     `json:"id"`
+	Name       string     `json:"name"`
+	Kind       Kind       `json:"kind"`
+	Online     bool       `json:"online"`
+	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
+	JoinedAt   time.Time  `json:"joined_at"`
+}
+
+// Message is a chat message.
+type Message struct {
+	Seq       int64     `json:"seq"`
+	ID        string    `json:"id"`
+	ClientID  string    `json:"client_id,omitempty"`
+	FromID    string    `json:"from_id"`
+	From      string    `json:"from"`
+	FromKind  string    `json:"from_kind"`
+	Body      string    `json:"body"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Room identifies the single room the service hosts.
+type Room struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Event is a realtime room event (SSE payload).
+type Event struct {
+	Type    string   `json:"type"`
+	Seq     int64    `json:"seq,omitempty"`
+	Message *Message `json:"message,omitempty"`
+	Member  *Member  `json:"member,omitempty"`
+	Notice  string   `json:"notice,omitempty"`
+}
+
+// ListFilter selects a message range: seq > Since, seq < Before. A zero
+// Since or Before means "no bound on that side". Limit <= 0 means the
+// default; values above maxListLimit are clamped.
+type ListFilter struct {
+	Since  int64
+	Before int64
+	Limit  int
+}
+
+// Config configures a room service.
+type Config struct {
+	Room           Room
+	HumanTokenHash string
+	AgentTokenHash string
+	MaxHistory     int
+	Now            func() time.Time
+}
+
+// memberState is the live server-side record of one participant.
+type memberState struct {
+	member    Member
+	tokenHash string
+	lastSeen  time.Time
+	cursor    int64
+	notify    chan struct{}
+}
+
+func (st *memberState) touch(now time.Time) { st.lastSeen = now }
+
+// memberView snapshots the member with a fresh LastSeenAt pointer and an
+// Online value of sse || (last request within onlineWindow).
+func (st *memberState) memberView(now time.Time, sse bool) Member {
+	m := st.member
+	t := st.lastSeen
+	m.LastSeenAt = &t
+	m.Online = sse || now.Sub(t) <= onlineWindow
+	return m
+}
+
+// Service is the in-memory room core. All exported methods are safe for
+// concurrent use.
+type Service struct {
+	humanHash  string
+	agentHash  string
+	maxHistory int
+	now        func() time.Time
+
+	mu sync.Mutex
+	// Guards everything below.
+	room        Room
+	members     map[string]*memberState       // by member ID
+	names       map[string]string             // lower(name) -> member ID
+	tokens      map[string]string             // token hash -> member ID
+	idempotency map[string]map[string]Message // member ID -> clientID -> Message
+	seq         int64
+	pubOrder    int64
+	history     []Message
+	closed      bool
+	hub         *hub
+}
+
+// publishLocked stamps the event with room-order and queues it for the hub;
+// callers must hold s.mu so orders match true publish order.
+func (s *Service) publishLocked(ev Event) {
+	s.pubOrder++
+	s.hub.publish(queuedEvent{order: s.pubOrder, ev: ev})
+}
+
+// New builds a room service. MaxHistory zero means the 500-message default.
+func New(cfg Config) (*Service, error) {
+	if cfg.Room.ID == "" || cfg.Room.Name == "" {
+		return nil, model.E(model.CodeBadRequest, "room id and name are required")
+	}
+	if cfg.HumanTokenHash == "" || cfg.AgentTokenHash == "" {
+		return nil, model.E(model.CodeBadRequest, "human and agent link token hashes are required")
+	}
+	if cfg.MaxHistory < 0 {
+		return nil, model.E(model.CodeBadRequest, "max history must not be negative")
+	}
+	if cfg.MaxHistory == 0 {
+		cfg.MaxHistory = defaultMaxHistory
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	room := cfg.Room
+	if room.CreatedAt.IsZero() {
+		room.CreatedAt = now()
+	}
+	s := &Service{
+		humanHash:   cfg.HumanTokenHash,
+		agentHash:   cfg.AgentTokenHash,
+		maxHistory:  cfg.MaxHistory,
+		now:         now,
+		room:        room,
+		members:     map[string]*memberState{},
+		names:       map[string]string{},
+		tokens:      map[string]string{},
+		idempotency: map[string]map[string]Message{},
+	}
+	s.hub = newHub()
+	go s.hub.run()
+	return s, nil
+}
+
+// JoinHuman admits a human via the reusable human link token. The returned
+// token is the human session token.
+func (s *Service) JoinHuman(linkToken, name string) (string, Member, error) {
+	if err := s.checkLinkToken(linkToken, s.humanHash); err != nil {
+		return "", Member{}, err
+	}
+	return s.join(KindHuman, strings.TrimSpace(name))
+}
+
+// JoinAgent admits an agent via the reusable agent link token. The returned
+// token is the agent participant (bearer) token.
+func (s *Service) JoinAgent(linkToken, name string) (string, Member, error) {
+	if err := s.checkLinkToken(linkToken, s.agentHash); err != nil {
+		return "", Member{}, err
+	}
+	return s.join(KindAgent, strings.TrimSpace(name))
+}
+
+// checkLinkToken compares a link token to a stored SHA-256 hash in constant
+// time. Errors never echo the raw token.
+func (s *Service) checkLinkToken(linkToken, wantHash string) error {
+	got := security.HashToken(linkToken)
+	if subtle.ConstantTimeCompare([]byte(got), []byte(wantHash)) != 1 {
+		return model.E(model.CodeInvalidToken, "invalid link token")
+	}
+	return nil
+}
+
+func (s *Service) join(kind Kind, name string) (string, Member, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return "", Member{}, errRoomClosed()
+	}
+	if name == "" && kind == KindHuman {
+		return "", Member{}, model.E(model.CodeBadRequest, "name is required")
+	}
+	if utf8.RuneCountInString(name) > maxNameRunes {
+		return "", Member{}, model.E(model.CodeBadRequest, "name is too long (max %d characters)", maxNameRunes)
+	}
+	if name == "" {
+		auto, err := s.autoAgentNameLocked()
+		if err != nil {
+			return "", Member{}, err
+		}
+		name = auto
+	}
+	key := strings.ToLower(name)
+	if _, exists := s.names[key]; exists {
+		return "", Member{}, model.E(model.CodeNameTaken, "name %q is already taken in this room; pick another", name)
+	}
+	rawToken, err := security.RandomToken(24)
+	if err != nil {
+		return "", Member{}, model.E(model.CodeInternal, "generate member token: %v", err)
+	}
+	nowT := s.now()
+	id := newID(kindPrefix(kind))
+	m := Member{ID: id, Name: name, Kind: kind, Online: true, JoinedAt: nowT}
+	st := &memberState{
+		member:    m,
+		tokenHash: security.HashToken(rawToken),
+		lastSeen:  nowT,
+		notify:    make(chan struct{}, 16),
+	}
+	s.members[id] = st
+	s.names[key] = id
+	s.tokens[st.tokenHash] = id
+	s.bumpWaitersLocked()
+	view := st.memberView(nowT, false)
+	s.publishLocked(Event{Type: EventMember, Member: &view})
+	s.publishLocked(Event{Type: EventNotice, Notice: name + " joined"})
+	return rawToken, view, nil
+}
+
+// AuthorizeHuman resolves a human session token to its live member, or an
+// error. Counts as live activity for the online window.
+func (s *Service) AuthorizeHuman(sessionToken string) (Member, error) {
+	return s.authorize(sessionToken, KindHuman)
+}
+
+// AuthorizeAgent resolves an agent participant (bearer) token to its live
+// member, or an error.
+func (s *Service) AuthorizeAgent(participantToken string) (Member, error) {
+	return s.authorize(participantToken, KindAgent)
+}
+
+func (s *Service) authorize(rawToken string, want Kind) (Member, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return Member{}, errRoomClosed()
+	}
+	id, ok := s.tokens[security.HashToken(rawToken)]
+	if !ok {
+		return Member{}, model.E(model.CodeInvalidToken, "invalid or expired token")
+	}
+	st, ok := s.members[id]
+	if !ok {
+		return Member{}, errNotMember()
+	}
+	if st.member.Kind != want {
+		return Member{}, model.E(model.CodeInvalidToken, "token is not valid for this access kind")
+	}
+	nowT := s.now()
+	st.touch(nowT)
+	return st.memberView(nowT, false), nil
+}
+
+// PostMessage validates, stamps and stores a message, then fans it out to
+// waiters and subscribers. A repeated non-empty clientID from the same
+// member returns the original message unchanged (no new seq).
+func (s *Service) PostMessage(member Member, body, clientID string) (Message, error) {
+	body = strings.TrimSpace(body)
+	if len(body) == 0 {
+		return Message{}, model.E(model.CodeBadRequest, "message body is required")
+	}
+	if len(body) > maxBodyBytes {
+		return Message{}, model.E(model.CodeBadRequest, "message body is too large (max %d bytes)", maxBodyBytes)
+	}
+	if len(clientID) > maxClientIDBytes {
+		return Message{}, model.E(model.CodeBadRequest, "client_id is too long (max %d bytes)", maxClientIDBytes)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return Message{}, errRoomClosed()
+	}
+	st, ok := s.members[member.ID]
+	if !ok {
+		return Message{}, errNotMember()
+	}
+	if clientID != "" {
+		if prev, ok := s.idempotency[member.ID][clientID]; ok {
+			return prev, nil
+		}
+	}
+	s.seq++
+	nowT := s.now()
+	msg := Message{
+		Seq:       s.seq,
+		ID:        newID("m_"),
+		ClientID:  clientID,
+		FromID:    st.member.ID,
+		From:      st.member.Name,
+		FromKind:  string(st.member.Kind),
+		Body:      body,
+		CreatedAt: nowT,
+	}
+	s.history = append(s.history, msg)
+	if len(s.history) > s.maxHistory {
+		drop := len(s.history) - s.maxHistory
+		copy(s.history, s.history[drop:])
+		for i := s.maxHistory; i < len(s.history); i++ {
+			s.history[i] = Message{} // release refs earlier than the next append
+		}
+		s.history = s.history[:s.maxHistory]
+	}
+	st.touch(nowT)
+	if clientID != "" {
+		byMember := s.idempotency[member.ID]
+		if byMember == nil {
+			byMember = map[string]Message{}
+			s.idempotency[member.ID] = byMember
+		}
+		byMember[clientID] = msg
+	}
+	msgCopy := msg
+	s.publishLocked(Event{Type: EventMessage, Seq: msg.Seq, Message: &msgCopy})
+	s.bumpWaitersLocked()
+	return msg, nil
+}
+
+// ListMessages returns history filtered by the filter, ascending by seq.
+// At most `limit` newest messages in range are returned.
+func (s *Service) ListMessages(filter ListFilter) ([]Message, error) {
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = defaultListLimit
+	}
+	if limit > maxListLimit {
+		limit = maxListLimit
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, errRoomClosed()
+	}
+	out := make([]Message, 0, len(s.history))
+	for _, m := range s.history {
+		if filter.Since > 0 && m.Seq <= filter.Since {
+			continue
+		}
+		if filter.Before > 0 && m.Seq >= filter.Before {
+			continue
+		}
+		out = append(out, m)
+	}
+	if len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out, nil
+}
+
+// Wait long-polls for messages after the member's server-side cursor (or
+// sinceOverride for replay-only calls, which never advances the cursor).
+// It returns ascending messages, []Message{} plus nil on timeout. Membership
+// is re-checked on every wake; the timeout is wall-clock time.
+func (s *Service) Wait(member Member, timeout time.Duration, sinceOverride *int64) ([]Message, error) {
+	if timeout < 0 {
+		timeout = 0
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return nil, errRoomClosed()
+		}
+		st, ok := s.members[member.ID]
+		if !ok {
+			s.mu.Unlock()
+			return nil, errNotMember()
+		}
+		threshold := st.cursor
+		if sinceOverride != nil {
+			threshold = *sinceOverride
+		}
+		msgs := messagesSince(s.history, threshold)
+		st.touch(s.now())
+		notifyCh := st.notify
+		if len(msgs) > 0 {
+			if sinceOverride == nil {
+				st.cursor = msgs[len(msgs)-1].Seq
+			}
+			s.mu.Unlock()
+			return msgs, nil
+		}
+		s.mu.Unlock()
+
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			return []Message{}, nil
+		}
+		timer := time.NewTimer(remain)
+		select {
+		case _, open := <-notifyCh:
+			if !timer.Stop() {
+				<-timer.C
+			}
+			if !open {
+				return nil, errRoomClosed()
+			}
+		case <-timer.C:
+			return []Message{}, nil
+		}
+	}
+}
+
+// Members lists all live members; any authenticated member may call it.
+func (s *Service) Members(actor Member) ([]Member, error) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, errRoomClosed()
+	}
+	st, ok := s.members[actor.ID]
+	if !ok {
+		s.mu.Unlock()
+		return nil, errNotMember()
+	}
+	nowT := s.now()
+	st.touch(nowT)
+	out := make([]Member, 0, len(s.members))
+	for _, ms := range s.members {
+		out = append(out, ms.memberView(nowT, false))
+	}
+	s.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].JoinedAt.Equal(out[j].JoinedAt) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].JoinedAt.Before(out[j].JoinedAt)
+	})
+	sse := s.hub.subscribedMembers()
+	if sse != nil {
+		for i := range out {
+			if sse[out[i].ID] {
+				out[i].Online = true
+			}
+		}
+	}
+	return out, nil
+}
+
+// Kick evicts an agent: only a live human may kick, only an agent may be
+// kicked. The target's token is revoked, its SSE channels are closed with a
+// closed event, and member + notice events are broadcast. Kicking a human
+// is 403; an unknown target is 404.
+func (s *Service) Kick(actor Member, targetID string) (Member, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return Member{}, errRoomClosed()
+	}
+	actorSt, ok := s.members[actor.ID]
+	if !ok {
+		return Member{}, errNotMember()
+	}
+	actorSt.touch(s.now())
+	if actorSt.member.Kind != KindHuman {
+		return Member{}, model.E(model.CodeForbidden, "only humans can kick")
+	}
+	targetSt, ok := s.members[targetID]
+	if !ok {
+		return Member{}, model.E(model.CodeNotFound, "participant not found")
+	}
+	if targetSt.member.Kind != KindAgent {
+		return Member{}, model.E(model.CodeForbidden, "humans cannot kick other humans")
+	}
+	removed := targetSt.memberView(s.now(), false)
+	removed.Online = false
+	evictNotify := targetSt.notify
+	delete(s.members, targetID)
+	delete(s.names, strings.ToLower(targetSt.member.Name))
+	delete(s.tokens, targetSt.tokenHash)
+	delete(s.idempotency, targetID)
+	s.bumpWaitersLocked()
+	// The evicted member may be mid-Wait: wake it so it re-checks membership.
+	select {
+	case evictNotify <- struct{}{}:
+	default:
+	}
+	kicked := removed
+	s.publishLocked(Event{Type: EventMember, Member: &kicked})
+	s.publishLocked(Event{Type: EventNotice, Notice: fmt.Sprintf("%s kicked %s", actorSt.member.Name, targetSt.member.Name)})
+	s.hub.closeMember(targetID)
+	return removed, nil
+}
+
+// Leave removes the member: token revoked, SSE closed with a closed event,
+// member + notice events broadcast, and the name freed for reuse.
+func (s *Service) Leave(actor Member) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errRoomClosed()
+	}
+	st, ok := s.members[actor.ID]
+	if !ok {
+		return errNotMember()
+	}
+	left := st.memberView(s.now(), false)
+	left.Online = false
+	leaveNotify := st.notify
+	delete(s.members, actor.ID)
+	delete(s.names, strings.ToLower(st.member.Name))
+	delete(s.tokens, st.tokenHash)
+	delete(s.idempotency, actor.ID)
+	s.bumpWaitersLocked()
+	select {
+	case leaveNotify <- struct{}{}:
+	default:
+	}
+	leftMember := left
+	s.publishLocked(Event{Type: EventMember, Member: &leftMember})
+	s.publishLocked(Event{Type: EventNotice, Notice: fmt.Sprintf("%s left", st.member.Name)})
+	s.hub.closeMember(actor.ID)
+	return nil
+}
+
+// Subscribe registers a live event stream for the member. The returned
+// channel is closed by the hub when the member is kicked or leaves, when
+// Close runs, or (via ctx) when the caller cancels. Events are dropped, not
+// blocked, for slow readers.
+func (s *Service) Subscribe(ctx context.Context, member Member) (<-chan Event, error) {
+	s.mu.Lock()
+	order := s.pubOrder
+	_, live := s.members[member.ID]
+	isClosed := s.closed
+	if live && !isClosed {
+		if st := s.members[member.ID]; st != nil {
+			st.touch(s.now())
+		}
+	}
+	s.mu.Unlock()
+	if isClosed {
+		return nil, errRoomClosed()
+	}
+	if !live {
+		return nil, errNotMember()
+	}
+	sub := s.hub.register(member.ID, order)
+	if sub == nil {
+		return nil, errRoomClosed()
+	}
+	if ctx != nil {
+		if done := ctx.Done(); done != nil {
+			go func() {
+				select {
+				case <-done:
+					s.hub.unregister(sub)
+				case <-sub.dead:
+				}
+			}()
+		}
+	}
+	return sub.ch, nil
+}
+
+// Close shuts the room down: all waiters are woken, all subscriber channels
+// are closed and the hub exits. Close is idempotent.
+func (s *Service) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.closed = true
+	for _, st := range s.members {
+		close(st.notify)
+	}
+	s.hub.close()
+}
+
+// bumpWaitersLocked nudges every member's wait channel; callers must hold
+// s.mu. Sends are nonblocking so a slow consumer never stalls the room.
+func (s *Service) bumpWaitersLocked() {
+	for _, st := range s.members {
+		select {
+		case st.notify <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// autoAgentNameLocked allocates agent-<4hex>, retrying on collision.
+func (s *Service) autoAgentNameLocked() (string, error) {
+	try := func(n int) (string, error) {
+		h, err := randHex(n)
+		if err != nil {
+			return "", model.E(model.CodeInternal, "generate agent name: %v", err)
+		}
+		return "agent-" + h, nil
+	}
+	for i := 0; i < 8; i++ {
+		name, err := try(2) // 4 hex characters
+		if err != nil {
+			return "", err
+		}
+		if _, exists := s.names[strings.ToLower(name)]; !exists {
+			return name, nil
+		}
+	}
+	for i := 0; i < 8; i++ {
+		name, err := try(6) // wider space before giving up
+		if err != nil {
+			return "", err
+		}
+		if _, exists := s.names[strings.ToLower(name)]; !exists {
+			return name, nil
+		}
+	}
+	return "", model.E(model.CodeConflict, "could not allocate a free agent name")
+}
+
+// kindPrefix returns the member-ID prefix for a kind.
+func kindPrefix(kind Kind) string {
+	if kind == KindAgent {
+		return "agt_"
+	}
+	return "hum_"
+}
+
+// newID builds a random, prefixed identifier; the nanosecond fallback keeps
+// the function total even if the CSPRNG fails.
+func newID(prefix string) string {
+	raw, err := security.RandomToken(6)
+	if err != nil {
+		return fmt.Sprintf("%s%010x", prefix, time.Now().UnixNano())
+	}
+	return prefix + raw
+}
+
+// randHex returns n random bytes as lowercase hex (2n characters).
+func randHex(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func errNotMember() error {
+	return model.E(model.CodeInvalidToken, "membership is no longer active")
+}
+
+func errRoomClosed() error {
+	return model.E(model.CodeConflict, "room is shutting down")
+}
