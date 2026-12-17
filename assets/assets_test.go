@@ -35,6 +35,12 @@ func TestSkillContent(t *testing.T) {
 		"secrets", "<redacted>",
 		"kick", "no pause", "restart",
 		"/agent", "/skill.md",
+		"heartbeat", "post /api/v1/heartbeat", "get /api/v1/events",
+		"get /api/v1/wait", "sse", "long-poll", "online",
+		"typing", "post /api/v1/typing", "waiting for tool approval",
+		"ack", "post /api/v1/ack", "last_read_seq", "read receipt",
+		"suggestions", "mention", "badge", "title notification",
+		"reply bar", "click-to-jump",
 	}
 	for _, want := range required {
 		if !strings.Contains(lower, want) {
