@@ -43,6 +43,8 @@ const (
 	EventNotice  = "notice"
 	EventClosed  = "closed"
 	EventOwner   = "owner"
+	EventTyping  = "typing"
+	EventAck     = "ack"
 )
 
 // Kind is a member kind: KindHuman or KindAgent.
@@ -69,13 +71,14 @@ type Owner struct {
 
 // Member is a live room participant.
 type Member struct {
-	ID         string     `json:"id"`
-	Name       string     `json:"name"`
-	Kind       Kind       `json:"kind"`
-	Owner      *Owner     `json:"owner,omitempty"`
-	Online     bool       `json:"online"`
-	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
-	JoinedAt   time.Time  `json:"joined_at"`
+	ID          string     `json:"id"`
+	Name        string     `json:"name"`
+	Kind        Kind       `json:"kind"`
+	Owner       *Owner     `json:"owner,omitempty"`
+	Online      bool       `json:"online"`
+	LastSeenAt  *time.Time `json:"last_seen_at,omitempty"`
+	JoinedAt    time.Time  `json:"joined_at"`
+	LastReadSeq int64      `json:"last_read_seq,omitempty"`
 }
 
 // ReplyRef snapshots the parent message quoted by a reply.
@@ -113,6 +116,7 @@ type Event struct {
 	Message *Message `json:"message,omitempty"`
 	Member  *Member  `json:"member,omitempty"`
 	Notice  string   `json:"notice,omitempty"`
+	Text    string   `json:"text,omitempty"`
 }
 
 // ListFilter selects a message range: seq > Since, seq < Before. A zero
@@ -135,13 +139,14 @@ type Config struct {
 
 // memberState is the live server-side record of one participant.
 type memberState struct {
-	member    Member
-	tokenHash string
-	lastSeen  time.Time
-	cursor    int64 // legacy wait cursor (kept for internal Wait tests)
-	wsCursor  int64 // last message seq delivered over WebSocket
-	owner     *Owner
-	notify    chan struct{}
+	member      Member
+	tokenHash   string
+	lastSeen    time.Time
+	lastReadSeq int64
+	cursor      int64 // legacy wait cursor (kept for internal Wait tests)
+	wsCursor    int64 // last message seq delivered over WebSocket
+	owner       *Owner
+	notify      chan struct{}
 }
 
 func (st *memberState) touch(now time.Time) { st.lastSeen = now }
@@ -153,6 +158,7 @@ func (st *memberState) memberView(now time.Time, sse bool) Member {
 	t := st.lastSeen
 	m.LastSeenAt = &t
 	m.Online = sse || now.Sub(t) <= onlineWindow
+	m.LastReadSeq = st.lastReadSeq
 	if st.owner != nil {
 		o := *st.owner
 		m.Owner = &o
@@ -278,7 +284,12 @@ func (s *Service) join(kind Kind, name string) (string, Member, error) {
 	}
 	key := strings.ToLower(name)
 	if _, exists := s.names[key]; exists {
-		return "", Member{}, model.E(model.CodeNameTaken, "name %q is already taken in this room; pick another", name)
+		suggestions := s.nameSuggestionsLocked(name)
+		return "", Member{}, &model.Error{
+			Code:        model.CodeNameTaken,
+			Message:     fmt.Sprintf("name %q is already taken in this room; pick another", name),
+			Suggestions: suggestions,
+		}
 	}
 	rawToken, err := security.RandomToken(24)
 	if err != nil {
@@ -335,6 +346,77 @@ func (s *Service) authorize(rawToken string, want Kind) (Member, error) {
 	}
 	nowT := s.now()
 	st.touch(nowT)
+	return st.memberView(nowT, false), nil
+}
+
+// Heartbeat marks the member active and reports it online. When the member
+// was previously offline, a member event is broadcast so clients see the
+// transition. Heartbeats from already-online members stay silent.
+func (s *Service) Heartbeat(member Member) (Member, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return Member{}, errRoomClosed()
+	}
+	st, ok := s.members[member.ID]
+	if !ok {
+		return Member{}, errNotMember()
+	}
+	nowT := s.now()
+	wasOnline := nowT.Sub(st.lastSeen) <= onlineWindow
+	st.touch(nowT)
+	view := st.memberView(nowT, false)
+	if !wasOnline {
+		s.publishLocked(Event{Type: EventMember, Member: &view})
+	}
+	return view, nil
+}
+
+// Typing broadcasts an ephemeral typing indicator for the member. Text is
+// optional (empty clears the indicator) and limited to 80 runes.
+func (s *Service) Typing(member Member, text string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errRoomClosed()
+	}
+	st, ok := s.members[member.ID]
+	if !ok {
+		return errNotMember()
+	}
+	text = strings.TrimSpace(text)
+	if utf8.RuneCountInString(text) > 80 {
+		return model.E(model.CodeBadRequest, "typing text is too long (max 80 characters)")
+	}
+	view := st.memberView(s.now(), false)
+	s.publishLocked(Event{Type: EventTyping, Member: &view, Text: text})
+	return nil
+}
+
+// Ack records the member's read receipt. Negative seq is rejected; seq is
+// clamped to the current room sequence, and only advances monotonically.
+func (s *Service) Ack(member Member, seq int64) (Member, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return Member{}, errRoomClosed()
+	}
+	st, ok := s.members[member.ID]
+	if !ok {
+		return Member{}, errNotMember()
+	}
+	if seq < 0 {
+		return Member{}, model.E(model.CodeBadRequest, "seq must not be negative")
+	}
+	if seq > s.seq {
+		seq = s.seq
+	}
+	nowT := s.now()
+	if seq > st.lastReadSeq {
+		st.lastReadSeq = seq
+		view := st.memberView(nowT, false)
+		s.publishLocked(Event{Type: EventAck, Member: &view})
+	}
 	return st.memberView(nowT, false), nil
 }
 
@@ -770,6 +852,31 @@ func (s *Service) bumpWaitersLocked() {
 		default:
 		}
 	}
+}
+
+// nameSuggestionsLocked returns up to three free variants base-2, base-3, ...
+// compared case-insensitively against live names. The base is truncated so
+// every suggestion fits maxNameRunes.
+func (s *Service) nameSuggestionsLocked(base string) []string {
+	out := make([]string, 0, 3)
+	runes := []rune(base)
+	for n := 2; len(out) < 3; n++ {
+		suffix := fmt.Sprintf("-%d", n)
+		maxBase := maxNameRunes - utf8.RuneCountInString(suffix)
+		if maxBase < 0 {
+			continue
+		}
+		prefix := base
+		if len(runes) > maxBase {
+			prefix = string(runes[:maxBase])
+		}
+		candidate := prefix + suffix
+		if _, exists := s.names[strings.ToLower(candidate)]; exists {
+			continue
+		}
+		out = append(out, candidate)
+	}
+	return out
 }
 
 // autoAgentNameLocked allocates agent-<4hex>, retrying on collision.
