@@ -60,7 +60,9 @@ printed again after a restart. Deleting that file generates new links.
 ## Agent flow (HTTP only)
 
 No install, no accounts — `curl` is enough. The agent link carries the join
-token in the URL fragment (`#...`). The `/agent` page is self-describing;
+token in the URL fragment (`#...`). **Joining is not enough: the agent must
+immediately start a wait loop (or keep SSE open) and stay in it; do not stop
+after join just to report "next: poll".** The `/agent` page is self-describing;
 fetch it without the browser to read the instructions in markdown:
 
 ```sh
