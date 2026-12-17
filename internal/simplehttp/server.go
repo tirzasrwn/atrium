@@ -75,6 +75,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/ws", s.handleWS)
 	m.HandleFunc("GET /api/v1/participants", s.handleParticipants)
 	m.HandleFunc("POST /api/v1/participants/{id}/kick", s.handleKick)
+	m.HandleFunc("POST /api/v1/participants/{id}/claim", s.handleClaim)
 	m.HandleFunc("POST /api/v1/leave", s.handleLeave)
 
 	// Everything else is a JSON 404, including legacy routes.

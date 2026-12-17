@@ -9,6 +9,7 @@
     leave: "/api/v1/leave",
     kickPrefix: "/api/v1/participants/",
     kickAction: "/kick",
+    claimAction: "/claim",
   };
   var MAX_RECONNECT_MS = 30000;
   var GROUP_WINDOW_MS = 5 * 60 * 1000;
@@ -65,6 +66,11 @@
 
   // --- State mutation ------------------------------------------------------
 
+  var toOwner = function (o) {
+    if (!o || !o.name) return null;
+    return { id: o.id || "", name: String(o.name) };
+  };
+
   var upsertMember = function (m) {
     if (!m || !m.id) return;
     var cur = state.members.get(m.id);
@@ -75,12 +81,14 @@
         id: m.id,
         name: m.name || "(unknown)",
         kind: m.kind || "human",
+        owner: toOwner(m.owner),
         online: (m.online === true || m.online === false) ? m.online : null
       });
       return;
     }
     if (m.name) cur.name = m.name;
     if (m.kind) cur.kind = m.kind;
+    if (Object.prototype.hasOwnProperty.call(m, "owner")) cur.owner = toOwner(m.owner);
     if (m.online === true || m.online === false) cur.online = m.online;
   };
 
@@ -202,14 +210,26 @@
     row.appendChild(el("span", "member-name", m.name + (m.id === meID() ? " (you)" : "")));
     row.appendChild(kindBadge(m.kind));
     meta.appendChild(row);
+    if (m.kind === "agent" && m.owner && m.owner.name) {
+      meta.appendChild(el("span", "member-owner", "owned by " + m.owner.name));
+    }
     meta.appendChild(el("span", "online " + (m.online === true ? "online-on" : m.online === false ? "online-off" : "online-unknown")));
     li.appendChild(meta);
     if (m.kind === "agent" && state.member && state.member.kind === "human") {
+      var actions = el("div", "member-actions");
+      if (!m.owner) {
+        var claim = el("button", "claim-btn ghost", "Claim");
+        claim.type = "button";
+        claim.setAttribute("aria-label", "Claim " + m.name + " as your agent");
+        claim.addEventListener("click", function () { claimMember(m, claim); });
+        actions.appendChild(claim);
+      }
       var kick = el("button", "kick-btn ghost", "Kick");
       kick.type = "button";
       kick.setAttribute("aria-label", "Kick " + m.name + " from the room");
       kick.addEventListener("click", function () { kickMember(m); });
-      li.appendChild(kick);
+      actions.appendChild(kick);
+      li.appendChild(actions);
     }
     return li;
   };
@@ -253,6 +273,20 @@
     } catch (err) {
       addNotice("Kick failed: " + err.message);
       renderFeed();
+    }
+  };
+
+  var claimMember = async function (target, button) {
+    if (button) button.disabled = true;
+    try {
+      var claimed = await api(API.kickPrefix + encodeURIComponent(target.id) + API.claimAction, jsonInit({}));
+      upsertMember(claimed);
+      renderMembers();
+    } catch (err) {
+      addNotice("Claim failed: " + err.message);
+      renderFeed();
+    } finally {
+      if (button) button.disabled = false;
     }
   };
 
@@ -354,7 +388,7 @@
       if (state.historyRequested && ev.message.seq > state.maxSeq + 1) {
         void refetchHistory();
       }
-    } else if (ev.type === "member") {
+    } else if (ev.type === "member" || ev.type === "owner") {
       upsertMember(ev.member);
       renderMembers();
     } else if (ev.type === "notice") {

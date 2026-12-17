@@ -342,8 +342,11 @@ input[type="text"] {
 .online-off { background: var(--line); }
 .online-unknown { background: transparent; border: 2px dashed var(--line); }
 
-.kick-btn { font-size: 0.73rem; padding: 4px 10px; border-radius: 8px; flex-shrink: 0; }
+.member-owner { display: block; font-size: 0.68rem; color: var(--muted); margin-top: 1px; }
+.member-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.member-actions button { font-size: 0.7rem; padding: 4px 8px; border-radius: 8px; }
 .kick-btn:hover { color: var(--danger); border-color: var(--danger); }
+.claim-btn:hover { color: var(--accent); border-color: var(--accent); }
 
 /* Mobile: members panel becomes a bottom sheet */
 

@@ -189,6 +189,24 @@ func (s *Server) handleKick(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
+	q, err := s.authenticate(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.checkUIWrite(r, q); err != nil {
+		writeError(w, err)
+		return
+	}
+	claimed, err := s.svc.Claim(q.member, r.PathValue("id"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, claimed)
+}
+
 func (s *Server) handleLeave(w http.ResponseWriter, r *http.Request) {
 	q, err := s.authenticate(r)
 	if err != nil {

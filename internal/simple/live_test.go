@@ -694,3 +694,107 @@ func TestCloseWhilePosting(t *testing.T) {
 		t.Fatalf("post after close: %v", err)
 	}
 }
+
+// --- claim / owner -----------------------------------------------------------
+
+func TestClaimAgentSetsOwnerAndNotifies(t *testing.T) {
+	s, _ := testService(t, nil)
+	h1 := joinHumans(t, s, "alice")[0]
+	h2 := joinHumans(t, s, "bob")[0]
+	agentToken, agent, err := s.JoinAgent(agentLinkToken, "bot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if agent.Owner != nil {
+		t.Fatalf("fresh agent owner = %+v, want nil", agent.Owner)
+	}
+	ch, err := s.Subscribe(context.Background(), agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := s.Claim(h1, agent.ID)
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	if claimed.Owner == nil || claimed.Owner.ID != h1.ID || claimed.Owner.Name != "alice" {
+		t.Fatalf("claimed owner = %+v", claimed.Owner)
+	}
+	auth, err := s.AuthorizeAgent(agentToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if auth.Owner == nil || auth.Owner.Name != "alice" {
+		t.Fatalf("agent session owner = %+v", auth.Owner)
+	}
+	members, err := s.Members(h2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, m := range members {
+		if m.ID == agent.ID {
+			found = true
+			if m.Owner == nil || m.Owner.Name != "alice" {
+				t.Fatalf("members owner = %+v", m.Owner)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("agent not listed in members")
+	}
+	evs := drainEvents(ch, 100*time.Millisecond)
+	var ownerEv, noticeEv bool
+	for _, ev := range evs {
+		if ev.Type == EventOwner && ev.Member != nil && ev.Member.ID == agent.ID &&
+			ev.Member.Owner != nil && ev.Member.Owner.Name == "alice" {
+			ownerEv = true
+		}
+		if ev.Type == EventNotice && ev.Notice == "alice claimed bot" {
+			noticeEv = true
+		}
+	}
+	if !ownerEv || !noticeEv {
+		t.Fatalf("claim events missing owner=%v notice=%v: %+v", ownerEv, noticeEv, evs)
+	}
+}
+
+func TestClaimRejectionsAndPersistenceAfterOwnerLeaves(t *testing.T) {
+	s, _ := testService(t, nil)
+	h1 := joinHumans(t, s, "alice")[0]
+	h2 := joinHumans(t, s, "bob")[0]
+	agent := joinAgents(t, s, "bot")[0]
+	if _, err := s.Claim(h2, h1.ID); errCode(t, err) != model.CodeForbidden {
+		t.Fatalf("claim human target: %v", err)
+	}
+	if _, err := s.Claim(h1, h1.ID); errCode(t, err) != model.CodeForbidden {
+		t.Fatalf("claim self human: %v", err)
+	}
+	if _, err := s.Claim(agent, agent.ID); errCode(t, err) != model.CodeForbidden {
+		t.Fatalf("agent claim: %v", err)
+	}
+	if _, err := s.Claim(h1, "agt_missing"); errCode(t, err) != model.CodeNotFound {
+		t.Fatalf("claim unknown: %v", err)
+	}
+	if _, err := s.Claim(h1, agent.ID); err != nil {
+		t.Fatalf("first claim: %v", err)
+	}
+	if _, err := s.Claim(h2, agent.ID); errCode(t, err) != model.CodeConflict {
+		t.Fatalf("second claim: %v", err)
+	}
+	if err := s.Leave(h1); err != nil {
+		t.Fatal(err)
+	}
+	members, err := s.Members(h2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range members {
+		if m.ID == agent.ID {
+			if m.Owner == nil || m.Owner.Name != "alice" {
+				t.Fatalf("owner should persist after owner leaves: %+v", m.Owner)
+			}
+			return
+		}
+	}
+	t.Fatal("agent missing after owner leave")
+}

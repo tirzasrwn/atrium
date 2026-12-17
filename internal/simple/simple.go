@@ -42,6 +42,7 @@ const (
 	EventMember  = "member"
 	EventNotice  = "notice"
 	EventClosed  = "closed"
+	EventOwner   = "owner"
 )
 
 // Kind is a member kind: KindHuman or KindAgent.
@@ -60,11 +61,18 @@ type Links struct {
 	AgentTokenHash string
 }
 
+// Owner identifies the human who claimed an agent.
+type Owner struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
 // Member is a live room participant.
 type Member struct {
 	ID         string     `json:"id"`
 	Name       string     `json:"name"`
 	Kind       Kind       `json:"kind"`
+	Owner      *Owner     `json:"owner,omitempty"`
 	Online     bool       `json:"online"`
 	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
 	JoinedAt   time.Time  `json:"joined_at"`
@@ -123,6 +131,7 @@ type memberState struct {
 	lastSeen  time.Time
 	cursor    int64 // legacy wait cursor (kept for internal Wait tests)
 	wsCursor  int64 // last message seq delivered over WebSocket
+	owner     *Owner
 	notify    chan struct{}
 }
 
@@ -135,6 +144,12 @@ func (st *memberState) memberView(now time.Time, sse bool) Member {
 	t := st.lastSeen
 	m.LastSeenAt = &t
 	m.Online = sse || now.Sub(t) <= onlineWindow
+	if st.owner != nil {
+		o := *st.owner
+		m.Owner = &o
+	} else {
+		m.Owner = nil
+	}
 	return m
 }
 
@@ -568,6 +583,45 @@ func (s *Service) Kick(actor Member, targetID string) (Member, error) {
 	s.publishLocked(Event{Type: EventNotice, Notice: fmt.Sprintf("%s kicked %s", actorSt.member.Name, targetSt.member.Name)})
 	s.hub.closeMember(targetID)
 	return removed, nil
+}
+
+// Claim assigns an unowned agent to the human actor. One owner per agent;
+// first claim wins, and only humans can claim (and only agents can be
+// claimed). The updated member is broadcast as an "owner" event so the agent
+// and all UIs learn the new owner immediately.
+func (s *Service) Claim(actor Member, targetID string) (Member, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return Member{}, errRoomClosed()
+	}
+	actorSt, ok := s.members[actor.ID]
+	if !ok {
+		return Member{}, errNotMember()
+	}
+	actorSt.touch(s.now())
+	if actorSt.member.Kind != KindHuman {
+		return Member{}, model.E(model.CodeForbidden, "only humans can claim agents")
+	}
+	targetSt, ok := s.members[targetID]
+	if !ok {
+		return Member{}, model.E(model.CodeNotFound, "participant not found")
+	}
+	if targetSt.member.Kind != KindAgent {
+		return Member{}, model.E(model.CodeForbidden, "humans cannot be claimed")
+	}
+	if targetSt.owner != nil {
+		return Member{}, model.E(model.CodeConflict, "agent is already claimed")
+	}
+	nowT := s.now()
+	owner := &Owner{ID: actorSt.member.ID, Name: actorSt.member.Name}
+	targetSt.owner = owner
+	name := actorSt.member.Name
+	claimed := targetSt.memberView(nowT, false)
+	claimed.Owner = &Owner{ID: owner.ID, Name: owner.Name}
+	s.publishLocked(Event{Type: EventOwner, Member: &claimed})
+	s.publishLocked(Event{Type: EventNotice, Notice: fmt.Sprintf("%s claimed %s", name, targetSt.member.Name)})
+	return claimed, nil
 }
 
 // Leave removes the member: token revoked, SSE closed with a closed event,
