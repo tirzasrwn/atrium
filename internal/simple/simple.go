@@ -345,8 +345,13 @@ func (s *Service) authorize(rawToken string, want Kind) (Member, error) {
 		return Member{}, model.E(model.CodeInvalidToken, "token is not valid for this access kind")
 	}
 	nowT := s.now()
+	wasOnline := nowT.Sub(st.lastSeen) <= onlineWindow
 	st.touch(nowT)
-	return st.memberView(nowT, false), nil
+	view := st.memberView(nowT, false)
+	if !wasOnline {
+		s.publishLocked(Event{Type: EventMember, Member: &view})
+	}
+	return view, nil
 }
 
 // Heartbeat marks the member active and reports it online. When the member
