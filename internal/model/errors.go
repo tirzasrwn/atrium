@@ -36,9 +36,10 @@ const (
 )
 
 type Error struct {
-	Code       string `json:"code"`
-	Message    string `json:"message"`
-	RetryAfter int    `json:"retry_after,omitempty"`
+	Code        string   `json:"code"`
+	Message     string   `json:"message"`
+	RetryAfter  int      `json:"retry_after,omitempty"`
+	Suggestions []string `json:"suggestions,omitempty"`
 }
 
 func (e *Error) Error() string {
