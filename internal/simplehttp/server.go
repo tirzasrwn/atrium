@@ -1,0 +1,167 @@
+// Package simplehttp serves the Atrium v1-simple chat room over HTTP: the
+// embedded chat UI shell, agent onboarding/skill pages, and the JSON REST +
+// SSE API with cookie (human) and bearer (agent) authentication.
+package simplehttp
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"atrium/internal/model"
+	"atrium/internal/security"
+	"atrium/internal/simple"
+)
+
+const (
+	sessionCookieName = "atrium_session"
+	// maxRequestBody bounds every decoded JSON body.
+	maxRequestBody = 64 << 10
+	// maxWaitTimeout caps one long-poll connection.
+	maxWaitTimeout = 5 * time.Minute
+)
+
+// Config configures the HTTP layer.
+type Config struct {
+	// BaseURL is dynamic so a tunnel URL can be updated after startup.
+	// It falls back to http://<ListenAddr>.
+	BaseURL func() string
+	// ListenAddr is the local listener address (host:port); its port
+	// whitelists the loopback Origin set.
+	ListenAddr string
+	SkillMD    string
+	// Room is surfaced in join/session responses. simple.Service does not
+	// expose its room, so serve wiring injects it from roomstate here.
+	Room simple.Room
+}
+
+// Server exposes the simple room HTTP handler.
+type Server struct {
+	cfg        Config
+	svc        *simple.Service
+	csrfSecret string
+	mux        *http.ServeMux
+}
+
+// New builds the HTTP handler for the room service.
+func New(cfg Config, svc *simple.Service) *Server {
+	s := &Server{
+		cfg:        cfg,
+		svc:        svc,
+		csrfSecret: newCSRFSecret(),
+		mux:        http.NewServeMux(),
+	}
+	s.routes()
+	return s
+}
+
+// Handler returns the root http.Handler.
+func (s *Server) Handler() http.Handler { return s.mux }
+
+func (s *Server) routes() {
+	m := s.mux
+
+	m.HandleFunc("GET /chat", s.handleChat)
+	m.HandleFunc("GET /agent", s.handleAgent)
+	m.HandleFunc("GET /skill.md", s.handleSkill)
+	m.HandleFunc("GET /healthz", s.handleHealthz)
+	m.HandleFunc("GET /app.js", s.handleAppJS)
+	m.HandleFunc("GET /app.css", s.handleAppCSS)
+
+	m.HandleFunc("POST /api/v1/join", s.handleJoin)
+	m.HandleFunc("GET /api/v1/auth/session", s.handleSession)
+	m.HandleFunc("GET /api/v1/messages", s.handleListMessages)
+	m.HandleFunc("POST /api/v1/messages", s.handlePostMessage)
+	m.HandleFunc("GET /api/v1/wait", s.handleWait)
+	m.HandleFunc("GET /api/v1/events", s.handleEvents)
+	m.HandleFunc("GET /api/v1/participants", s.handleParticipants)
+	m.HandleFunc("POST /api/v1/participants/{id}/kick", s.handleKick)
+	m.HandleFunc("POST /api/v1/leave", s.handleLeave)
+
+	// Everything else is a JSON 404, including legacy routes.
+	m.HandleFunc("/", s.handleNotFound)
+}
+
+func (s *Server) handleNotFound(w http.ResponseWriter, r *http.Request) {
+	writeError(w, model.E(model.CodeNotFound, "route not found"))
+}
+
+func (s *Server) baseURL() string {
+	if s.cfg.BaseURL != nil {
+		if v := strings.TrimSpace(s.cfg.BaseURL()); v != "" {
+			return strings.TrimRight(v, "/")
+		}
+	}
+	if s.cfg.ListenAddr != "" {
+		return "http://" + strings.TrimRight(s.cfg.ListenAddr, "/")
+	}
+	return ""
+}
+
+// secureCookies mirrors the base URL scheme: Secure iff the room is served
+// over https (a tunnel).
+func (s *Server) secureCookies() bool {
+	return strings.HasPrefix(strings.ToLower(s.baseURL()), "https://")
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, err error) {
+	var me *model.Error
+	if errors.As(err, &me) && me != nil {
+		if me.Code == "" {
+			me = &model.Error{Code: model.CodeInternal, Message: "internal server error"}
+		}
+		if me.RetryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(me.RetryAfter))
+		}
+		writeJSON(w, model.StatusForCode(me.Code), me)
+		return
+	}
+	writeJSON(w, http.StatusInternalServerError, &model.Error{
+		Code:    model.CodeInternal,
+		Message: "internal server error",
+	})
+}
+
+func decodeJSON[T any](w http.ResponseWriter, r *http.Request) (T, error) {
+	var v T
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(&v); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return v, model.E(model.CodePayloadTooLarge, "request body too large")
+		}
+		if errors.Is(err, io.EOF) {
+			return v, model.E(model.CodeBadRequest, "request body is required")
+		}
+		return v, model.E(model.CodeBadRequest, "invalid JSON body")
+	}
+	return v, nil
+}
+
+func ensureSlice[T any](items []T) []T {
+	if items == nil {
+		return []T{}
+	}
+	return items
+}
+
+// newCSRFSecret seeds the per-process HMAC key used to derive human CSRF
+// tokens from session tokens; no CSRF state is stored.
+func newCSRFSecret() string {
+	tok, err := security.RandomToken(24)
+	if err != nil {
+		tok = time.Now().Format(time.RFC3339Nano)
+	}
+	return tok
+}
