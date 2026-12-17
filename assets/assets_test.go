@@ -25,7 +25,7 @@ func TestSkillContent(t *testing.T) {
 		"post /api/v1/messages", "get /api/v1/messages",
 		"get /api/v1/ws", "websocket", "post /api/v1/leave",
 		"/claim", "owner", "owned by",
-		"start listening immediately", "background listener", "a log file does not wake", "joining is not the end",
+		"start listening immediately", "background listener", "log file", "does not wake you", "joining is not the end",
 		"get /api/v1/auth/session",
 		"client_id", "seq", "created_at", "from_kind",
 		"broadcast", "idempotent", "plain text", "4096",
