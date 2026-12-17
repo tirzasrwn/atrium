@@ -628,6 +628,20 @@ func (s *Service) Close() {
 	s.hub.close()
 }
 
+// Room returns the configured room snapshot.
+func (s *Service) Room() Room {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.room
+}
+
+// IsSubscribed reports whether the member currently has at least one live
+// event stream. Intended for diagnostics/tests rather than authorization.
+func (s *Service) IsSubscribed(memberID string) bool {
+	set := s.hub.subscribedMembers()
+	return set[memberID]
+}
+
 // bumpWaitersLocked nudges every member's wait channel; callers must hold
 // s.mu. Sends are nonblocking so a slow consumer never stalls the room.
 func (s *Service) bumpWaitersLocked() {

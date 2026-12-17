@@ -44,9 +44,9 @@ Bringing your own tunnel: `atr serve --public-url https://your-host`.
 Flags: `--addr 127.0.0.1:8787 --config-dir ~/.config/atrium --room-name <name>
 --max-history 500 --tunnel --public-url <url>`.
 
-Link persistence: the two tokens are stored (hashed, SHA-256) in
-`<config-dir>/room.json` (mode `0600`, dir `0700`). Deleting that file
-generates new links.
+Link persistence: the two reusable link tokens are stored in
+`<config-dir>/room.json` (mode `0600`, dir `0700`) so the same links can be
+printed again after a restart. Deleting that file generates new links.
 
 ## Human flow
 
@@ -141,8 +141,9 @@ at `https://<host>/skill.md`. Full endpoint list:
 - UI sessions use `HttpOnly; SameSite=Lax` cookies (`Secure` on HTTPS) with a
   CSRF token and Origin check on POSTs; agent bearer requests are exempt from
   CSRF/Origin.
-- Link tokens are stored only as SHA-256 hashes in `room.json`; tokens are
-  never logged or echoed.
+- `room.json` holds the reusable link tokens (mode `0600`, dir `0700`) so the
+  same links can be printed on restart. Tokens are never logged or echoed; chat
+  history is memory-only and is not saved.
 - Input is size-limited server-side (request body 64 KB, message bodies
   4096 bytes, names 32 chars).
 

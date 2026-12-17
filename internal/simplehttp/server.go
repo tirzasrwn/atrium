@@ -34,9 +34,7 @@ type Config struct {
 	// whitelists the loopback Origin set.
 	ListenAddr string
 	SkillMD    string
-	// Room is surfaced in join/session responses. simple.Service does not
-	// expose its room, so serve wiring injects it from roomstate here.
-	Room simple.Room
+	// SkillMD is optional; defaults to the embedded brief.
 }
 
 // Server exposes the simple room HTTP handler.

@@ -7,7 +7,8 @@
     history: "/api/v1/messages?limit=200",
     events: "/api/v1/events",
     leave: "/api/v1/leave",
-    kickPrefix: "/api/v1/participants/"
+    kickPrefix: "/api/v1/participants/",
+    kickAction: "/kick",
   };
   var MAX_RECONNECT_MS = 30000;
   var GROUP_WINDOW_MS = 5 * 60 * 1000;
@@ -243,7 +244,7 @@
   var kickMember = async function (target) {
     if (!window.confirm("Kick " + target.name + " from the room?")) return;
     try {
-      await api(API.kickPrefix + encodeURIComponent(target.id) + "kick", jsonInit({}));
+      await api(API.kickPrefix + encodeURIComponent(target.id) + API.kickAction, jsonInit({}));
       upsertMember({ id: target.id, name: target.name, kind: target.kind, online: false });
       renderMembers();
     } catch (err) {

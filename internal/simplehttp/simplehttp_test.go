@@ -64,7 +64,6 @@ func newServer(f *roomFixture, mutate func(*Config)) *Server {
 	cfg := Config{
 		BaseURL:    func() string { return testBase },
 		ListenAddr: testListen,
-		Room:       simple.Room{ID: testRoomID, Name: testRoomName, CreatedAt: time.Unix(1700000000, 0)},
 	}
 	if mutate != nil {
 		mutate(&cfg)
@@ -297,10 +296,14 @@ func awaitLiveSubscription(t *testing.T, f *roomFixture, actor simple.Member, me
 	for {
 		members, err := f.svc.Members(actor)
 		if err == nil {
+			found := false
 			for _, mm := range members {
-				if mm.ID == memberID && mm.Online {
-					return
+				if mm.ID == memberID {
+					found = true
 				}
+			}
+			if found && f.svc.IsSubscribed(memberID) {
+				return
 			}
 		}
 		if time.Now().After(deadline) {

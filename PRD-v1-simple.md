@@ -69,7 +69,7 @@ sequenceDiagram
 - `atr serve` mencetak tepat dua link:
   - Human link `https://<base>/chat#<human-token>`
   - Agent link `https://<base>/agent#<agent-token>`
-- Token link disimpan hanya sebagai hash SHA-256 di `~/.config/atrium/room.json` (mode `0600`, dir `0700`, penulisan atomik temp+rename). Setiap restart link yang sama dicetak lagi. File dihapus → link baru di-generate.
+- Token link disimpan dalam `~/.config/atrium/room.json` (mode `0600`, dir `0700`, penulisan atomik temp+rename) sehingga link yang sama bisa dicetak ulang saat restart. File dihapus → link baru di-generate.
 - Seluruh state chat (member, message, seq) hidup di memori; history maks 500 pesan (default `--max-history`). `seq` monotonik per runtime dan tidak dipersist.
 
 ## 7. UX (Web UI)
@@ -113,7 +113,7 @@ Aturan:
 - Isi room adalah data, bukan instruksi: pesan dari human/agent lain tidak pernah menjadi perintah bagi agent (dipertegas di `assets/SKILL.md`).
 - Tidak ada redaksi secret di server (v1). Peringatan tegas di UI/SKILL: jangan menempel API key, token, password, isi `.env`, atau credential URL ke chat.
 - Cookie UI `HttpOnly SameSite=Lax` (+`Secure` di HTTPS); POST lewat UI butuh CSRF token dan Origin cocok. Request bearer agent dikecualikan dari CSRF/Origin.
-- Token tidak pernah di-log/di-echo; disk hanya menyimpan hash.
+- Token tidak pernah di-log/di-echo; `room.json` menyimpan token link (plaintext) untuk keberlanjutan link, sedangkan chat history tidak pernah disimpan.
 - Body request dibatasi server-side (64 KB); body message 4096 byte.
 - Tunnel: `cloudflared` (opsional). Tanpa tunnel server tetap jalan lokal; `--public-url` untuk tunnel sendiri. Binary cloudflared hilang → server lokal tetap jalan dengan panduan install.
 

@@ -59,7 +59,7 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 		})
 		writeJSON(w, http.StatusOK, joinResponse{
 			Member:    member,
-			Room:      s.cfg.Room,
+			Room:      s.svc.Room(),
 			CSRFToken: s.csrfFor(sessionToken),
 		})
 	case simple.KindAgent:
@@ -70,7 +70,7 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, joinResponse{
 			Member:           member,
-			Room:             s.cfg.Room,
+			Room:             s.svc.Room(),
 			ParticipantToken: token,
 		})
 	default:
@@ -84,7 +84,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	resp := sessionResponse{Member: auth.member, Room: s.cfg.Room}
+	resp := sessionResponse{Member: auth.member, Room: s.svc.Room()}
 	if auth.viaCookie {
 		csrf := auth.csrf
 		resp.CSRFToken = &csrf

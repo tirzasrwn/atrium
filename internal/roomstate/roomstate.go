@@ -1,6 +1,7 @@
 // Package roomstate persists the small room link file (room.json) that keeps
 // human/agent link tokens and the room id stable across restarts. Message
-// history is never persisted; links are stored only as SHA-256 hashes.
+// history is never persisted; link tokens are stored in plaintext so the
+// server can reliably print the same links on restart.
 package roomstate
 
 import (
@@ -19,13 +20,14 @@ const FilePerm os.FileMode = 0o600
 // DirPerm is the mode directories are created/chmodded with (owner rwx).
 const DirPerm os.FileMode = 0o700
 
-// File is the on-disk room link state.
+// File is the on-disk room link state. Tokens are stored in plaintext so the
+// server can print the exact reusable links on restart; history is never stored.
 type File struct {
-	RoomID         string    `json:"room_id"`
-	RoomName       string    `json:"room_name"`
-	HumanTokenHash string    `json:"human_token_hash"`
-	AgentTokenHash string    `json:"agent_token_hash"`
-	CreatedAt      time.Time `json:"created_at"`
+	RoomID     string    `json:"room_id"`
+	RoomName   string    `json:"room_name"`
+	HumanToken string    `json:"human_token"`
+	AgentToken string    `json:"agent_token"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 // Load reads the room file at path. A missing file returns (nil, false, nil).
@@ -42,7 +44,7 @@ func Load(path string) (*File, bool, error) {
 	if err := json.Unmarshal(data, &f); err != nil {
 		return nil, false, fmt.Errorf("roomstate: parse %s: %w", path, err)
 	}
-	if f.RoomID == "" || f.RoomName == "" || f.HumanTokenHash == "" || f.AgentTokenHash == "" || f.CreatedAt.IsZero() {
+	if f.RoomID == "" || f.RoomName == "" || f.HumanToken == "" || f.AgentToken == "" || f.CreatedAt.IsZero() {
 		return nil, false, fmt.Errorf("roomstate: malformed room file %s: missing required fields", path)
 	}
 	return &f, true, nil

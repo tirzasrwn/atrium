@@ -10,11 +10,11 @@ import (
 
 func sampleFile() *File {
 	return &File{
-		RoomID:         "room_abcd12345678",
-		RoomName:       "atrium-room-abcd1234",
-		HumanTokenHash: "aaaa",
-		AgentTokenHash: "bbbb",
-		CreatedAt:      time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC),
+		RoomID:     "room_abcd12345678",
+		RoomName:   "atrium-room-abcd1234",
+		HumanToken: "aaaa",
+		AgentToken: "bbbb",
+		CreatedAt:  time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC),
 	}
 }
 
@@ -45,7 +45,7 @@ func TestSaveOverwritesExisting(t *testing.T) {
 	second := sampleFile()
 	second.RoomID = "room_other"
 	second.RoomName = "atrium-other"
-	second.HumanTokenHash = "cccc"
+	second.HumanToken = "cccc"
 	if err := Save(path, second); err != nil {
 		t.Fatalf("Save second: %v", err)
 	}
@@ -160,5 +160,20 @@ func TestSaveNoTempLeftover(t *testing.T) {
 			names = append(names, e.Name())
 		}
 		t.Fatalf("leftover temp files: %v", names)
+	}
+}
+
+func TestSaveStoresPlaintextLinks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "room.json")
+	in := sampleFile()
+	if err := Save(path, in); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"human_token": "`) || !strings.Contains(string(data), `"agent_token": "`) {
+		t.Fatalf("room.json must contain reusable plaintext link tokens: %s", data)
 	}
 }
