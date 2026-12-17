@@ -222,14 +222,64 @@ func (c *lineCollector) firstURL() (string, bool) {
 
 var urlPattern = regexp.MustCompile(`https://[^\s"'<>|]+`)
 
+var tunnelHostSuffixes = []string{
+	".trycloudflare.com",
+	".cfargotunnel.com",
+	".ngrok-free.app",
+	".ngrok-free.dev",
+	".ngrok.io",
+	".ngrok.app",
+	".ts.net",
+}
+
+var ignoredTunnelHosts = []string{
+	"cloudflare.com",
+	"github.com",
+	"tailscale.com",
+	"ngrok.com",
+}
+
+func isTunnelHost(host string) bool {
+	h := strings.ToLower(host)
+	for _, suffix := range tunnelHostSuffixes {
+		if strings.HasSuffix(h, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isIgnoredHost(host string) bool {
+	h := strings.ToLower(host)
+	for _, suffix := range ignoredTunnelHosts {
+		if h == suffix || strings.HasSuffix(h, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 func extractURL(line string) (string, bool) {
+	fallback := ""
 	for _, raw := range urlPattern.FindAllString(line, -1) {
 		u := strings.TrimRight(raw, ".,;:!?)]}")
 		parsed, err := url.Parse(u)
 		if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
 			continue
 		}
-		return u, true
+		host := parsed.Hostname()
+		if host == "" || isIgnoredHost(host) {
+			continue
+		}
+		if isTunnelHost(host) {
+			return u, true
+		}
+		if fallback == "" {
+			fallback = u
+		}
+	}
+	if fallback != "" {
+		return fallback, true
 	}
 	return "", false
 }

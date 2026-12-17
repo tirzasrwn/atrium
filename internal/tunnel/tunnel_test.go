@@ -329,3 +329,25 @@ func TestStartRespectsContextCancel(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestStartCloudflaredSkipsBannerTermsAndDocs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script based test")
+	}
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"echo 'Thank you for trying Cloudflare Tunnel. Terms: https://www.cloudflare.com/website-terms/ docs: https://developers.cloudflare.com/cloudflare-one/' >&2\n" +
+		"echo 'INF |  https://real-quick.trycloudflare.com  |' >&2\n" +
+		"sleep 5\n"
+	makeBin(t, dir, "cloudflared", script)
+	t.Setenv("PATH", dir)
+
+	url, stop, err := Start(context.Background(), "cloudflared", "http://127.0.0.1:8787")
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer stop()
+	if url != "https://real-quick.trycloudflare.com" {
+		t.Fatalf("publicURL = %q, want real tunnel URL", url)
+	}
+}
