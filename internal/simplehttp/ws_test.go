@@ -174,3 +174,63 @@ func TestWSAuthOriginAndLegacyRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestWSBacklogReplayForOfflineAgent(t *testing.T) {
+	f := newRoom(t)
+	a := newHTTP(t, f, nil)
+	atok, _ := a.mustJoinAgent("Bee", f.agentLink)
+	s, _ := a.mustJoinHuman("Ana", f.humanLink)
+
+	// Agent is offline while these messages arrive.
+	if r := a.post("/api/v1/messages", a.humanHeaders(s, true), map[string]any{"body": "missed-1", "client_id": "m1"}); r.status != http.StatusOK {
+		t.Fatalf("post missed-1: %d %s", r.status, r.body)
+	}
+	if r := a.post("/api/v1/messages", a.humanHeaders(s, true), map[string]any{"body": "missed-2", "client_id": "m2"}); r.status != http.StatusOK {
+		t.Fatalf("post missed-2: %d %s", r.status, r.body)
+	}
+	// Own message should not be replayed to the agent.
+	if r := a.post("/api/v1/messages", bearer(atok), map[string]any{"body": "mine", "client_id": "own"}); r.status != http.StatusOK {
+		t.Fatalf("post own: %d %s", r.status, r.body)
+	}
+
+	h := http.Header{}
+	h.Set("Authorization", "Bearer "+atok)
+	conn, _, err := wsDial(t, a, "/api/v1/ws", h)
+	if err != nil {
+		t.Fatalf("dial agent ws: %v", err)
+	}
+	defer conn.Close()
+	ev := wsReadEvent(t, conn)
+	if field(ev, "type") != "backlog" {
+		t.Fatalf("first event for offline agent = %v, want backlog", ev)
+	}
+	msgs, _ := ev["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("backlog messages = %d, want 2: %v", len(msgs), ev)
+	}
+	b1, _ := msgs[0].(map[string]any)
+	b2, _ := msgs[1].(map[string]any)
+	if field(b1, "body") != "missed-1" || field(b2, "body") != "missed-2" {
+		t.Fatalf("backlog order/content wrong: %v", msgs)
+	}
+
+	// A second connection (or reconnect) must not replay the already-delivered
+	// backlog; next event is the next live message.
+	conn2, _, err := wsDial(t, a, "/api/v1/ws", h)
+	if err != nil {
+		t.Fatalf("dial second agent ws: %v", err)
+	}
+	defer conn2.Close()
+	time.Sleep(100 * time.Millisecond)
+	if r := a.post("/api/v1/messages", a.humanHeaders(s, true), map[string]any{"body": "after-reconnect", "client_id": "m3"}); r.status != http.StatusOK {
+		t.Fatalf("post after: %d %s", r.status, r.body)
+	}
+	ev = wsReadEvent(t, conn2)
+	if field(ev, "type") != "message" {
+		t.Fatalf("reconnect first event = %v, want live message (no backlog replay)", ev)
+	}
+	msg, _ := ev["message"].(map[string]any)
+	if field(msg, "body") != "after-reconnect" {
+		t.Fatalf("reconnect event body = %q, want after-reconnect", field(msg, "body"))
+	}
+}

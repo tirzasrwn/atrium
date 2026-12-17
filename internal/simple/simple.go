@@ -121,7 +121,8 @@ type memberState struct {
 	member    Member
 	tokenHash string
 	lastSeen  time.Time
-	cursor    int64
+	cursor    int64 // legacy wait cursor (kept for internal Wait tests)
+	wsCursor  int64 // last message seq delivered over WebSocket
 	notify    chan struct{}
 }
 
@@ -266,6 +267,7 @@ func (s *Service) join(kind Kind, name string) (string, Member, error) {
 		member:    m,
 		tokenHash: security.HashToken(rawToken),
 		lastSeen:  nowT,
+		wsCursor:  s.seq, // only replay messages posted after this member joined
 		notify:    make(chan struct{}, 16),
 	}
 	s.members[id] = st
@@ -405,6 +407,31 @@ func (s *Service) ListMessages(filter ListFilter) ([]Message, error) {
 		out = out[len(out)-limit:]
 	}
 	return out, nil
+}
+
+// PendingMessages returns room messages after the member's WebSocket delivery
+// cursor, oldest first. Used to replay messages missed while disconnected.
+func (s *Service) PendingMessages(memberID string) []Message {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	st, ok := s.members[memberID]
+	if !ok {
+		return nil
+	}
+	return messagesSince(s.history, st.wsCursor)
+}
+
+// MarkDelivered advances a member's WebSocket delivery cursor after the
+// message has been written to the live socket.
+func (s *Service) MarkDelivered(memberID string, seq int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st, ok := s.members[memberID]; ok && seq > st.wsCursor {
+		st.wsCursor = seq
+	}
 }
 
 // Wait long-polls for messages after the member's server-side cursor (or

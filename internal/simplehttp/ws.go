@@ -15,6 +15,13 @@ var wsUpgrader = websocket.Upgrader{
 	WriteBufferSize: 4096,
 }
 
+// wsBacklog is the first frame sent to an agent that missed room messages
+// while offline. Human UI clients never receive it.
+type wsBacklog struct {
+	Type     string           `json:"type"`
+	Messages []simple.Message `json:"messages"`
+}
+
 // handleWS upgrades an authenticated member to a realtime WebSocket stream.
 // Humans authenticate with the HttpOnly session cookie (browsers send it
 // automatically); agents authenticate with Authorization: Bearer <token>.
@@ -53,6 +60,29 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Agents may have been offline while messages arrived. Replay all pending
+	// room messages in one `backlog` frame before streaming live events, then
+	// advance the per-member WebSocket cursor. Human UI already fetches history
+	// over REST and does not need replay.
+	if q.member.Kind == simple.KindAgent {
+		pending := s.svc.PendingMessages(q.member.ID)
+		if len(pending) > 0 {
+			missed := make([]simple.Message, 0, len(pending))
+			for _, m := range pending {
+				if m.FromID != q.member.ID {
+					missed = append(missed, m)
+				}
+			}
+			if len(missed) > 0 {
+				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				if err := conn.WriteJSON(wsBacklog{Type: "backlog", Messages: missed}); err != nil {
+					return
+				}
+			}
+			s.svc.MarkDelivered(q.member.ID, pending[len(pending)-1].Seq)
+		}
+	}
+
 	// Gorilla requires a reader to process close frames and detect disconnects.
 	// Clients do not send application frames on this stream.
 	go func() {
@@ -78,9 +108,16 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 					time.Now().Add(2*time.Second))
 				return
 			}
-			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := conn.WriteJSON(ev); err != nil {
-				return
+			ownAgentMessage := q.member.Kind == simple.KindAgent &&
+				ev.Type == simple.EventMessage && ev.Message != nil && ev.Message.FromID == q.member.ID
+			if !ownAgentMessage {
+				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				if err := conn.WriteJSON(ev); err != nil {
+					return
+				}
+			}
+			if q.member.Kind == simple.KindAgent && ev.Type == simple.EventMessage && ev.Seq > 0 {
+				s.svc.MarkDelivered(q.member.ID, ev.Seq)
 			}
 			if ev.Type == simple.EventClosed {
 				_ = conn.WriteControl(websocket.CloseMessage,
