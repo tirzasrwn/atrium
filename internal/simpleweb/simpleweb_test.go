@@ -1,0 +1,166 @@
+package simpleweb_test
+
+import (
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+
+	"atrium/internal/simpleweb"
+)
+
+// embeddedFiles maps each asset file to the exported getter that must return
+// its exact on-disk bytes.
+func embeddedFiles() map[string][]byte {
+	return map[string][]byte{
+		"index.html": simpleweb.Index(),
+		"app.js":     simpleweb.AppJS(),
+		"app.css":    simpleweb.AppCSS(),
+	}
+}
+
+func TestEmbeddedAssetsNonEmpty(t *testing.T) {
+	for name, got := range embeddedFiles() {
+		if len(got) == 0 {
+			t.Errorf("%s: embedded asset is empty", name)
+		}
+	}
+}
+
+func TestEmbeddedAssetsMatchFilesOnDisk(t *testing.T) {
+	for name, got := range embeddedFiles() {
+		want, err := os.ReadFile(filepath.Join(".", name))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if string(got) != string(want) {
+			t.Errorf("%s: embedded bytes differ from file on disk", name)
+		}
+	}
+}
+
+func TestIndexHTMLShell(t *testing.T) {
+	html := string(simpleweb.Index())
+	for _, sub := range []string{
+		"<meta charset=\"utf-8\">",
+		"<link rel=\"stylesheet\" href=\"app.css\">",
+		"<script src=\"app.js\" defer></script>",
+		"id=\"join-form\"",
+		"id=\"name-input\"",
+		"id=\"join-btn\"",
+		"Join chat",
+		"id=\"feed\"",
+		"id=\"chat-form\"",
+		"id=\"chat-input\"",
+		"id=\"send-btn\"",
+		"id=\"members-list\"",
+		"id=\"room-name\"",
+		"id=\"room-id\"",
+		"id=\"conn-status\"",
+		"id=\"member-count\"",
+		"id=\"leave-btn\"",
+		"maxlength=\"4096\"",
+	} {
+		if !strings.Contains(html, sub) {
+			t.Errorf("index.html: missing %q", sub)
+		}
+	}
+}
+
+func TestAppJSRequiredStrings(t *testing.T) {
+	js := string(simpleweb.AppJS())
+	for _, sub := range []string{
+		"/api/v1/auth/session",
+		"/api/v1/join",
+		"/api/v1/messages?limit=200",
+		"/api/v1/events",
+		"/api/v1/leave",
+		"/api/v1/participants/",
+		"X-CSRF-Token",
+		"csrf_token",
+		"EventSource",
+		"fetch(",
+		"history.replaceState",
+		"location.hash",
+		"kick-btn",
+		"confirm(",
+		"textContent",
+		"client_id",
+		"from_kind",
+	} {
+		if !strings.Contains(js, sub) {
+			t.Errorf("app.js: missing %q", sub)
+		}
+	}
+}
+
+func TestExactlyOneReplaceState(t *testing.T) {
+	if n := strings.Count(string(simpleweb.AppJS()), "history.replaceState"); n != 1 {
+		t.Errorf("app.js: history.replaceState count = %d, want exactly 1", n)
+	}
+	extra := string(simpleweb.Index()) + string(simpleweb.AppCSS())
+	if strings.Contains(extra, "history.replaceState") {
+		t.Errorf("index.html/app.css must not call history.replaceState")
+	}
+}
+
+func TestNoForbiddenPatterns(t *testing.T) {
+	all := string(simpleweb.Index()) + string(simpleweb.AppJS()) + string(simpleweb.AppCSS())
+	for _, sub := range []string{
+		"localStorage",
+		"sessionStorage",
+		"document.write",
+		"innerHTML",
+		"insertAdjacentHTML",
+		"eval(",
+		"new Function",
+		"onclick",
+		"onload=",
+		"onerror=",
+		"onsubmit=",
+	} {
+		if strings.Contains(all, sub) {
+			t.Errorf("assets: forbidden pattern %q found", sub)
+		}
+	}
+	// Inline event handler attributes anywhere in the markup.
+	inline := regexp.MustCompile(`(?i)\son(click|load|input|submit|error|change|keydown|keyup|mouseover|focus|blur)\s*=`)
+	if inline.MatchString(all) {
+		t.Errorf("assets: inline event handler attribute found")
+	}
+}
+
+func TestNoThirdPartyCDN(t *testing.T) {
+	html := string(simpleweb.Index())
+	if strings.Contains(html, "http://") || strings.Contains(html, "https://") {
+		t.Errorf("index.html: absolute URL found (CDN links are not allowed)")
+	}
+	all := string(simpleweb.Index()) + string(simpleweb.AppJS()) + string(simpleweb.AppCSS())
+	for _, sub := range []string{"unpkg", "jsdelivr", "cdnjs", "cdn.", "googleapis", "<link href=\"http"} {
+		if strings.Contains(all, sub) {
+			t.Errorf("assets: third-party reference %q found", sub)
+		}
+	}
+}
+
+func TestAppCSSLayoutAndTheme(t *testing.T) {
+	css := string(simpleweb.AppCSS())
+	for _, sub := range []string{
+		"prefers-color-scheme",
+		"var(--",
+		"@media",
+		".msg",
+		".notice",
+		".member",
+		".kick-btn",
+		"#members-panel",
+		"#feed",
+		"#topbar",
+		":focus-visible",
+	} {
+		if !strings.Contains(css, sub) {
+			t.Errorf("app.css: missing %q", sub)
+		}
+	}
+}

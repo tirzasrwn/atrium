@@ -1,0 +1,529 @@
+"use strict";
+(() => {
+  var API = {
+    session: "/api/v1/auth/session",
+    join: "/api/v1/join",
+    messages: "/api/v1/messages",
+    history: "/api/v1/messages?limit=200",
+    events: "/api/v1/events",
+    leave: "/api/v1/leave",
+    kickPrefix: "/api/v1/participants/"
+  };
+  var MAX_RECONNECT_MS = 30000;
+  var GROUP_WINDOW_MS = 5 * 60 * 1000;
+
+  var state = {
+    member: null,
+    room: null,
+    csrf: "",
+    items: [],           // {kind:"message", message} | {kind:"notice", text}
+    messages: new Map(), // message id -> message
+    clients: new Map(),  // client_id -> message id (send dedupe)
+    members: new Map(),  // member id -> {id,name,kind,online: null|true|false}
+    es: null,
+    reconnectDelay: 750,
+    reconnectTimer: null,
+    leaving: false
+  };
+
+  var $ = function (id) { return document.getElementById(id); };
+
+  var el = function (tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+
+  // --- HTTP helpers --------------------------------------------------------
+
+  var api = async function (path, options) {
+    var res = await fetch(path, options);
+    var data = null;
+    try { data = await res.json(); } catch (err) { void err; }
+    if (!res.ok) {
+      var error = new Error((data && data.message) ? data.message : "HTTP " + res.status);
+      error.code = data ? data.code : "";
+      throw error;
+    }
+    return data;
+  };
+
+  var jsonInit = function (body) {
+    var headers = { "Content-Type": "application/json" };
+    if (state.csrf) headers["X-CSRF-Token"] = state.csrf;
+    return { method: "POST", headers: headers, body: JSON.stringify(body) };
+  };
+
+  var newClientID = function () {
+    if (window.crypto && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+    return "c-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+  };
+
+  // --- State mutation ------------------------------------------------------
+
+  var upsertMember = function (m) {
+    if (!m || !m.id) return;
+    var cur = state.members.get(m.id);
+    if (!cur) {
+      // online stays null when only inferred (a message sender), so the UI
+      // shows an "unknown" marker instead of a false offline claim.
+      state.members.set(m.id, {
+        id: m.id,
+        name: m.name || "(unknown)",
+        kind: m.kind || "human",
+        online: (m.online === true || m.online === false) ? m.online : null
+      });
+      return;
+    }
+    if (m.name) cur.name = m.name;
+    if (m.kind) cur.kind = m.kind;
+    if (m.online === true || m.online === false) cur.online = m.online;
+  };
+
+  var addMessage = function (m) {
+    if (!m || !m.id) return false;
+    if (m.client_id && state.clients.has(m.client_id)) return false;
+    if (state.messages.has(m.id)) return false;
+    state.messages.set(m.id, m);
+    if (m.client_id) state.clients.set(m.client_id, m.id);
+    if (m.from_id) upsertMember({ id: m.from_id, name: m.from, kind: m.from_kind });
+    state.items.push({ kind: "message", message: m });
+    return true;
+  };
+
+  var addNotice = function (text) {
+    if (!text) return;
+    state.items.push({ kind: "notice", text: String(text) });
+  };
+
+  var mergeHistory = function (list) {
+    var ordered = Array.prototype.slice.call(Array.isArray(list) ? list : [])
+      .sort(function (a, b) { return (a.seq || 0) - (b.seq || 0); });
+    for (var i = 0; i < ordered.length; i++) addMessage(ordered[i]);
+    state.items = Array.from(state.messages.values())
+      .sort(function (a, b) { return (a.seq || 0) - (b.seq || 0); })
+      .map(function (message) { return { kind: "message", message: message }; });
+    render();
+  };
+
+  // --- Rendering -----------------------------------------------------------
+
+  var meID = function () {
+    return state.member ? state.member.id : "";
+  };
+
+  var connectionStatus = function (text, mode) {
+    var pill = $("conn-status");
+    if (!pill) return;
+    pill.textContent = text;
+    pill.className = "conn conn-" + mode;
+  };
+
+  var timeLabel = function (iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return "";
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  };
+
+  var avatarColor = function (seed) {
+    var hash = 0;
+    var s = String(seed || "?");
+    for (var i = 0; i < s.length; i++) hash = (hash * 31 + s.charCodeAt(i)) % 360;
+    return "hsl(" + hash + ",62%,52%)";
+  };
+
+  var avatar = function (seed, label) {
+    var node = el("span", "avatar", label);
+    node.style.backgroundColor = avatarColor(seed);
+    return node;
+  };
+
+  var kindBadge = function (kind) {
+    var k = (kind === "agent") ? "agent" : "human";
+    return el("span", "badge badge-" + k, k);
+  };
+
+  var nearBottom = function (feed) {
+    return feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
+  };
+
+  var messageBubble = function (m, groupStart) {
+    var wrap = el("div", "msg" + (m.from_id === meID() ? " msg-own" : "") + (groupStart ? " grp-start" : ""));
+    if (groupStart) {
+      var head = el("div", "msg-head");
+      head.appendChild(avatar(m.from_id || m.from, (m.from || "?").slice(0, 1).toUpperCase()));
+      head.appendChild(el("span", "msg-from", m.from || "(unknown)"));
+      head.appendChild(kindBadge(m.from_kind));
+      head.appendChild(el("span", "msg-at", timeLabel(m.created_at)));
+      wrap.appendChild(head);
+    }
+    wrap.appendChild(el("div", "msg-body", m.body || ""));
+    return wrap;
+  };
+
+  var noticeBubble = function (item) {
+    var wrap = el("div", "notice-wrap");
+    wrap.appendChild(el("span", "notice", item.text));
+    return wrap;
+  };
+
+  var renderFeed = function () {
+    var feed = $("feed");
+    var atBottom = nearBottom(feed);
+    feed.replaceChildren();
+    var prev = null;
+    for (var i = 0; i < state.items.length; i++) {
+      var item = state.items[i];
+      if (item.kind === "notice") {
+        feed.appendChild(noticeBubble(item));
+        prev = null;
+        continue;
+      }
+      var m = item.message;
+      var groupStart = !prev ||
+        prev.from_id !== m.from_id ||
+        (Date.parse(m.created_at) - Date.parse(prev.created_at)) > GROUP_WINDOW_MS;
+      feed.appendChild(messageBubble(m, groupStart));
+      prev = m;
+    }
+    if (atBottom) feed.scrollTop = feed.scrollHeight;
+  };
+
+  var memberRow = function (m) {
+    var li = el("li", "member");
+    li.appendChild(avatar(m.id || m.name, (m.name || "?").slice(0, 1).toUpperCase()));
+    var meta = el("div", "member-meta");
+    var row = el("div", "member-name-row");
+    row.appendChild(el("span", "member-name", m.name + (m.id === meID() ? " (you)" : "")));
+    row.appendChild(kindBadge(m.kind));
+    meta.appendChild(row);
+    meta.appendChild(el("span", "online " + (m.online === true ? "online-on" : m.online === false ? "online-off" : "online-unknown")));
+    li.appendChild(meta);
+    if (m.kind === "agent" && state.member && state.member.kind === "human") {
+      var kick = el("button", "kick-btn ghost", "Kick");
+      kick.type = "button";
+      kick.setAttribute("aria-label", "Kick " + m.name + " from the room");
+      kick.addEventListener("click", function () { kickMember(m); });
+      li.appendChild(kick);
+    }
+    return li;
+  };
+
+  var groupHeader = function (text, count) {
+    return el("li", "group-header", text + " (" + count + ")");
+  };
+
+  var byName = function (a, b) { return a.name.localeCompare(b.name); };
+
+  var renderMembers = function () {
+    var list = $("members-list");
+    var members = Array.from(state.members.values());
+    var humans = members.filter(function (m) { return m.kind === "human"; }).sort(byName);
+    var agents = members.filter(function (m) { return m.kind === "agent"; }).sort(byName);
+    list.replaceChildren();
+    list.appendChild(groupHeader("Humans", humans.length));
+    for (var i = 0; i < humans.length; i++) list.appendChild(memberRow(humans[i]));
+    list.appendChild(groupHeader("Agents", agents.length));
+    for (var j = 0; j < agents.length; j++) list.appendChild(memberRow(agents[j]));
+    var room = state.room || {};
+    $("room-name").textContent = room.name || room.id || "Atrium room";
+    $("room-id").textContent = room.id ? "room " + room.id : "";
+    $("member-count").textContent = state.members.size +
+      (state.members.size === 1 ? " member" : " members");
+  };
+
+  var render = function () {
+    renderFeed();
+    renderMembers();
+  };
+
+  // --- Actions -------------------------------------------------------------
+
+  var kickMember = async function (target) {
+    if (!window.confirm("Kick " + target.name + " from the room?")) return;
+    try {
+      await api(API.kickPrefix + encodeURIComponent(target.id) + "kick", jsonInit({}));
+      upsertMember({ id: target.id, name: target.name, kind: target.kind, online: false });
+      renderMembers();
+    } catch (err) {
+      addNotice("Kick failed: " + err.message);
+      renderFeed();
+    }
+  };
+
+  var leaveRoom = function () {
+    state.leaving = true;
+    var cleanup = function () {
+      teardownSession();
+      showJoin();
+    };
+    api(API.leave, jsonInit({})).then(cleanup, cleanup);
+  };
+
+  var teardownSession = function () {
+    stopEvents();
+    state.member = null;
+    state.room = null;
+    state.csrf = "";
+    state.items = [];
+    state.messages.clear();
+    state.clients.clear();
+    state.members.clear();
+    state.leaving = false;
+  };
+
+  // --- SSE -----------------------------------------------------------------
+
+  var startEvents = function () {
+    stopEvents();
+    connectionStatus("connecting", "connecting");
+    var es = new EventSource(API.events);
+    state.es = es;
+    es.onopen = function () {
+      state.reconnectDelay = 750;
+      connectionStatus("live", "live");
+      refetchHistory();
+      refreshSnapshot();
+    };
+    es.onmessage = function (evt) {
+      var data;
+      try { data = JSON.parse(evt.data); } catch (err) { void err; }
+      handleEvent(data);
+    };
+    es.onerror = function () {
+      if (state.es !== es) return;
+      es.close();
+      state.es = null;
+      connectionStatus("offline", "offline");
+      scheduleReconnect();
+    };
+  };
+
+  var stopEvents = function () {
+    if (state.es) {
+      state.es.close();
+      state.es = null;
+    }
+    if (state.reconnectTimer) {
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+    }
+  };
+
+  // Exponential backoff, capped at 30s.
+  var scheduleReconnect = function () {
+    if (state.reconnectTimer || state.leaving) return;
+    var capped = Math.min(state.reconnectDelay, MAX_RECONNECT_MS);
+    var wait = capped >= MAX_RECONNECT_MS ? MAX_RECONNECT_MS : capped + Math.floor(Math.random() * 400);
+    state.reconnectDelay = Math.min(capped * 2, MAX_RECONNECT_MS);
+    connectionStatus("retry " + Math.round(wait / 1000) + "s", "offline");
+    state.reconnectTimer = setTimeout(function () {
+      state.reconnectTimer = null;
+      if (state.leaving) return;
+      startEvents();
+    }, wait);
+  };
+
+  var handleEvent = function (ev) {
+    if (!ev || typeof ev.type !== "string") return;
+    if (ev.type === "message") {
+      if (addMessage(ev.message)) renderFeed();
+    } else if (ev.type === "member") {
+      upsertMember(ev.member);
+      renderMembers();
+    } else if (ev.type === "notice") {
+      addNotice(ev.notice);
+      renderFeed();
+    } else if (ev.type === "closed") {
+      onClosedEvent();
+    }
+  };
+
+  // The server closes our stream after a kick or leave; verify whether the
+  // session still exists and either reconnect or drop back to the join view.
+  var onClosedEvent = async function () {
+    stopEvents();
+    if (state.leaving) return;
+    connectionStatus("closed", "offline");
+    var stillMember = await sessionProbe();
+    if (stillMember) {
+      startEvents();
+    } else {
+      teardownSession();
+      showJoin();
+    }
+  };
+
+  // --- Server calls --------------------------------------------------------
+
+  var refetchHistory = async function () {
+    try {
+      var data = await api(API.history);
+      mergeHistory((data && data.messages) || []);
+    } catch (err) {
+      void err; // keep whatever feed we already have
+    }
+  };
+
+  // Snapshot of the participant list. The server may not expose this route;
+  // in that case the UI stays event-driven and learns members from SSE.
+  var refreshSnapshot = async function () {
+    try {
+      var data = await api(API.kickPrefix.replace(/\/$/, ""));
+      var list = Array.isArray(data) ? data : (data && data.members);
+      if (!Array.isArray(list)) return;
+      for (var i = 0; i < list.length; i++) upsertMember(list[i]);
+      renderMembers();
+    } catch (err) {
+      void err;
+    }
+  };
+
+  var sessionProbe = async function () {
+    try {
+      var data = await api(API.session);
+      if (!data || !data.member) return false;
+      applySession(data);
+      return true;
+    } catch (err) {
+      void err;
+      return false;
+    }
+  };
+
+  var applySession = function (data) {
+    state.member = data.member || null;
+    if (data.room) state.room = data.room;
+    if (typeof data.csrf_token === "string" && data.csrf_token) state.csrf = data.csrf_token;
+    if (state.member) {
+      upsertMember({ id: state.member.id, name: state.member.name, kind: state.member.kind, online: true });
+      showRoom();
+      render();
+    }
+  };
+
+  // --- Views ---------------------------------------------------------------
+
+  var showJoin = function () {
+    $("join-view").hidden = false;
+    $("room-view").hidden = true;
+    $("name-input").focus();
+  };
+
+  var showRoom = function () {
+    $("join-view").hidden = true;
+    $("room-view").hidden = false;
+    // A UI session for an agent (unusual: agents normally use the HTTP API)
+    // is read-only observation only.
+    var readOnly = !state.member || state.member.kind === "agent";
+    $("chat-form").hidden = readOnly;
+    $("read-only-note").hidden = !readOnly;
+  };
+
+  var startRoom = function () {
+    render();
+    refetchHistory();
+    startEvents();
+  };
+
+  // --- Wiring --------------------------------------------------------------
+
+  var wireJoin = function () {
+    $("join-form").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      joinSubmit();
+    });
+  };
+
+  var joinSubmit = async function () {
+    var nameInput = $("name-input");
+    var errLine = $("join-error");
+    var joinBtn = $("join-btn");
+    errLine.textContent = "";
+    var name = nameInput.value.trim();
+    if (!name) {
+      errLine.textContent = "Enter a display name first.";
+      return;
+    }
+    if (name.length > 32) {
+      errLine.textContent = "Name must be 32 characters or fewer.";
+      return;
+    }
+    // The link token lives in the URL fragment; it is sent only in the join
+    // request body and never stored or logged by this UI.
+    var token = location.hash.length > 1 ? location.hash.slice(1) : "";
+    if (token) {
+      try { token = decodeURIComponent(token); } catch (err) { void err; }
+    }
+    if (!token) {
+      errLine.textContent = "Missing room link token — reopen the invite link you were given.";
+      return;
+    }
+    joinBtn.disabled = true;
+    try {
+      var data = await api(API.join, jsonInit({ kind: "human", name: name, token: token }));
+      // Fragment is cleared exactly once, after a successful join.
+      history.replaceState(null, "", location.pathname + location.search);
+      state.leaving = false;
+      applySession(data);
+      startRoom();
+    } catch (err) {
+      if (err.code === "name_taken") {
+        errLine.textContent = "That name is taken in this room — pick another.";
+      } else if (err.code === "invalid_link") {
+        errLine.textContent = "This invite link is not valid for the room.";
+      } else {
+        errLine.textContent = "Join failed: " + err.message;
+      }
+    } finally {
+      joinBtn.disabled = false;
+    }
+  };
+
+  var wireRoom = function () {
+    $("chat-form").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      sendMessage();
+    });
+    $("leave-btn").addEventListener("click", leaveRoom);
+    var toggle = $("members-toggle");
+    var closePanel = function () {
+      document.body.classList.remove("members-open");
+      toggle.setAttribute("aria-expanded", "false");
+    };
+    toggle.addEventListener("click", function () {
+      var open = document.body.classList.toggle("members-open");
+      toggle.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    $("members-close").addEventListener("click", closePanel);
+  };
+
+  var sendMessage = async function () {
+    var input = $("chat-input");
+    var body = input.value.trim();
+    if (!body || !state.member || state.member.kind === "agent") return;
+    input.value = "";
+    try {
+      var m = await api(API.messages, jsonInit({ body: body, client_id: newClientID() }));
+      addMessage(m);
+      renderFeed();
+    } catch (err) {
+      input.value = body;
+      var feed = $("feed");
+      var wrap = el("div", "notice-wrap");
+      wrap.appendChild(el("span", "notice", "Send failed: " + err.message));
+      feed.appendChild(wrap);
+      feed.scrollTop = feed.scrollHeight;
+    }
+  };
+
+  // --- Boot ----------------------------------------------------------------
+
+  wireJoin();
+  wireRoom();
+  sessionProbe().then(function (ok) {
+    if (ok) startRoom();
+    else showJoin();
+  });
+})();
