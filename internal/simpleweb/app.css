@@ -156,6 +156,15 @@ input[type="text"] {
 
 #members-toggle { display: none; font-size: 0.8rem; padding: 6px 10px; }
 
+.mention-badge {
+  font-size: 0.72rem;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #fff;
+  white-space: nowrap;
+}
+
 #layout {
   flex: 1;
   display: grid;
@@ -177,6 +186,14 @@ input[type="text"] {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.typing-indicator {
+  margin: 0;
+  padding: 6px 16px;
+  font-size: 0.76rem;
+  background: var(--panel);
+  border-top: 1px solid var(--line);
 }
 
 .composer {
@@ -267,6 +284,7 @@ input[type="text"] {
 .msg.grp-start { margin-top: 10px; }
 .msg-own { align-self: flex-end; align-items: flex-end; }
 .msg-flash .msg-body { outline: 2px solid var(--accent); outline-offset: 1px; }
+.msg.mention-me .msg-body { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 
 .reply-quote {
   display: flex;
@@ -289,7 +307,7 @@ input[type="text"] {
 .reply-quote-from { font-size: 0.74rem; font-weight: 650; }
 .reply-quote-body { font-size: 0.74rem; color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-.msg-actions { display: flex; margin-top: 2px; }
+.msg-actions { display: flex; align-items: center; margin-top: 2px; }
 .reply-btn {
   border: 0;
   background: transparent;
@@ -299,6 +317,7 @@ input[type="text"] {
   border-radius: 5px;
 }
 .reply-btn:hover { color: var(--accent); background: var(--hover); }
+.read-by { font-size: 0.66rem; color: var(--muted); margin-left: 6px; }
 
 .mention {
   color: var(--accent);
