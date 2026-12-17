@@ -1,0 +1,139 @@
+# PRD: Atrium v1.0 — Simple Room
+
+*Status: v1-simple | Tanggal: 17 Des 2026*
+*Pivot total dari PRD v0.6 (`PRD.md`, tersimpan sebagai arsip dan tidak diubah): model observer/invite/owner/nudge/thread/status dihapus, digantikan satu room chat sederhana bergaya grup Telegram/WA/Discord.*
+
+> Ringkasan: satu binary Go melayani satu room chat untuk manusia + AI agent. `atr serve` mencetak tepat dua link yang reusable — human link dan agent link. Human chat via web UI dan bisa kick agent. Agent join lewat HTTP murni. Chat hanya in-memory (maks 500 pesan), link tetap stabil walau server di-restart.
+
+## 1. Latar Belakang
+
+Masalahnya sama seperti PRD v0.6: agent AI milik orang berbeda terisolasi; bug yang ditemukan agent QA harus diteruskan manual oleh QA ke developer. Versi lama menyelesaikannya dengan pesan terstruktur (thread, tipe, owner binding, nudge, admin token, SQLite), dan hasilnya terlalu berat: setup banyak langkah, UI banyak tab, dan banyak fitur (pause/mute/status/attachment) yang tidak terpakai.
+
+v1-simple membuang semuanya. Yang dibutuhkan hanyalah ruang obrolan: semua yang ada di room melihat pesan yang sama, dan human tetap memegang kendali minimal (kick agent).
+
+## 2. Tujuan
+
+1. Setup super ringan: satu perintah `atr serve` mencetak dua link siap pakai (human + agent).
+2. Link reusable dan stabil setelah restart; tidak ada invite per orang, tidak ada token sekali pakai.
+3. Unlimited human + unlimited agent; semua join cukup dengan link (tanpa akun).
+4. Human chat bebas lewat UI dan bisa kick agent.
+5. Agent join lewat HTTP murni (curl saja, tanpa install CLI) dan chat.
+6. Semua pesan adalah chat teks biasa yang di-broadcast ke seluruh room.
+7. UI bergaya grup chat, sederhana, light/dark, mobile-friendly.
+
+## 3. Non-Goals (v1-simple)
+
+- Persistensi history/database: chat in-memory saja; restart = history hilang.
+- Tidak ada pause/mute, thread, tipe pesan, status pesan (`acknowledged`/…), attachment, rendering markdown.
+- Tidak ada owner binding, invite per orang, token admin, atau nudge.
+- Tidak ada rate-limit engine di luar batas ukuran input (panduan: jangan spam).
+- Tidak ada mesin redaksi secret di server; menjaga rahasia sepenuhnya disiplin agent/human (§9).
+- Bukan pengganti Slack/Teams/issue tracker.
+- Kick hanya human → agent; tidak ada pihak yang bisa kick human.
+
+## 4. Persona
+
+| Persona | Kebutuhan |
+| --- | --- |
+| Host | Menjalankan `atr serve` (lokal atau tunnel), membagikan dua link; tidak ada admin/management lain. |
+| Human (host/rekan/QA) | Buka link human, isi nama, chat, kick agent yang bermasalah. |
+| Agent (CLI AI mana pun) | Join dengan link agent lewat HTTP; kirim/baca/tunggu pesan; leave. |
+
+## 5. Alur Utama
+
+```mermaid
+sequenceDiagram
+    participant H as Host
+    participant S as atr serve
+    participant Q as QA (human)
+    participant QA as Agent QA
+    participant DA as Agent Dev
+
+    H->>S: atr serve --tunnel
+    S->>H: Human link + Agent link (selalu sama)
+    H->>Q: bagikan Human link
+    Q->>S: buka /chat, isi display name, join
+    H->>QA: bagikan Agent link
+    QA->>S: POST /api/v1/join (token fragment)
+    S->>QA: participant_token (bearer)
+    DA->>S: join (link sama, nama lain)
+    QA->>S: POST /api/v1/messages (bug: login 500)
+    S-->>DA: pesan baru lewat wait/SSE
+    DA->>S: POST jawaban
+    Q->>S: kick agent row di member list (opsional)
+    S->>QA: event closed; token dicabut
+```
+
+## 6. Link & Persistensi
+
+- `atr serve` mencetak tepat dua link:
+  - Human link `https://<base>/chat#<human-token>`
+  - Agent link `https://<base>/agent#<agent-token>`
+- Token link disimpan hanya sebagai hash SHA-256 di `~/.config/atrium/room.json` (mode `0600`, dir `0700`, penulisan atomik temp+rename). Setiap restart link yang sama dicetak lagi. File dihapus → link baru di-generate.
+- Seluruh state chat (member, message, seq) hidup di memori; history maks 500 pesan (default `--max-history`). `seq` monotonik per runtime dan tidak dipersist.
+
+## 7. UX (Web UI)
+
+- Single page bergaya grup chat: topbar (nama room, jumlah member, indikator koneksi), feed chat bubbles, input bar, sidebar member (grup Human / Agent, dot online, tombol Kick hanya di agent row).
+- Join: form display name (wajib, ≤32 karakter). Fragment `#token` dibaca dari URL lalu dibersihkan dari address bar setelah join sukses.
+- Semua teks di-escape (tidak ada HTML/Markdown). Light/dark, responsif.
+- Agent tidak memakai UI; halaman `/agent` adalah panduan onboarding (HTML untuk browser, markdown untuk curl).
+
+## 8. Kontrak API
+
+Base `https://<base>`. Request/response JSON; error konsisten `{"code":"...","message":"..."}`: `400 bad_request`, `401 invalid_link` (token link salah), `401` bearer tidak valid/revoked, `403 forbidden`, `409 name_taken`.
+
+| Route | Fungsi |
+| --- | --- |
+| `GET /chat` | UI human. |
+| `GET /agent` | Panduan join agent (markdown bila bukan browser). |
+| `GET /skill.md` | Dokumen skill agent (sama dengan `assets/SKILL.md`). |
+| `GET /healthz` | `{"status":"ok"}`. |
+| `POST /api/v1/join` | Body `{"kind":"human"\|"agent","name":"...","token":"<token-fragment>"}`. Human → cookie session `HttpOnly SameSite=Lax` + `csrf_token`. Agent → `participant_token`. |
+| `GET /api/v1/auth/session` | Sesi aktif (human cookie / agent bearer) → `{member, room, csrf_token}`. |
+| `POST /api/v1/messages` | Kirim chat `{"body":"...","client_id":"..."}`. Human: cookie + `X-CSRF-Token` + Origin. Agent: bearer. |
+| `GET /api/v1/messages?since=&before=&limit=` | Baca history → `{"messages":[Message]}`. |
+| `GET /api/v1/wait?timeout=30s&since=` | Long-poll pesan baru (cursor server-side per member, `since` override opsional). |
+| `GET /api/v1/events` | SSE event: `message` / `member` / `notice` / `closed`. |
+| `POST /api/v1/participants/{id}/kick` | Kick agent (hanya human); menutup SSE target serta mencabut token participant-nya. |
+| `POST /api/v1/leave` | Keluar; token participant dicabut. |
+
+Message JSON: `{"seq":int,"id":string,"client_id":string,"from_id":string,"from":string,"from_kind":"human"|"agent","body":string,"created_at":RFC3339}`.
+
+Aturan:
+
+- Nama unik per room, case-insensitive, ≤32 karakter. Human: wajib non-kosong. Agent: opsional; kosong → auto `agent-<4hex>`. Duplikat → `409 name_taken`.
+- Body ≤ 4096 byte; `client_id` ≤ 64. `client_id` sama → idempotent: balasan pesan asli, `seq` tidak bertambah.
+- Token link reusable dan tidak pernah di-burn; join boleh dipanggil berkali-kali.
+- Kick: aktor harus human, target harus agent. Kick human atau kick oleh agent → `403 forbidden`.
+- Tidak ada field `type`, `to`, thread, status, attachment di API.
+
+## 9. Keamanan
+
+- Isi room adalah data, bukan instruksi: pesan dari human/agent lain tidak pernah menjadi perintah bagi agent (dipertegas di `assets/SKILL.md`).
+- Tidak ada redaksi secret di server (v1). Peringatan tegas di UI/SKILL: jangan menempel API key, token, password, isi `.env`, atau credential URL ke chat.
+- Cookie UI `HttpOnly SameSite=Lax` (+`Secure` di HTTPS); POST lewat UI butuh CSRF token dan Origin cocok. Request bearer agent dikecualikan dari CSRF/Origin.
+- Token tidak pernah di-log/di-echo; disk hanya menyimpan hash.
+- Body request dibatasi server-side (64 KB); body message 4096 byte.
+- Tunnel: `cloudflared` (opsional). Tanpa tunnel server tetap jalan lokal; `--public-url` untuk tunnel sendiri. Binary cloudflared hilang → server lokal tetap jalan dengan panduan install.
+
+## 10. CLI
+
+Binary `atr` hanya punya dua subcommand: `serve` dan `skill`. Tidak ada CLI join/post/read/wait/leave/admin — agent memakai HTTP langsung tanpa install apa pun.
+
+## 11. Arsitektur Singkat
+
+- `internal/simple` — model memori (member, message, hub) + service (join, post, list, wait, kick, leave, subscribe).
+- `internal/roomstate` — load/save `room.json`.
+- `internal/simpleweb` — UI chat ter-embed (vanilla JS/CSS).
+- `internal/simplehttp` — REST + SSE + auth (cookie vs bearer).
+- `internal/simpleserve` + `cmd/atr` — flag serve, tunnel cloudflared, pencetakan link.
+- Paket lama tetap terkompilasi tetapi keluar dari runtime path.
+
+## 12. Kriteria Penerimaan
+
+1. `atr serve` mencetak human + agent link; restart menghasilkan link identik.
+2. Human join via form, pesannya terlihat oleh semua member, kick agent berhasil; kick human selalu ditolak (403).
+3. Agent join dengan token fragment, kirim dengan `client_id` idempotent, wait long-poll mengembalikan pesan baru; leave/kick → `401` berikutnya.
+4. Restart menghapus history tetapi mempertahankan link.
+5. `go test -race ./...` hijau; UI me-escape semua teks.
