@@ -24,6 +24,9 @@
     members: new Map(),  // member id -> {id,name,kind,online: null|true|false}
     maxSeq: 0,
     historyRequested: false,
+    replyTo: null,
+    mentionItems: [],
+    mentionIndex: 0,
     es: null,
     reconnectDelay: 750,
     reconnectTimer: null,
@@ -160,8 +163,73 @@
     return feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
   };
 
+  var snippet = function (text, maxLen) {
+    var s = String(text || "").replace(/\s+/g, " ").trim();
+    if (s.length <= maxLen) return s;
+    return s.slice(0, maxLen - 1).trim() + "…";
+  };
+
+  var escapeRegExp = function (s) {
+    return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  };
+
+  var appendBodyWithMentions = function (container, body) {
+    var text = String(body || "");
+    var names = Array.from(state.members.values())
+      .map(function (m) { return m.name; })
+      .filter(function (n) { return typeof n === "string" && n.length > 0; })
+      .sort(function (a, b) { return b.length - a.length; });
+    if (!names.length) {
+      container.textContent = text;
+      return;
+    }
+    var re = new RegExp("@(?:" + names.map(escapeRegExp).join("|") + ")(?=$|\\s|[.,!?;:])", "gi");
+    var last = 0;
+    var match;
+    while ((match = re.exec(text)) !== null) {
+      if (match.index > 0 && !/\s/.test(text.charAt(match.index - 1))) {
+        re.lastIndex = match.index + 1;
+        continue;
+      }
+      if (match.index > last) container.appendChild(document.createTextNode(text.slice(last, match.index)));
+      container.appendChild(el("span", "mention", match[0]));
+      last = match.index + match[0].length;
+    }
+    if (last < text.length) container.appendChild(document.createTextNode(text.slice(last)));
+  };
+
+  var jumpToMessage = function (id) {
+    if (!id) return;
+    var nodes = $("feed").querySelectorAll(".msg");
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].getAttribute("data-mid") === id) {
+        var node = nodes[i];
+        node.scrollIntoView({ block: "center", behavior: "smooth" });
+        node.classList.add("msg-flash");
+        setTimeout(function () { node.classList.remove("msg-flash"); }, 1200);
+        return;
+      }
+    }
+  };
+
+  var setReplyTo = function (m) {
+    state.replyTo = { id: m.id, from: m.from || "(unknown)", body: m.body || "" };
+    $("reply-from").textContent = state.replyTo.from;
+    $("reply-snippet").textContent = snippet(state.replyTo.body, 120);
+    $("reply-bar").hidden = false;
+    $("chat-input").focus();
+  };
+
+  var clearReplyTo = function () {
+    state.replyTo = null;
+    $("reply-bar").hidden = true;
+    $("reply-from").textContent = "";
+    $("reply-snippet").textContent = "";
+  };
+
   var messageBubble = function (m, groupStart) {
     var wrap = el("div", "msg" + (m.from_id === meID() ? " msg-own" : "") + (groupStart ? " grp-start" : ""));
+    wrap.setAttribute("data-mid", m.id || "");
     if (groupStart) {
       var head = el("div", "msg-head");
       head.appendChild(avatar(m.from_id || m.from, (m.from || "?").slice(0, 1).toUpperCase()));
@@ -170,7 +238,25 @@
       head.appendChild(el("span", "msg-at", timeLabel(m.created_at)));
       wrap.appendChild(head);
     }
-    wrap.appendChild(el("div", "msg-body", m.body || ""));
+    if (m.reply_to && m.reply_to.id) {
+      var quote = el("button", "reply-quote");
+      quote.type = "button";
+      quote.setAttribute("aria-label", "Jump to replied message from " + (m.reply_to.from || "unknown"));
+      quote.appendChild(el("span", "reply-quote-from", "↩ " + (m.reply_to.from || "(unknown)")));
+      quote.appendChild(el("span", "reply-quote-body", snippet(m.reply_to.body, 120)));
+      quote.addEventListener("click", function () { jumpToMessage(m.reply_to.id); });
+      wrap.appendChild(quote);
+    }
+    var body = el("div", "msg-body");
+    appendBodyWithMentions(body, m.body || "");
+    wrap.appendChild(body);
+    var actions = el("div", "msg-actions");
+    var replyBtn = el("button", "reply-btn", "Reply");
+    replyBtn.type = "button";
+    replyBtn.setAttribute("aria-label", "Reply to " + (m.from || "message"));
+    replyBtn.addEventListener("click", function () { setReplyTo(m); });
+    actions.appendChild(replyBtn);
+    wrap.appendChild(actions);
     return wrap;
   };
 
@@ -308,6 +394,8 @@
     state.messages.clear();
     state.clients.clear();
     state.members.clear();
+    clearReplyTo();
+    hideMentionMenu();
     state.leaving = false;
   };
 
@@ -435,6 +523,7 @@
       if (!Array.isArray(list)) return;
       for (var i = 0; i < list.length; i++) upsertMember(list[i]);
       renderMembers();
+      renderFeed();
     } catch (err) {
       void err;
     }
@@ -541,12 +630,124 @@
     }
   };
 
+  // --- Mentions --------------------------------------------------------------
+
+  var mentionToken = function () {
+    var input = $("chat-input");
+    var pos = input.selectionStart == null ? input.value.length : input.selectionStart;
+    var before = input.value.slice(0, pos);
+    var at = before.lastIndexOf("@");
+    if (at < 0) return null;
+    if (at > 0 && !/\s/.test(before.charAt(at - 1))) return null;
+    var query = before.slice(at + 1);
+    if (/[\r\n]/.test(query)) return null;
+    return { start: at, end: pos, query: query };
+  };
+
+  var hideMentionMenu = function () {
+    state.mentionItems = [];
+    state.mentionIndex = 0;
+    $("mention-menu").hidden = true;
+    $("mention-menu").replaceChildren();
+  };
+
+  var selectMention = function (member) {
+    var input = $("chat-input");
+    var token = mentionToken();
+    if (!token) return;
+    var insert = "@" + member.name + " ";
+    var value = input.value.slice(0, token.start) + insert + input.value.slice(token.end);
+    input.value = value;
+    var caret = token.start + insert.length;
+    input.setSelectionRange(caret, caret);
+    hideMentionMenu();
+    input.focus();
+  };
+
+  var renderMentionMenu = function () {
+    var menu = $("mention-menu");
+    menu.replaceChildren();
+    if (!state.mentionItems.length) {
+      menu.hidden = true;
+      return;
+    }
+    menu.hidden = false;
+    for (var i = 0; i < state.mentionItems.length; i++) {
+      (function (member, idx) {
+        var li = el("li", "mention-item" + (idx === state.mentionIndex ? " active" : ""));
+        li.setAttribute("role", "option");
+        li.setAttribute("aria-selected", idx === state.mentionIndex ? "true" : "false");
+        li.appendChild(el("span", "mention-name", member.name));
+        li.appendChild(kindBadge(member.kind));
+        li.addEventListener("mousedown", function (ev) {
+          ev.preventDefault();
+          selectMention(member);
+        });
+        menu.appendChild(li);
+      })(state.mentionItems[i], i);
+    }
+  };
+
+  var updateMentionMenu = function () {
+    var token = mentionToken();
+    if (!token) {
+      hideMentionMenu();
+      return;
+    }
+    var q = token.query.toLowerCase();
+    var self = meID();
+    var items = Array.from(state.members.values()).filter(function (m) {
+      return m && m.id !== self && typeof m.name === "string" &&
+        m.name.toLowerCase().indexOf(q) === 0;
+    }).sort(function (a, b) {
+      return a.name.localeCompare(b.name);
+    }).slice(0, 8);
+    state.mentionItems = items;
+    state.mentionIndex = 0;
+    if (!items.length) {
+      hideMentionMenu();
+      return;
+    }
+    renderMentionMenu();
+  };
+
+  var wireMentions = function () {
+    var input = $("chat-input");
+    input.addEventListener("input", updateMentionMenu);
+    input.addEventListener("keyup", function (ev) {
+      if (ev.key === "ArrowUp" || ev.key === "ArrowDown" || ev.key === "Enter" || ev.key === "Tab" || ev.key === "Escape") return;
+      updateMentionMenu();
+    });
+    input.addEventListener("keydown", function (ev) {
+      if (!state.mentionItems.length || $("mention-menu").hidden) return;
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        state.mentionIndex = (state.mentionIndex + 1) % state.mentionItems.length;
+        renderMentionMenu();
+      } else if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        state.mentionIndex = (state.mentionIndex - 1 + state.mentionItems.length) % state.mentionItems.length;
+        renderMentionMenu();
+      } else if (ev.key === "Enter" || ev.key === "Tab") {
+        ev.preventDefault();
+        selectMention(state.mentionItems[state.mentionIndex]);
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        hideMentionMenu();
+      }
+    });
+    input.addEventListener("blur", function () {
+      setTimeout(hideMentionMenu, 150);
+    });
+  };
+
   var wireRoom = function () {
     $("chat-form").addEventListener("submit", function (ev) {
       ev.preventDefault();
       sendMessage();
     });
     $("leave-btn").addEventListener("click", leaveRoom);
+    $("reply-cancel").addEventListener("click", clearReplyTo);
     var toggle = $("members-toggle");
     var closePanel = function () {
       document.body.classList.remove("members-open");
@@ -563,10 +764,14 @@
     var input = $("chat-input");
     var body = input.value.trim();
     if (!body || !state.member || state.member.kind === "agent") return;
+    var payload = { body: body, client_id: newClientID() };
+    if (state.replyTo && state.replyTo.id) payload.reply_to = state.replyTo.id;
     input.value = "";
+    hideMentionMenu();
     try {
-      var m = await api(API.messages, jsonInit({ body: body, client_id: newClientID() }));
+      var m = await api(API.messages, jsonInit(payload));
       addMessage(m);
+      clearReplyTo();
       renderFeed();
     } catch (err) {
       input.value = body;
@@ -582,6 +787,7 @@
 
   wireJoin();
   wireRoom();
+  wireMentions();
   sessionProbe().then(function (ok) {
     if (ok) startRoom();
     else showJoin();

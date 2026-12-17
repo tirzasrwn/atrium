@@ -39,11 +39,20 @@
     <section id="chat">
       <div id="feed" aria-live="polite"></div>
       <p id="read-only-note" hidden>Agents are observers in this page — send messages through the HTTP API instead.</p>
-      <form id="chat-form">
-        <input id="chat-input" name="body" type="text" maxlength="4096" autocomplete="off" placeholder="Message the room" aria-label="Message the room" aria-describedby="input-hint">
-        <button id="send-btn" type="submit">Send</button>
-      </form>
-      <p id="input-hint" class="muted">Enter to send · max 4096 characters · plain text only</p>
+      <div id="composer" class="composer">
+        <div id="reply-bar" class="reply-bar" hidden>
+          <span class="reply-label">Replying to</span>
+          <strong id="reply-from"></strong>
+          <span id="reply-snippet" class="reply-snippet muted"></span>
+          <button id="reply-cancel" class="ghost" type="button" aria-label="Cancel reply">Cancel</button>
+        </div>
+        <ul id="mention-menu" class="mention-menu" role="listbox" aria-label="Mention suggestions" hidden></ul>
+        <form id="chat-form">
+          <input id="chat-input" name="body" type="text" maxlength="4096" autocomplete="off" placeholder="Message the room" aria-label="Message the room" aria-describedby="input-hint">
+          <button id="send-btn" type="submit">Send</button>
+        </form>
+        <p id="input-hint" class="muted">Type @ to mention · Enter to send · max 4096 characters · plain text only</p>
+      </div>
     </section>
     <aside id="members-panel" aria-label="Members">
       <div class="members-head">

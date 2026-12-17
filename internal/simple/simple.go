@@ -78,6 +78,14 @@ type Member struct {
 	JoinedAt   time.Time  `json:"joined_at"`
 }
 
+// ReplyRef snapshots the parent message quoted by a reply.
+type ReplyRef struct {
+	ID       string `json:"id"`
+	From     string `json:"from"`
+	FromKind string `json:"from_kind"`
+	Body     string `json:"body"`
+}
+
 // Message is a chat message.
 type Message struct {
 	Seq       int64     `json:"seq"`
@@ -87,6 +95,7 @@ type Message struct {
 	From      string    `json:"from"`
 	FromKind  string    `json:"from_kind"`
 	Body      string    `json:"body"`
+	ReplyTo   *ReplyRef `json:"reply_to,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
@@ -329,10 +338,16 @@ func (s *Service) authorize(rawToken string, want Kind) (Member, error) {
 	return st.memberView(nowT, false), nil
 }
 
-// PostMessage validates, stamps and stores a message, then fans it out to
-// waiters and subscribers. A repeated non-empty clientID from the same
-// member returns the original message unchanged (no new seq).
+// PostMessage posts a normal message without a quoted parent.
 func (s *Service) PostMessage(member Member, body, clientID string) (Message, error) {
+	return s.PostMessageReply(member, body, clientID, "")
+}
+
+// PostMessageReply validates, stamps and stores a message (optionally replying
+// to an existing message in history), then fans it out to waiters and
+// subscribers. A repeated non-empty clientID from the same member returns the
+// original message unchanged (no new seq), even if replyTo differs.
+func (s *Service) PostMessageReply(member Member, body, clientID, replyTo string) (Message, error) {
 	body = strings.TrimSpace(body)
 	if len(body) == 0 {
 		return Message{}, model.E(model.CodeBadRequest, "message body is required")
@@ -342,6 +357,9 @@ func (s *Service) PostMessage(member Member, body, clientID string) (Message, er
 	}
 	if len(clientID) > maxClientIDBytes {
 		return Message{}, model.E(model.CodeBadRequest, "client_id is too long (max %d bytes)", maxClientIDBytes)
+	}
+	if len(replyTo) > 128 {
+		return Message{}, model.E(model.CodeBadRequest, "reply_to is too long")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -357,6 +375,25 @@ func (s *Service) PostMessage(member Member, body, clientID string) (Message, er
 			return prev, nil
 		}
 	}
+	var replyRef *ReplyRef
+	if replyTo != "" {
+		var parent *Message
+		for i := range s.history {
+			if s.history[i].ID == replyTo {
+				parent = &s.history[i]
+				break
+			}
+		}
+		if parent == nil {
+			return Message{}, model.E(model.CodeNotFound, "reply_to message not found")
+		}
+		replyRef = &ReplyRef{
+			ID:       parent.ID,
+			From:     parent.From,
+			FromKind: parent.FromKind,
+			Body:     parent.Body,
+		}
+	}
 	s.seq++
 	nowT := s.now()
 	msg := Message{
@@ -367,6 +404,7 @@ func (s *Service) PostMessage(member Member, body, clientID string) (Message, er
 		From:      st.member.Name,
 		FromKind:  string(st.member.Kind),
 		Body:      body,
+		ReplyTo:   replyRef,
 		CreatedAt: nowT,
 	}
 	s.history = append(s.history, msg)

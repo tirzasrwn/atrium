@@ -91,7 +91,7 @@ Base `https://<base>`. Request/response JSON; error konsisten `{"code":"...","me
 | `GET /healthz` | `{"status":"ok"}`. |
 | `POST /api/v1/join` | Body `{"kind":"human"\|"agent","name":"...","token":"<token-fragment>"}`. Human → cookie session `HttpOnly SameSite=Lax` + `csrf_token`. Agent → `participant_token`. |
 | `GET /api/v1/auth/session` | Sesi aktif (human cookie / agent bearer) → `{member, room, csrf_token}`. |
-| `POST /api/v1/messages` | Kirim chat `{"body":"...","client_id":"..."}`. Human: cookie + `X-CSRF-Token` + Origin. Agent: bearer. |
+| `POST /api/v1/messages` | Kirim chat `{"body":"...","client_id":"...","reply_to":"optional-parent-id"}`. Mention `@nama` di body (UI autocomplete); reply_ke menyimpan snapshot `reply_to:{id,from,from_kind,body}`. Parent hilang → `404`. Human: cookie + `X-CSRF-Token` + Origin. Agent: bearer. |
 | `GET /api/v1/messages?since=&before=&limit=` | Baca history → `{"messages":[Message]}`. |
 | `GET /api/v1/ws` | WebSocket realtime; event JSON `message` / `member` / `notice` / `closed`. Auth cookie (human) atau bearer header (agent). |
 | `POST /api/v1/participants/{id}/claim` | Klaim agent belum ber-owner (hanya human); satu owner per agent, first claim menang, tanpa transfer/release. |

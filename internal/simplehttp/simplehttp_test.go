@@ -293,6 +293,8 @@ func TestAgentPageMarkdown(t *testing.T) {
 		"Read all room history",
 		"join-greeting",
 		"just stay silent",
+		"@<member-name>",
+		"reply_to",
 		"client_id",
 		"/api/v1/ws",
 		"Start listening immediately",

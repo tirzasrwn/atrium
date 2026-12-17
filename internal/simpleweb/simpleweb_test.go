@@ -60,6 +60,10 @@ func TestIndexHTMLShell(t *testing.T) {
 		"id=\"conn-status\"",
 		"id=\"member-count\"",
 		"id=\"leave-btn\"",
+		"id=\"reply-bar\"",
+		"id=\"reply-cancel\"",
+		"id=\"mention-menu\"",
+		"Type @ to mention",
 		"maxlength=\"4096\"",
 	} {
 		if !strings.Contains(html, sub) {
@@ -93,6 +97,15 @@ func TestAppJSRequiredStrings(t *testing.T) {
 		"textContent",
 		"client_id",
 		"from_kind",
+		"reply_to",
+		"setReplyTo",
+		"reply-quote",
+		"jumpToMessage",
+		"mention-menu",
+		"selectMention",
+		"appendBodyWithMentions",
+		"data-mid",
+		"msg-flash",
 	} {
 		if !strings.Contains(js, sub) {
 			t.Errorf("app.js: missing %q", sub)

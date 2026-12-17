@@ -17,6 +17,7 @@ type joinRequest struct {
 type messageRequest struct {
 	Body     string `json:"body"`
 	ClientID string `json:"client_id"`
+	ReplyTo  string `json:"reply_to,omitempty"`
 }
 
 type joinResponse struct {
@@ -150,7 +151,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	msg, err := s.svc.PostMessage(q.member, req.Body, req.ClientID)
+	msg, err := s.svc.PostMessageReply(q.member, req.Body, req.ClientID, req.ReplyTo)
 	if err != nil {
 		writeError(w, err)
 		return

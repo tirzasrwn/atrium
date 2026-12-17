@@ -501,3 +501,51 @@ func TestTrimThreadSafeUnderPost(t *testing.T) {
 		}
 	}
 }
+
+func TestReplySnapshotValidationAndIdempotency(t *testing.T) {
+	s, _ := testService(t, nil)
+	h := joinHumans(t, s, "alice")[0]
+	a := joinAgents(t, s, "bot")[0]
+	root, err := s.PostMessage(h, "root message", "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root.ReplyTo != nil {
+		t.Fatalf("normal message reply_to = %+v, want nil", root.ReplyTo)
+	}
+	reply, err := s.PostMessageReply(a, "answer text", "c2", root.ID)
+	if err != nil {
+		t.Fatalf("PostMessageReply: %v", err)
+	}
+	if reply.ReplyTo == nil {
+		t.Fatal("reply missing reply_to snapshot")
+	}
+	if reply.ReplyTo.ID != root.ID || reply.ReplyTo.From != "alice" || reply.ReplyTo.FromKind != "human" || reply.ReplyTo.Body != "root message" {
+		t.Fatalf("reply snapshot = %+v", reply.ReplyTo)
+	}
+	if reply.Seq != root.Seq+1 {
+		t.Fatalf("reply seq = %d, want %d", reply.Seq, root.Seq+1)
+	}
+	// Same client_id is idempotent even if payload/reply_to differs.
+	dup, err := s.PostMessageReply(a, "changed", "c2", "m_missing")
+	if err != nil {
+		t.Fatalf("duplicate: %v", err)
+	}
+	if dup.ID != reply.ID || dup.Body != "answer text" || dup.ReplyTo == nil || dup.ReplyTo.ID != root.ID {
+		t.Fatalf("duplicate changed message: %+v", dup)
+	}
+	// Fresh client_id with missing parent fails and does not append a message.
+	if _, err := s.PostMessageReply(a, "orphan", "c3", "m_missing"); errCode(t, err) != model.CodeNotFound {
+		t.Fatalf("missing parent err = %v", err)
+	}
+	msgs, err := s.ListMessages(ListFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("message count after failed reply = %d, want 2", len(msgs))
+	}
+	if msgs[1].ReplyTo == nil || msgs[1].ReplyTo.ID != root.ID {
+		t.Fatalf("listed reply missing snapshot: %+v", msgs[1])
+	}
+}
