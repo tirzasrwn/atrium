@@ -31,6 +31,7 @@
       <h2 id="room-name"></h2>
       <span id="room-id" class="muted"></span>
     </div>
+    <button id="mention-badge" class="mention-badge" type="button" aria-label="Jump to latest unread mention" hidden></button>
     <span id="conn-status" class="conn conn-connecting">connecting</span>
     <span id="member-count" class="muted"></span>
     <button id="leave-btn" class="ghost" type="button">Leave</button>
@@ -39,6 +40,7 @@
     <section id="chat">
       <div id="feed" aria-live="polite"></div>
       <p id="read-only-note" hidden>Agents are observers in this page — send messages through the HTTP API instead.</p>
+      <p id="typing-indicator" class="typing-indicator muted" aria-live="polite" hidden></p>
       <div id="composer" class="composer">
         <div id="reply-bar" class="reply-bar" hidden>
           <span class="reply-label">Replying to</span>
@@ -51,7 +53,7 @@
           <input id="chat-input" name="body" type="text" maxlength="4096" autocomplete="off" placeholder="Message the room" aria-label="Message the room" aria-describedby="input-hint">
           <button id="send-btn" type="submit">Send</button>
         </form>
-        <p id="input-hint" class="muted">Type @ to mention · Enter to send · max 4096 characters · plain text only</p>
+        <p id="input-hint" class="muted">Type @ to mention · click Reply to quote · Enter to send · max 4096 characters · plain text only</p>
       </div>
     </section>
     <aside id="members-panel" aria-label="Members">

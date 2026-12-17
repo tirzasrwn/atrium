@@ -7,12 +7,20 @@
     history: "/api/v1/messages?limit=200",
     events: "/api/v1/ws",
     leave: "/api/v1/leave",
+    participants: "/api/v1/participants",
+    heartbeat: "/api/v1/heartbeat",
     kickPrefix: "/api/v1/participants/",
     kickAction: "/kick",
     claimAction: "/claim",
   };
   var MAX_RECONNECT_MS = 30000;
   var GROUP_WINDOW_MS = 5 * 60 * 1000;
+  var SNAPSHOT_MS = 10000;
+  var HEARTBEAT_MS = 20000;
+  var TYPING_THROTTLE_MS = 1500;
+  var TYPING_IDLE_MS = 2000;
+  var TYPING_DEFAULT_TTL_MS = 4000;
+  var TYPING_CUSTOM_TTL_MS = 30000;
 
   var state = {
     member: null,
@@ -21,12 +29,21 @@
     items: [],           // {kind:"message", message} | {kind:"notice", text}
     messages: new Map(), // message id -> message
     clients: new Map(),  // client_id -> message id (send dedupe)
-    members: new Map(),  // member id -> {id,name,kind,online: null|true|false}
+    members: new Map(),  // member id -> {id,name,kind,online: null|true|false,last_read_seq?}
     maxSeq: 0,
+    lastAckedSeq: 0,
     historyRequested: false,
     replyTo: null,
     mentionItems: [],
     mentionIndex: 0,
+    unreadMentions: 0,
+    lastMentionId: null,
+    typing: new Map(),   // member id -> {name,text,timer}
+    typingActive: false,
+    typingLastSentAt: 0,
+    typingIdleTimer: null,
+    presenceTimer: null,
+    heartbeatTimer: null,
     es: null,
     reconnectDelay: 750,
     reconnectTimer: null,
@@ -44,16 +61,23 @@
 
   // --- HTTP helpers --------------------------------------------------------
 
-  var api = async function (path, options) {
-    var res = await fetch(path, options);
+  var readJSON = async function (res) {
     var data = null;
     try { data = await res.json(); } catch (err) { void err; }
     if (!res.ok) {
       var error = new Error((data && data.message) ? data.message : "HTTP " + res.status);
       error.code = data ? data.code : "";
+      if (data && Array.isArray(data.suggestions)) {
+        error.suggestions = data.suggestions.slice();
+      }
       throw error;
     }
     return data;
+  };
+
+  var api = async function (path, options) {
+    var res = await fetch(path, options);
+    return readJSON(res);
   };
 
   var jsonInit = function (body) {
@@ -85,7 +109,8 @@
         name: m.name || "(unknown)",
         kind: m.kind || "human",
         owner: toOwner(m.owner),
-        online: (m.online === true || m.online === false) ? m.online : null
+        online: (m.online === true || m.online === false) ? m.online : null,
+        last_read_seq: (typeof m.last_read_seq === "number") ? m.last_read_seq : undefined
       });
       return;
     }
@@ -93,6 +118,7 @@
     if (m.kind) cur.kind = m.kind;
     if (Object.prototype.hasOwnProperty.call(m, "owner")) cur.owner = toOwner(m.owner);
     if (m.online === true || m.online === false) cur.online = m.online;
+    if (typeof m.last_read_seq === "number") cur.last_read_seq = m.last_read_seq;
   };
 
   var addMessage = function (m) {
@@ -198,6 +224,78 @@
     if (last < text.length) container.appendChild(document.createTextNode(text.slice(last)));
   };
 
+  var bodyMentions = function (body, name) {
+    if (!name) return false;
+    var text = String(body || "");
+    var re = new RegExp("@" + escapeRegExp(name) + "(?=$|\\s|[.,!?;:])", "gi");
+    var match;
+    while ((match = re.exec(text)) !== null) {
+      if (match.index === 0 || /\s/.test(text.charAt(match.index - 1))) return true;
+      re.lastIndex = match.index + 1;
+    }
+    return false;
+  };
+
+  var mentionsMe = function (m) {
+    if (!state.member || !m) return false;
+    if (m.from_id === meID()) return false;
+    return bodyMentions(m.body, state.member.name);
+  };
+
+  var wsSend = function (obj) {
+    var ws = state.es;
+    if (!ws || ws.readyState !== 1) return false;
+    try {
+      ws.send(JSON.stringify(obj));
+      return true;
+    } catch (err) {
+      void err;
+      return false;
+    }
+  };
+
+  var clearMentionAlert = function () {
+    state.unreadMentions = 0;
+    var badge = $("mention-badge");
+    if (badge) {
+      badge.hidden = true;
+      badge.textContent = "";
+    }
+    document.title = "Atrium room";
+  };
+
+  var bumpMentionAlert = function (messageId) {
+    state.unreadMentions += 1;
+    state.lastMentionId = messageId;
+    var badge = $("mention-badge");
+    if (badge) {
+      badge.hidden = false;
+      badge.textContent = state.unreadMentions === 1
+        ? "1 mention"
+        : state.unreadMentions + " mentions";
+    }
+    document.title = "(" + state.unreadMentions + ") Atrium room";
+  };
+
+  var readReceipt = function (m) {
+    if (!m || m.from_id !== meID()) return "";
+    var readers = Array.from(state.members.values()).filter(function (mm) {
+      return mm.id !== meID() && typeof mm.last_read_seq === "number" &&
+        mm.last_read_seq >= m.seq;
+    }).sort(byName);
+    if (!readers.length) return "";
+    var names = readers.slice(0, 3).map(function (mm) { return mm.name; }).join(", ");
+    var extra = readers.length > 3 ? " +" + (readers.length - 3) : "";
+    return "read by " + names + extra;
+  };
+
+  var maybeAck = function () {
+    if (!state.member || document.visibilityState === "hidden") return;
+    if (state.maxSeq <= state.lastAckedSeq) return;
+    var seq = state.maxSeq;
+    if (wsSend({ type: "ack", seq: seq })) state.lastAckedSeq = seq;
+  };
+
   var jumpToMessage = function (id) {
     if (!id) return;
     var nodes = $("feed").querySelectorAll(".msg");
@@ -228,7 +326,8 @@
   };
 
   var messageBubble = function (m, groupStart) {
-    var wrap = el("div", "msg" + (m.from_id === meID() ? " msg-own" : "") + (groupStart ? " grp-start" : ""));
+    var wrap = el("div", "msg" + (m.from_id === meID() ? " msg-own" : "") +
+      (groupStart ? " grp-start" : "") + (mentionsMe(m) ? " mention-me" : ""));
     wrap.setAttribute("data-mid", m.id || "");
     if (groupStart) {
       var head = el("div", "msg-head");
@@ -253,9 +352,12 @@
     var actions = el("div", "msg-actions");
     var replyBtn = el("button", "reply-btn", "Reply");
     replyBtn.type = "button";
+    replyBtn.title = "Reply to this message";
     replyBtn.setAttribute("aria-label", "Reply to " + (m.from || "message"));
     replyBtn.addEventListener("click", function () { setReplyTo(m); });
     actions.appendChild(replyBtn);
+    var receipt = readReceipt(m);
+    if (receipt) actions.appendChild(el("span", "read-by", receipt));
     wrap.appendChild(actions);
     return wrap;
   };
@@ -286,6 +388,7 @@
       prev = m;
     }
     if (atBottom) feed.scrollTop = feed.scrollHeight;
+    maybeAck();
   };
 
   var memberRow = function (m) {
@@ -324,7 +427,7 @@
     return el("li", "group-header", text + " (" + count + ")");
   };
 
-  var byName = function (a, b) { return a.name.localeCompare(b.name); };
+  var byName = function (a, b) { return (a.name || "").localeCompare(b.name || ""); };
 
   var renderMembers = function () {
     var list = $("members-list");
@@ -385,8 +488,44 @@
     api(API.leave, jsonInit({})).then(cleanup, cleanup);
   };
 
+  var stopPresenceTimers = function () {
+    if (state.presenceTimer) {
+      clearInterval(state.presenceTimer);
+      state.presenceTimer = null;
+    }
+    if (state.heartbeatTimer) {
+      clearInterval(state.heartbeatTimer);
+      state.heartbeatTimer = null;
+    }
+  };
+
+  var startPresenceTimers = function () {
+    stopPresenceTimers();
+    state.presenceTimer = setInterval(function () {
+      if (document.visibilityState !== "hidden" && state.member) refreshSnapshot();
+    }, SNAPSHOT_MS);
+    state.heartbeatTimer = setInterval(function () {
+      if (document.visibilityState !== "hidden" && state.member) sendHeartbeat();
+    }, HEARTBEAT_MS);
+  };
+
+  var clearTypingState = function () {
+    state.typing.forEach(function (entry) {
+      if (entry.timer) clearTimeout(entry.timer);
+    });
+    state.typing.clear();
+    renderTyping();
+  };
+
   var teardownSession = function () {
     stopEvents();
+    stopPresenceTimers();
+    clearTyping();
+    if (state.typingIdleTimer) {
+      clearTimeout(state.typingIdleTimer);
+      state.typingIdleTimer = null;
+    }
+    clearTypingState();
     state.member = null;
     state.room = null;
     state.csrf = "";
@@ -394,8 +533,13 @@
     state.messages.clear();
     state.clients.clear();
     state.members.clear();
+    state.maxSeq = 0;
+    state.lastAckedSeq = 0;
+    state.historyRequested = false;
+    state.lastMentionId = null;
     clearReplyTo();
     hideMentionMenu();
+    clearMentionAlert();
     state.leaving = false;
   };
 
@@ -422,6 +566,7 @@
       if (state.es !== ws) return;
       state.reconnectDelay = 750;
       connectionStatus("live", "live");
+      maybeAck();
       refetchHistory();
       refreshSnapshot();
     };
@@ -467,10 +612,64 @@
     }, wait);
   };
 
+  // Typing indicator for other members. Default "typing" expires quickly;
+  // custom status text (e.g. waiting for approval) stays longer.
+  var renderTyping = function () {
+    var box = $("typing-indicator");
+    if (!box) return;
+    var parts = [];
+    state.typing.forEach(function (entry, id) {
+      var member = state.members.get(id);
+      var name = (member && member.name) || entry.name || "(unknown)";
+      parts.push(entry.text === "typing" ? name + " is typing…" : name + ": " + entry.text);
+    });
+    box.textContent = parts.join(" · ");
+    box.hidden = parts.length === 0;
+  };
+
+  var removeTyping = function (id) {
+    var cur = state.typing.get(id);
+    if (!cur) return;
+    if (cur.timer) clearTimeout(cur.timer);
+    state.typing.delete(id);
+    renderTyping();
+  };
+
+  var handleTypingEvent = function (ev) {
+    var m = ev.member;
+    if (!m || !m.id) return;
+    if (m.id === meID()) return;
+    upsertMember(m);
+    var text = typeof ev.text === "string" ? ev.text.trim() : "";
+    var cur = state.typing.get(m.id);
+    if (cur && cur.timer) clearTimeout(cur.timer);
+    if (!text) {
+      state.typing.delete(m.id);
+      renderTyping();
+      return;
+    }
+    var ttl = text === "typing" ? TYPING_DEFAULT_TTL_MS : TYPING_CUSTOM_TTL_MS;
+    var entry = {
+      name: m.name || (cur && cur.name) || "(unknown)",
+      text: text,
+      timer: null
+    };
+    entry.timer = setTimeout(function () { removeTyping(m.id); }, ttl);
+    state.typing.set(m.id, entry);
+    renderTyping();
+  };
+
   var handleEvent = function (ev) {
     if (!ev || typeof ev.type !== "string") return;
     if (ev.type === "message") {
-      if (addMessage(ev.message)) renderFeed();
+      if (addMessage(ev.message)) {
+        var wasHidden = document.visibilityState === "hidden";
+        var atBottom = nearBottom($("feed"));
+        renderFeed();
+        if (mentionsMe(ev.message) && (wasHidden || !atBottom)) {
+          bumpMentionAlert(ev.message.id);
+        }
+      }
       // If the stream dropped a message earlier, the next live seq reveals the
       // gap; refill from history so connected clients self-heal.
       if (state.historyRequested && ev.message.seq > state.maxSeq + 1) {
@@ -479,6 +678,11 @@
     } else if (ev.type === "member" || ev.type === "owner") {
       upsertMember(ev.member);
       renderMembers();
+    } else if (ev.type === "ack") {
+      upsertMember(ev.member);
+      renderFeed();
+    } else if (ev.type === "typing") {
+      handleTypingEvent(ev);
     } else if (ev.type === "notice") {
       addNotice(ev.notice);
       renderFeed();
@@ -518,12 +722,25 @@
   // in that case the UI stays event-driven and learns members from SSE.
   var refreshSnapshot = async function () {
     try {
-      var data = await api(API.kickPrefix.replace(/\/$/, ""));
+      var data = await api(API.participants);
       var list = Array.isArray(data) ? data : (data && data.members);
       if (!Array.isArray(list)) return;
       for (var i = 0; i < list.length; i++) upsertMember(list[i]);
       renderMembers();
       renderFeed();
+    } catch (err) {
+      void err;
+    }
+  };
+
+  var sendHeartbeat = async function () {
+    if (!state.member || document.visibilityState === "hidden") return;
+    try {
+      var data = await api(API.heartbeat, jsonInit({}));
+      if (data && data.member) {
+        upsertMember(data.member);
+        renderMembers();
+      }
     } catch (err) {
       void err;
     }
@@ -546,7 +763,8 @@
     if (data.room) state.room = data.room;
     if (typeof data.csrf_token === "string" && data.csrf_token) state.csrf = data.csrf_token;
     if (state.member) {
-      upsertMember({ id: state.member.id, name: state.member.name, kind: state.member.kind, online: true });
+      var self = Object.assign({}, state.member, { online: true });
+      upsertMember(self);
       showRoom();
       render();
     }
@@ -572,6 +790,7 @@
 
   var startRoom = function () {
     render();
+    startPresenceTimers();
     refetchHistory();
     startEvents();
   };
@@ -619,7 +838,16 @@
       startRoom();
     } catch (err) {
       if (err.code === "name_taken") {
-        errLine.textContent = "That name is taken in this room — pick another.";
+        var suggestions = Array.isArray(err.suggestions) ? err.suggestions : [];
+        if (suggestions.length) {
+          var first = String(suggestions[0]);
+          var rest = suggestions.slice(1).map(String);
+          nameInput.value = first;
+          errLine.textContent = "That name is taken — try " + first +
+            (rest.length ? " (also: " + rest.join(", ") + ")" : "");
+        } else {
+          errLine.textContent = "That name is taken in this room — pick another.";
+        }
       } else if (err.code === "invalid_link") {
         errLine.textContent = "This invite link is not valid for the room.";
       } else {
@@ -741,12 +969,74 @@
     });
   };
 
+  var clearTyping = function () {
+    if (state.typingIdleTimer) {
+      clearTimeout(state.typingIdleTimer);
+      state.typingIdleTimer = null;
+    }
+    if (state.typingActive) {
+      wsSend({ type: "typing", text: "" });
+      state.typingActive = false;
+    }
+    state.typingLastSentAt = 0;
+  };
+
+  var notifyTyping = function () {
+    var input = $("chat-input");
+    var canType = state.member && state.member.kind !== "agent";
+    var visible = document.visibilityState !== "hidden";
+    var hasText = input.value.trim().length > 0;
+    if (state.typingIdleTimer) {
+      clearTimeout(state.typingIdleTimer);
+      state.typingIdleTimer = null;
+    }
+    if (!canType || !visible || !hasText) {
+      clearTyping();
+      return;
+    }
+    state.typingIdleTimer = setTimeout(function () {
+      state.typingIdleTimer = null;
+      clearTyping();
+    }, TYPING_IDLE_MS);
+    var now = Date.now();
+    if (!state.typingActive) {
+      if (wsSend({ type: "typing", text: "typing" })) {
+        state.typingActive = true;
+        state.typingLastSentAt = now;
+      }
+    } else if (now - state.typingLastSentAt >= TYPING_THROTTLE_MS) {
+      if (wsSend({ type: "typing", text: "typing" })) state.typingLastSentAt = now;
+    }
+  };
+
   var wireRoom = function () {
     $("chat-form").addEventListener("submit", function (ev) {
       ev.preventDefault();
       sendMessage();
     });
+    $("chat-input").addEventListener("input", notifyTyping);
     $("leave-btn").addEventListener("click", leaveRoom);
+    $("mention-badge").addEventListener("click", function () {
+      var id = state.lastMentionId;
+      clearMentionAlert();
+      if (id) jumpToMessage(id);
+    });
+    window.addEventListener("focus", function () {
+      if (state.unreadMentions > 0) {
+        clearMentionAlert();
+        maybeAck();
+      }
+    });
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState === "hidden") {
+        clearTyping();
+        return;
+      }
+      if (!state.member) return;
+      refreshSnapshot();
+      maybeAck();
+      sendHeartbeat();
+    });
     $("reply-cancel").addEventListener("click", clearReplyTo);
     var toggle = $("members-toggle");
     var closePanel = function () {
@@ -768,6 +1058,7 @@
     if (state.replyTo && state.replyTo.id) payload.reply_to = state.replyTo.id;
     input.value = "";
     hideMentionMenu();
+    clearTyping();
     try {
       var m = await api(API.messages, jsonInit(payload));
       addMessage(m);
