@@ -304,6 +304,14 @@ func TestAgentPageMarkdown(t *testing.T) {
 		"/skill.md",
 		"kick",
 		testBase,
+		"/api/v1/heartbeat",
+		"/api/v1/typing",
+		"/api/v1/ack",
+		"/api/v1/events",
+		"/api/v1/wait",
+		"suggestions",
+		"waiting for tool approval",
+		"last_read_seq",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/agent markdown missing %q", want)

@@ -27,6 +27,14 @@ type joinResponse struct {
 	ParticipantToken string        `json:"participant_token,omitempty"`
 }
 
+type typingRequest struct {
+	Text string `json:"text"`
+}
+
+type ackRequest struct {
+	Seq int64 `json:"seq"`
+}
+
 type sessionResponse struct {
 	Member    simple.Member `json:"member"`
 	Room      simple.Room   `json:"room"`
@@ -157,6 +165,69 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, msg)
+}
+
+func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
+	q, err := s.authenticate(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.checkUIWrite(r, q); err != nil {
+		writeError(w, err)
+		return
+	}
+	member, err := s.svc.Heartbeat(q.member)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "member": member})
+}
+
+func (s *Server) handleTyping(w http.ResponseWriter, r *http.Request) {
+	q, err := s.authenticate(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.checkUIWrite(r, q); err != nil {
+		writeError(w, err)
+		return
+	}
+	req, err := decodeJSON[typingRequest](w, r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.svc.Typing(q.member, req.Text); err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {
+	q, err := s.authenticate(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.checkUIWrite(r, q); err != nil {
+		writeError(w, err)
+		return
+	}
+	req, err := decodeJSON[ackRequest](w, r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	member, err := s.svc.Ack(q.member, req.Seq)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "member": member})
 }
 
 func (s *Server) handleParticipants(w http.ResponseWriter, r *http.Request) {

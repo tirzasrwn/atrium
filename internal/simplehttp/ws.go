@@ -2,6 +2,7 @@ package simplehttp
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"time"
 
@@ -20,6 +21,27 @@ var wsUpgrader = websocket.Upgrader{
 type wsBacklog struct {
 	Type     string           `json:"type"`
 	Messages []simple.Message `json:"messages"`
+}
+
+type wsInbound struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+	Seq  int64  `json:"seq"`
+}
+
+// handleWSInbound applies one client JSON frame (`typing` or `ack`). Invalid
+// frames and domain errors are ignored so the reader keeps processing.
+func (s *Server) handleWSInbound(member simple.Member, data []byte) {
+	var frame wsInbound
+	if err := json.Unmarshal(data, &frame); err != nil {
+		return
+	}
+	switch frame.Type {
+	case simple.EventTyping:
+		_ = s.svc.Typing(member, frame.Text)
+	case simple.EventAck:
+		_, _ = s.svc.Ack(member, frame.Seq)
+	}
 }
 
 // handleWS upgrades an authenticated member to a realtime WebSocket stream.
@@ -84,14 +106,20 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Gorilla requires a reader to process close frames and detect disconnects.
-	// Clients do not send application frames on this stream.
+	// Clients may also send inbound `typing` and `ack` JSON frames here; bad
+	// frames are ignored without closing the stream.
 	go func() {
 		defer cancel()
 		conn.SetReadLimit(4096)
 		for {
-			if _, _, err := conn.ReadMessage(); err != nil {
+			msgType, data, err := conn.ReadMessage()
+			if err != nil {
 				return
 			}
+			if msgType != websocket.TextMessage {
+				continue
+			}
+			s.handleWSInbound(q.member, data)
 		}
 	}()
 
