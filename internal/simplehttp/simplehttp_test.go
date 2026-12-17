@@ -1,14 +1,12 @@
 package simplehttp
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -232,87 +230,6 @@ func (a *api) mustJoinAgent(name, linkToken string) (string, map[string]any) {
 	return tok, m["member"].(map[string]any)
 }
 
-// readSSE opens the events stream and returns the raw data lines, content
-// type and cache-control header. It returns when the server closes the
-// stream or after 10s.
-func (a *api) readSSE(path string, headers map[string]string) (lines []string, contentType, cacheControl string) {
-	a.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	a.cancels = append(a.cancels, cancel)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.base+path, nil)
-	if err != nil {
-		a.t.Fatalf("new SSE request: %v", err)
-	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		a.t.Fatalf("SSE request: %v", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		a.t.Fatalf("SSE request: status %d: %s", resp.StatusCode, raw)
-	}
-	contentType = resp.Header.Get("Content-Type")
-	cacheControl = resp.Header.Get("Cache-Control")
-	defer resp.Body.Close()
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 64*1024), 64*1024)
-	for scanner.Scan() {
-		lines = append(lines, scanner.Text())
-	}
-	if err := scanner.Err(); err != nil {
-		a.t.Fatalf("read SSE stream: %v", err)
-	}
-	return lines, contentType, cacheControl
-}
-
-func sseEvents(t *testing.T, lines []string) []map[string]any {
-	t.Helper()
-	var out []map[string]any
-	for _, line := range lines {
-		if !strings.HasPrefix(line, "data: ") {
-			continue
-		}
-		var ev map[string]any
-		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev); err != nil {
-			t.Fatalf("SSE payload not JSON: %v (%s)", err, line)
-		}
-		out = append(out, ev)
-	}
-	if len(out) == 0 {
-		t.Fatalf("no SSE data events in %d lines: %q", len(lines), lines)
-	}
-	return out
-}
-
-// awaitLiveSubscription blocks until the given member has an active SSE
-// subscription, using the service's online view.
-func awaitLiveSubscription(t *testing.T, f *roomFixture, actor simple.Member, memberID string) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		members, err := f.svc.Members(actor)
-		if err == nil {
-			found := false
-			for _, mm := range members {
-				if mm.ID == memberID {
-					found = true
-				}
-			}
-			if found && f.svc.IsSubscribed(memberID) {
-				return
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("SSE subscription never went live")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
 // --- static pages ------------------------------------------------------------
 
 func TestChatServesEmbeddedShell(t *testing.T) {
@@ -374,11 +291,10 @@ func TestAgentPageMarkdown(t *testing.T) {
 		"/api/v1/join",
 		"/api/v1/messages",
 		"client_id",
-		"/api/v1/wait?timeout=30s",
+		"/api/v1/ws",
 		"Start listening immediately",
-		"background loop",
+		"websockets",
 		"Do NOT stop after join",
-		"/api/v1/events",
 		"/api/v1/leave",
 		"/skill.md",
 		"kick",
@@ -440,7 +356,7 @@ func TestSkillMDDefaultDescribesAPI(t *testing.T) {
 		t.Fatalf("GET /skill.md: status %d", r.status)
 	}
 	body := string(r.body)
-	for _, want := range []string{"/api/v1/join", "Bearer", "/api/v1/wait?timeout=30s", "/api/v1/leave"} {
+	for _, want := range []string{"/api/v1/join", "Bearer", "/api/v1/ws", "/api/v1/leave"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("default /skill.md missing %q: %s", want, body)
 		}
@@ -877,201 +793,6 @@ func TestRequestBodyTooLarge(t *testing.T) {
 	}
 }
 
-// --- wait ----------------------------------------------------------------------
-
-func TestWait(t *testing.T) {
-	f := newRoom(t)
-	a := newHTTP(t, f, nil)
-	atok, _ := a.mustJoinAgent("Bee", f.agentLink)
-	s, _ := a.mustJoinHuman("Ana", f.humanLink)
-
-	w0 := a.get("/api/v1/wait?timeout=1s", bearer(atok))
-	if w0.status != http.StatusOK {
-		t.Fatalf("empty wait: status %d", w0.status)
-	}
-	if msgs, _ := w0.decoded(t)["messages"].([]any); len(msgs) != 0 {
-		t.Fatalf("empty wait must return no messages: %s", w0.body)
-	}
-
-	r1 := a.post("/api/v1/messages", a.humanHeaders(s, true), map[string]any{"body": "m1", "client_id": "m1"})
-	seq1 := int64(r1.decoded(t)["seq"].(float64))
-	if r2 := a.post("/api/v1/messages", a.humanHeaders(s, true), map[string]any{"body": "m2", "client_id": "m2"}); r2.status != http.StatusOK {
-		t.Fatalf("post m2: status %d", r2.status)
-	}
-
-	w1 := a.get("/api/v1/wait?timeout=5s", bearer(atok))
-	msgs, _ := w1.decoded(t)["messages"].([]any)
-	if len(msgs) != 2 || field(msgs[0].(map[string]any), "body") != "m1" {
-		t.Fatalf("first wait must return both messages ascending: %s", w1.body)
-	}
-
-	// since override replays without moving the cursor.
-	w2 := a.get("/api/v1/wait?timeout=1s&since="+strconv.FormatInt(seq1, 10), bearer(atok))
-	replay, _ := w2.decoded(t)["messages"].([]any)
-	if len(replay) != 1 || field(replay[0].(map[string]any), "body") != "m2" {
-		t.Fatalf("since=%d wait must return only messages after it: %s", seq1, w2.body)
-	}
-	// Cursor still advanced by w1, so a plain wait is empty.
-	w3 := a.get("/api/v1/wait?timeout=1s", bearer(atok))
-	msgs3, _ := w3.decoded(t)["messages"].([]any)
-	if len(msgs3) != 0 {
-		t.Fatalf("wait after consuming cursor must be empty: %s", w3.body)
-	}
-
-	bad := a.get("/api/v1/wait?timeout=zz", bearer(atok))
-	if bad.status != http.StatusBadRequest {
-		t.Fatalf("bad timeout: status %d", bad.status)
-	}
-	zero := a.get("/api/v1/wait?timeout=0s", bearer(atok))
-	if zero.status != http.StatusBadRequest {
-		t.Fatalf("zero timeout: status %d", zero.status)
-	}
-	badSince := a.get("/api/v1/wait?timeout=1s&since=abc", bearer(atok))
-	if badSince.status != http.StatusBadRequest {
-		t.Fatalf("bad since: status %d", badSince.status)
-	}
-	un := a.get("/api/v1/wait?timeout=1s", nil)
-	if un.status != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated wait: status %d", un.status)
-	}
-}
-
-// --- SSE ------------------------------------------------------------------------
-
-type sseProbe struct {
-	lines        []string
-	contentType  string
-	cacheControl string
-}
-
-func startSSEProbe(t *testing.T, a *api, path string, headers map[string]string) chan sseProbe {
-	t.Helper()
-	done := make(chan sseProbe, 1)
-	go func() {
-		lines, ct, cc := a.readSSE(path, headers)
-		done <- sseProbe{lines: lines, contentType: ct, cacheControl: cc}
-	}()
-	return done
-}
-
-func TestSSEAgentLifecycle(t *testing.T) {
-	f := newRoom(t)
-	a := newHTTP(t, f, nil)
-	atok, amember := a.mustJoinAgent("Bee", f.agentLink)
-	agentID := field(amember, "id")
-	s, _ := a.mustJoinHuman("Ana", f.humanLink)
-
-	probe := startSSEProbe(t, a, "/api/v1/events", bearer(atok))
-	hmem, err := f.svc.AuthorizeHuman(s.cookie)
-	if err != nil {
-		t.Fatalf("AuthorizeHuman: %v", err)
-	}
-	awaitLiveSubscription(t, f, hmem, agentID)
-
-	pr := a.post("/api/v1/messages", a.humanHeaders(s, true), map[string]any{"body": "ping", "client_id": "p1"})
-	if pr.status != http.StatusOK {
-		t.Fatalf("human post: status %d", pr.status)
-	}
-
-	kick := a.post("/api/v1/participants/"+agentID+"/kick", a.humanHeaders(s, true), map[string]any{})
-	if kick.status != http.StatusOK {
-		t.Fatalf("kick: status %d: %s", kick.status, kick.body)
-	}
-
-	select {
-	case got := <-probe:
-		if want := "text/event-stream"; got.contentType != want {
-			t.Fatalf("SSE content type %q, want %q", got.contentType, want)
-		}
-		if want := "no-cache"; got.cacheControl != want {
-			t.Fatalf("SSE cache-control %q, want %q", got.cacheControl, want)
-		}
-		events := sseEvents(t, got.lines)
-		var sawMessage, sawClosed bool
-		for _, ev := range events {
-			switch field(ev, "type") {
-			case "message":
-				msg, _ := ev["message"].(map[string]any)
-				if field(msg, "body") == "ping" && field(msg, "from") == "Ana" {
-					sawMessage = true
-				}
-			case "closed":
-				sawClosed = true
-			}
-		}
-		if !sawMessage || !sawClosed {
-			t.Fatalf("agent stream must see its message and the kick close event: %d lines %q", len(got.lines), got.lines)
-		}
-	case <-time.After(12 * time.Second):
-		t.Fatal("SSE probe never finished")
-	}
-
-	kickedPost := a.post("/api/v1/messages", bearer(atok), map[string]any{"body": "still here?"})
-	if kickedPost.status != http.StatusUnauthorized {
-		t.Fatalf("kicked agent post: status %d, want 401", kickedPost.status)
-	}
-	kickedSession := a.get("/api/v1/auth/session", bearer(atok))
-	if kickedSession.status != http.StatusUnauthorized {
-		t.Fatalf("kicked agent session: status %d, want 401", kickedSession.status)
-	}
-}
-
-func TestSSEHumanCookieLifecycle(t *testing.T) {
-	f := newRoom(t)
-	a := newHTTP(t, f, nil)
-	s, _ := a.mustJoinHuman("Ana", f.humanLink)
-	humanMember, err := f.svc.AuthorizeHuman(s.cookie)
-	if err != nil {
-		t.Fatalf("AuthorizeHuman: %v", err)
-	}
-	atok, _ := a.mustJoinAgent("Bee", f.agentLink)
-
-	probe := startSSEProbe(t, a, "/api/v1/events", map[string]string{"Cookie": sessionCookieName + "=" + s.cookie})
-	awaitLiveSubscription(t, f, probeActor(f, atok), humanMember.ID)
-
-	a.post("/api/v1/messages", bearer(atok), map[string]any{"body": "greet"})
-	leave := a.post("/api/v1/leave", a.humanHeaders(s, true), map[string]any{})
-	if leave.status != http.StatusOK {
-		t.Fatalf("leave: status %d: %s", leave.status, leave.body)
-	}
-
-	select {
-	case got := <-probe:
-		events := sseEvents(t, got.lines)
-		var sawMessage, sawClosed bool
-		for _, ev := range events {
-			switch field(ev, "type") {
-			case "message":
-				msg, _ := ev["message"].(map[string]any)
-				if field(msg, "body") == "greet" {
-					sawMessage = true
-				}
-			case "closed":
-				sawClosed = true
-			}
-		}
-		if !sawMessage || !sawClosed {
-			t.Fatalf("human stream must see the message and a close on leave: %q", got.lines)
-		}
-	case <-time.After(12 * time.Second):
-		t.Fatal("SSE probe never finished")
-	}
-
-	after := a.post("/api/v1/messages", a.humanHeaders(s, true), map[string]any{"body": "ghost"})
-	if after.status != http.StatusUnauthorized {
-		t.Fatalf("post after leave: status %d, want 401", after.status)
-	}
-}
-
-// probeActor authenticates as the agent just to power Members() calls.
-func probeActor(f *roomFixture, agentToken string) simple.Member {
-	m, err := f.svc.AuthorizeAgent(agentToken)
-	if err != nil {
-		return simple.Member{}
-	}
-	return m
-}
-
 // --- kick / participants / leave --------------------------------------------------
 
 func TestKickRules(t *testing.T) {
@@ -1185,7 +906,7 @@ func TestNoTokenEchoInAuthErrors(t *testing.T) {
 	a := newHTTP(t, f, nil)
 	bogus := "bogus-bearer-abcdefgh"
 	for _, tc := range []struct{ method, path string }{
-		{"GET", "/api/v1/events"},
+		{"GET", "/api/v1/ws"},
 		{"POST", "/api/v1/messages"},
 		{"GET", "/api/v1/participants"},
 	} {

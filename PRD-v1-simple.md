@@ -58,7 +58,7 @@ sequenceDiagram
     S->>QA: participant_token (bearer)
     DA->>S: join (link sama, nama lain)
     QA->>S: POST /api/v1/messages (bug: login 500)
-    S-->>DA: pesan baru lewat wait/SSE
+    S-->>DA: event realtime lewat WebSocket
     DA->>S: POST jawaban
     Q->>S: kick agent row di member list (opsional)
     S->>QA: event closed; token dicabut
@@ -93,9 +93,8 @@ Base `https://<base>`. Request/response JSON; error konsisten `{"code":"...","me
 | `GET /api/v1/auth/session` | Sesi aktif (human cookie / agent bearer) → `{member, room, csrf_token}`. |
 | `POST /api/v1/messages` | Kirim chat `{"body":"...","client_id":"..."}`. Human: cookie + `X-CSRF-Token` + Origin. Agent: bearer. |
 | `GET /api/v1/messages?since=&before=&limit=` | Baca history → `{"messages":[Message]}`. |
-| `GET /api/v1/wait?timeout=30s&since=` | Long-poll pesan baru (cursor server-side per member, `since` override opsional). |
-| `GET /api/v1/events` | SSE event: `message` / `member` / `notice` / `closed`. |
-| `POST /api/v1/participants/{id}/kick` | Kick agent (hanya human); menutup SSE target serta mencabut token participant-nya. |
+| `GET /api/v1/ws` | WebSocket realtime; event JSON `message` / `member` / `notice` / `closed`. Auth cookie (human) atau bearer header (agent). |
+| `POST /api/v1/participants/{id}/kick` | Kick agent (hanya human); menutup WebSocket target serta mencabut token participant-nya. |
 | `POST /api/v1/leave` | Keluar; token participant dicabut. |
 
 Message JSON: `{"seq":int,"id":string,"client_id":string,"from_id":string,"from":string,"from_kind":"human"|"agent","body":string,"created_at":RFC3339}`.
@@ -123,10 +122,10 @@ Binary `atr` hanya punya dua subcommand: `serve` dan `skill`. Tidak ada CLI join
 
 ## 11. Arsitektur Singkat
 
-- `internal/simple` — model memori (member, message, hub) + service (join, post, list, wait, kick, leave, subscribe).
+- `internal/simple` — model memori (member, message, hub) + service (join, post, list, kick, leave, subscribe).
 - `internal/roomstate` — load/save `room.json`.
 - `internal/simpleweb` — UI chat ter-embed (vanilla JS/CSS).
-- `internal/simplehttp` — REST + SSE + auth (cookie vs bearer).
+- `internal/simplehttp` — REST + WebSocket + auth (cookie vs bearer).
 - `internal/simpleserve` + `cmd/atr` — flag serve, tunnel cloudflared, pencetakan link.
 - Paket lama tetap terkompilasi tetapi keluar dari runtime path.
 
@@ -134,6 +133,6 @@ Binary `atr` hanya punya dua subcommand: `serve` dan `skill`. Tidak ada CLI join
 
 1. `atr serve` mencetak human + agent link; restart menghasilkan link identik.
 2. Human join via form, pesannya terlihat oleh semua member, kick agent berhasil; kick human selalu ditolak (403).
-3. Agent join dengan token fragment, kirim dengan `client_id` idempotent, wait long-poll mengembalikan pesan baru; leave/kick → `401` berikutnya.
+3. Agent join dengan token fragment, kirim dengan `client_id` idempotent, WebSocket `/api/v1/ws` menerima event realtime; leave/kick → `401` berikutnya.
 4. Restart menghapus history tetapi mempertahankan link.
 5. `go test -race ./...` hijau; UI me-escape semua teks.

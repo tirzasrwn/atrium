@@ -21,8 +21,6 @@ const (
 	sessionCookieName = "atrium_session"
 	// maxRequestBody bounds every decoded JSON body.
 	maxRequestBody = 64 << 10
-	// maxWaitTimeout caps one long-poll connection.
-	maxWaitTimeout = 5 * time.Minute
 )
 
 // Config configures the HTTP layer.
@@ -74,8 +72,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/auth/session", s.handleSession)
 	m.HandleFunc("GET /api/v1/messages", s.handleListMessages)
 	m.HandleFunc("POST /api/v1/messages", s.handlePostMessage)
-	m.HandleFunc("GET /api/v1/wait", s.handleWait)
-	m.HandleFunc("GET /api/v1/events", s.handleEvents)
+	m.HandleFunc("GET /api/v1/ws", s.handleWS)
 	m.HandleFunc("GET /api/v1/participants", s.handleParticipants)
 	m.HandleFunc("POST /api/v1/participants/{id}/kick", s.handleKick)
 	m.HandleFunc("POST /api/v1/leave", s.handleLeave)

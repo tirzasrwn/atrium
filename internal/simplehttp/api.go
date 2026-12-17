@@ -1,12 +1,8 @@
 package simplehttp
 
 import (
-	"context"
-	"encoding/json"
-	"fmt"
 	"net/http"
 	"strconv"
-	"time"
 
 	"atrium/internal/model"
 	"atrium/internal/simple"
@@ -160,88 +156,6 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, msg)
-}
-
-func (s *Server) handleWait(w http.ResponseWriter, r *http.Request) {
-	q, err := s.authenticate(r)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	timeout := 60 * time.Second
-	if raw := r.URL.Query().Get("timeout"); raw != "" {
-		d, err := time.ParseDuration(raw)
-		if err != nil || d <= 0 {
-			writeError(w, model.E(model.CodeBadRequest, "invalid timeout"))
-			return
-		}
-		if d > maxWaitTimeout {
-			d = maxWaitTimeout
-		}
-		timeout = d
-	}
-	var since *int64
-	if raw := r.URL.Query().Get("since"); raw != "" {
-		v, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || v < 0 {
-			writeError(w, model.E(model.CodeBadRequest, "invalid since"))
-			return
-		}
-		since = &v
-	}
-	msgs, err := s.svc.Wait(q.member, timeout, since)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"messages": ensureSlice(msgs)})
-}
-
-// handleEvents streams the room hub over SSE. On kick/leave the hub closes
-// the subscriber channel and the stream ends.
-func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
-	q, err := s.authenticate(r)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeError(w, model.E(model.CodeInternal, "streaming unsupported"))
-		return
-	}
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	ch, err := s.svc.Subscribe(ctx, q.member)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	h := w.Header()
-	h.Set("Content-Type", "text/event-stream")
-	h.Set("Cache-Control", "no-cache")
-	h.Set("Connection", "keep-alive")
-	h.Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case ev, ok := <-ch:
-			if !ok {
-				return
-			}
-			data, err := json.Marshal(ev)
-			if err != nil {
-				continue
-			}
-			if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
-				return
-			}
-			flusher.Flush()
-		}
-	}
 }
 
 func (s *Server) handleParticipants(w http.ResponseWriter, r *http.Request) {

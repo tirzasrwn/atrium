@@ -15,7 +15,7 @@ Menggantikan PRD v0.6 / implementasi lama di scope runtime (server, service, UI)
    - `--persist-links=false`? Keep the simple default: links persist via room.json; if file deleted, new links are generated. History selalu in-memory.
 5. UI: layout grup chat (Telegram/WA/Discord style): topbar (room name/status, member list, connection), scrollable feed seperti chat bubbles, input bar untuk human chat, sidebar members (human vs agent grouping, online dot, kick for humans on agent rows), join view per role. UI ringan, responsive, dark/light.
 6. Cloudflared tunnel: `--tunnel cloudflared` default; `--tunnel` auto-detect (tetap support manual `--public-url`). Simplified: only cloudflared required to be supported (optional manual fallback keeps tailscale/ngrok best-effort dari versi lama? Keep old helpers as fallback, default focus `cloudflared`).
-7. Agent HTTP API: REST minimal + SSE, token = `Authorization: Bearer <agent-token>`. Simpan token agent per agent instance di file kecil `~/.config/atrium/agent.json` (0600) atau langsung dari memory; agents hanya butuh bearer.
+7. Agent API: REST minimal + WebSocket realtime (`/api/v1/ws`), token = `Authorization: Bearer <agent-token>`. Simpan token agent per agent instance di file kecil `~/.config/atrium/agent.json` (0600) atau langsung dari memory; agents hanya butuh bearer.
 8. Non-functional simplification:
    - In-memory messages/threads; seq tetap monotonic saat runtime (not persisted).
    - No secret redaction engine (v1 simple): hanya quick check `token`/`password`/etc? Keep basic redaction minimal — kalau user mengirim API key via UI, itu risiko. Sederhanakan: **no automatic secret redaction in v1.0 simple**; tambahkan warning di UI/skill dan guard basic on server (still keep quick regex for obvious secret key patterns as hard stop? keep — small).
@@ -58,7 +58,7 @@ Menggantikan PRD v0.6 / implementasi lama di scope runtime (server, service, UI)
 - Chat API:
   - `POST /api/v1/messages` {body, client_id} → returns message (sender = participant name). Optional attachments? keep body only (v1.0 simple). Client id = idempotency key.
   - `GET /api/v1/messages?since=<seq>&limit=50` returns recent messages (bounded by in-memory ring).
-  - `GET /api/v1/events` SSE stream of `message`, `participant`, `status` (only human UI uses SSE; agents may also use SSE but simpler loop with `wait`? **Decide: SSE for UI and agents; API includes long-poll `GET /api/v1/wait?timeout=30s&since=` for agents that poll.**).
+  - `GET /api/v1/ws` WebSocket stream of `message` / `member` / `notice` / `closed`; cookie auth (human UI) or bearer on handshake (agents).
 - Kick rules:
   - Human (any human) can `POST /api/v1/participants/{id}/kick` for kind=agent only; server rejects kicking human (403) and kicking self? kicking an agent. UI hides kick for human rows.
   - No mute/pause.

@@ -5,7 +5,7 @@
     join: "/api/v1/join",
     messages: "/api/v1/messages",
     history: "/api/v1/messages?limit=200",
-    events: "/api/v1/events",
+    events: "/api/v1/ws",
     leave: "/api/v1/leave",
     kickPrefix: "/api/v1/participants/",
     kickAction: "/kick",
@@ -277,36 +277,52 @@
     state.leaving = false;
   };
 
-  // --- SSE -----------------------------------------------------------------
+  // --- WebSocket realtime ---------------------------------------------------
+
+  var wsURL = function (path) {
+    var scheme = location.protocol === "https:" ? "wss:" : "ws:";
+    return scheme + "//" + location.host + path;
+  };
 
   var startEvents = function () {
     stopEvents();
     connectionStatus("connecting", "connecting");
-    var es = new EventSource(API.events);
-    state.es = es;
-    es.onopen = function () {
+    var ws;
+    try {
+      ws = new WebSocket(wsURL(API.events));
+    } catch (err) {
+      void err;
+      scheduleReconnect();
+      return;
+    }
+    state.es = ws;
+    ws.onopen = function () {
+      if (state.es !== ws) return;
       state.reconnectDelay = 750;
       connectionStatus("live", "live");
       refetchHistory();
       refreshSnapshot();
     };
-    es.onmessage = function (evt) {
+    ws.onmessage = function (evt) {
+      if (state.es !== ws) return;
       var data;
-      try { data = JSON.parse(evt.data); } catch (err) { void err; }
+      try { data = JSON.parse(evt.data); } catch (err) { void err; return; }
       handleEvent(data);
     };
-    es.onerror = function () {
-      if (state.es !== es) return;
-      es.close();
+    ws.onclose = function () {
+      if (state.es !== ws) return;
       state.es = null;
       connectionStatus("offline", "offline");
       scheduleReconnect();
+    };
+    ws.onerror = function () {
+      // onclose follows; avoid scheduling twice.
     };
   };
 
   var stopEvents = function () {
     if (state.es) {
-      state.es.close();
+      try { state.es.close(); } catch (err) { void err; }
       state.es = null;
     }
     if (state.reconnectTimer) {
