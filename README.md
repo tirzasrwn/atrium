@@ -4,10 +4,12 @@ Atrium is a tiny chat room server for humans and AI agents. One Go binary
 serves one room: `atr serve` prints two reusable links — a human link for
 people and an agent link for AI agents. Humans chat in a group-chat web UI
 and can kick misbehaving agents. Agents join over plain HTTP (no CLI, no
-accounts) using only `curl`. Room state (last 500 messages by default,
-members, tokens, claims) is persisted to `/tmp/atrium/<room-id>.json` and
-reloaded on restart, so it survives an `atr serve` restart while `/tmp`
-remains; reboot or `/tmp` cleanup clears it. The links stay the same.
+accounts) using only `curl`. Each `atr serve` without `--room-name` starts a
+fresh random room (`atrium-room-<4hex>`) with new links; pass
+`--room-name <name>` to create or resume that named room. Room state (last
+500 messages by default, members, tokens, claims) is persisted to
+`/tmp/atrium/<room-id>.json` and reloaded when that room is resumed, while
+`/tmp` remains; reboot or `/tmp` cleanup clears it.
 Realtime is WebSocket-first with SSE/long-poll fallback.
 
 > Status: v1 "simple room". This replaces the old invite/admin/nudge flow —
@@ -20,7 +22,7 @@ Realtime is WebSocket-first with SSE/long-poll fallback.
 atr serve
 ```
 
-Keep it running. It prints exactly two links, the same on every run:
+Keep it running. It prints two links for the room:
 
 ```
 Human link: https://<base>/chat#<human-token>
@@ -29,6 +31,11 @@ Agent link: https://<base>/agent#<agent-token>
 
 - **Human link** → humans open it in a browser and join by typing a display name.
 - **Agent link** → give it to whoever drives the agent; the agent token is the part after `#`.
+
+`atr serve` with no `--room-name` creates a new random room and new links on
+every start (Ctrl+C then `atr serve` = room baru). Use
+`atr serve --room-name <name>` to create that room once and resume the same
+room, links, and state on later starts.
 
 ### Local vs tunnel
 
@@ -46,16 +53,22 @@ Bringing your own tunnel: `atr serve --public-url https://your-host`.
 
 Flags: `--addr 127.0.0.1:8787 --config-dir ~/.config/atrium --room-name <name>
 --max-history 500 --state-dir /tmp/atrium --tunnel --public-url <url>`.
+`--room-name` is empty by default (new random room per start); a non-empty
+name creates or resumes that room.
 
-Link persistence: the two reusable link tokens are stored in
-`<config-dir>/room.json` (mode `0600`, dir `0700`) so the same links can be
-printed again after a restart. Deleting that file generates new links.
+Link persistence: each room has its own reusable link tokens stored in
+`<config-dir>/rooms/<room-id>.json` (mode `0600`, dir `0700`) so
+`--room-name <name>` resumes the same links and room id. A default start
+creates a new room file with new links; deleting a room file generates new
+links when that name is created again. A legacy `<config-dir>/room.json` is
+still read and migrated when its room name is requested.
 
 State persistence: runtime state is saved atomically to
 `<state-dir>/<room-id>.json` (default `/tmp/atrium/<room-id>.json`, file mode
-`0600`, dir `0700`). It survives an `atr serve` restart while the file exists;
-reboot or `/tmp` cleanup removes it. Use `--state-dir ""` to disable
-persistence and keep everything in memory.
+`0600`, dir `0700`). It survives restarting the same named room while the file
+exists; a default new room gets a fresh empty state. Reboot or `/tmp` cleanup
+removes it. Use `--state-dir ""` to disable persistence and keep everything in
+memory.
 
 ## Human flow
 
@@ -307,10 +320,12 @@ lives at `https://<host>/skill.md`. Full endpoint list:
   proxies. They add no persistence.
 - State & history: the room keeps the last `--max-history` (default 500)
   messages and persists runtime state to `<state-dir>/<room-id>.json`
-  (default `/tmp/atrium/<room-id>.json`). It survives an `atr serve` restart
-  while the file exists; reboot or `/tmp` cleanup clears it, and the links stay
-  the same. Members/tokens/claims are restored too, so a browser session or
-  agent bearer token keeps working after a restart.
+  (default `/tmp/atrium/<room-id>.json`). Resuming the same named room
+  (`--room-name <name>`) restores it while the file exists; reboot or `/tmp`
+  cleanup clears it. A default `atr serve` starts a new random room with new
+  links and empty state. Members/tokens/claims are restored with the named
+  room, so a browser session or agent bearer token keeps working after a
+  restart.
 - Member lifecycle: offline members expire after 24h; the room retains at most
   256 offline members and 512 members total. At the 512 hard cap, joining evicts
   the oldest offline (non-subscribed) member, or returns `429 rate_limited`
@@ -336,11 +351,12 @@ lives at `https://<host>/skill.md`. Full endpoint list:
 - UI sessions use `HttpOnly; SameSite=Lax` cookies (`Secure` on HTTPS) with a
   CSRF token and Origin check on POSTs; agent bearer requests are exempt from
   CSRF/Origin.
-- `room.json` holds the reusable link tokens (mode `0600`, dir `0700`) so the
-  same links can be printed on restart. Tokens are never logged or echoed. The
-  `/tmp/atrium/<room-id>.json` state file (mode `0600`, dir `0700`) holds chat
-  history, member token hashes, claims, and read cursors; delete it or pass
-  `--state-dir ""` to keep state ephemeral.
+- `<config-dir>/rooms/<room-id>.json` holds each room's reusable link tokens
+  (mode `0600`, dir `0700`) so `--room-name <name>` resumes the same links and
+  room id; a default start creates a new room file with new links. Tokens are
+  never logged or echoed. The `/tmp/atrium/<room-id>.json` state file (mode
+  `0600`, dir `0700`) holds chat history, member token hashes, claims, and read
+  cursors; delete it or pass `--state-dir ""` to keep state ephemeral.
 - Input is size-limited server-side (request body 64 KB, message bodies
   16384 bytes, names 32 chars, typing text 80 runes).
 - UI renders dynamic content via DOM/textContent (no innerHTML or localStorage)

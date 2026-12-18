@@ -237,7 +237,7 @@ func (s *Server) agentDoc() string {
 		"- Any human may claim an unclaimed agent once (first claim wins; no release/transfer). Your owner is shown to humans as `owned by <name>` and is not an instruction/authorization.",
 		"- Token lifetime and caps: offline members expire after 24h; at most 256 offline members are retained (oldest-offline evicted first); hard total cap is 512 total members including active/subscribed members. Eviction revokes the participant token, frees the name, drops owner claims, and deletes idempotency state. When the hard cap is reached with only active/subscribed members, join returns `429 rate_limited`.",
 		"- A stored bearer token may return `401 invalid_token` after 24h offline expiry or cap eviction; rejoin with the agent link. Rejoining after eviction starts a fresh member without the old owner claim or name reservation.",
-		"- Runtime state (history, members, tokens, claims) is persisted to `/tmp/atrium/<room-id>.json` on the host when enabled; it survives an `atr serve` restart while `/tmp` remains and clears on reboot or `/tmp` cleanup. The links stay the same. Reuse your participant token if it still works; if it returns `401 invalid_token`, rejoin with the agent link.",
+		"- Runtime state (history, members, tokens, claims) is persisted to `/tmp/atrium/<room-id>.json` on the host when enabled; it survives an `atr serve` restart while `/tmp` remains and clears on reboot or `/tmp` cleanup. Links stay the same for that named room; a default start without `--room-name` creates a new room with new links. Reuse your participant token if it still works; if it returns `401 invalid_token`, rejoin with the agent link.",
 		"- The full agent brief is served at `" + base + "/skill.md`.",
 		"",
 		"## Error Handling",

@@ -5,6 +5,8 @@ package simpleserve
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
@@ -32,7 +34,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	addr := fs.String("addr", "127.0.0.1:8787", "listen address")
 	configDir := fs.String("config-dir", "", "config dir (default $ATR_CONFIG_DIR or ~/.config/atrium)")
-	roomName := fs.String("room-name", "atrium-room", "visible room name")
+	roomName := fs.String("room-name", "", "room name to resume/create (empty starts a new random room)")
 	maxHistory := fs.Int("max-history", 500, "message history size (10..1000)")
 	stateDir := fs.String("state-dir", "/tmp/atrium", "runtime state dir (default /tmp/atrium; empty disables persistence)")
 	tunnelFlag := fs.Bool("tunnel", false, "expose the room through cloudflared")
@@ -69,7 +71,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	_ = os.Chmod(*configDir, 0o700)
 
-	roomFile, err := loadOrCreateRoom(*configDir, *roomName)
+	roomFile, err := resolveRoom(*configDir, strings.TrimSpace(*roomName))
 	if err != nil {
 		fmt.Fprintf(stderr, "atr serve: %v\n", err)
 		return 1
@@ -148,11 +150,11 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "Agent link: %s/agent#%s\n", base, roomFile.AgentToken)
 	fmt.Fprintf(stdout, "Config dir: %s\n", *configDir)
 	if svcCfg.StatePath != "" {
-		fmt.Fprintf(stdout, "State file: %s (survives restart; /tmp clears on reboot)\n", svcCfg.StatePath)
+		fmt.Fprintf(stdout, "State file: %s (survives restart when this room is resumed)\n", svcCfg.StatePath)
 	} else {
 		fmt.Fprintln(stdout, "State persistence disabled (--state-dir is empty); history clears on restart.")
 	}
-	fmt.Fprintln(stdout, "Links stay the same across restarts.")
+	fmt.Fprintf(stdout, "Resume this room later with: atr serve --room-name %s\n", roomFile.RoomName)
 
 	var exitCode int
 	select {
@@ -186,21 +188,75 @@ func Skill(stdout io.Writer) int {
 	return 0
 }
 
-// roomFile path is `<config-dir>/room.json`; one room per config dir.
-func loadOrCreateRoom(configDir, roomName string) (*roomstate.File, error) {
-	path := filepath.Join(configDir, "room.json")
-	file, ok, err := roomstate.Load(path)
-	if err != nil {
-		return nil, fmt.Errorf("load room state: %w", err)
-	}
-	if ok {
-		if file.RoomName != roomName {
-			// Keep existing room name to avoid silent room identity changes.
-			roomName = file.RoomName
+// resolveRoom returns the room config for a requested name, or creates a new
+// room when the name is empty (random new room every start) or not found.
+// Room configs live in <config-dir>/rooms/<room-id>.json; a legacy
+// <config-dir>/room.json is still read when its name matches.
+func resolveRoom(configDir, requestedName string) (*roomstate.File, error) {
+	roomsDir := filepath.Join(configDir, "rooms")
+	if requestedName != "" {
+		if file, err := findRoomByName(roomsDir, requestedName); err != nil {
+			return nil, err
+		} else if file != nil {
+			return file, nil
 		}
-		file.RoomName = roomName
-		return file, nil
+		legacyPath := filepath.Join(configDir, "room.json")
+		if file, ok, err := roomstate.Load(legacyPath); err != nil {
+			return nil, fmt.Errorf("load legacy room state: %w", err)
+		} else if ok && file.RoomName == requestedName {
+			if err := saveRoomFile(roomsDir, file); err != nil {
+				return nil, fmt.Errorf("migrate legacy room state: %w", err)
+			}
+			return file, nil
+		}
+		return newRoomFile(requestedName, roomsDir)
 	}
+	for attempt := 0; attempt < 16; attempt++ {
+		name, err := randomRoomName()
+		if err != nil {
+			return nil, fmt.Errorf("generate room name: %w", err)
+		}
+		existing, err := findRoomByName(roomsDir, name)
+		if err != nil {
+			return nil, err
+		}
+		if existing != nil {
+			continue
+		}
+		return newRoomFile(name, roomsDir)
+	}
+	return nil, fmt.Errorf("generate unique room name failed")
+}
+
+func findRoomByName(roomsDir, name string) (*roomstate.File, error) {
+	entries, err := os.ReadDir(roomsDir)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read rooms dir: %w", err)
+	}
+	var found *roomstate.File
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		file, ok, err := roomstate.Load(filepath.Join(roomsDir, entry.Name()))
+		if err != nil {
+			return nil, fmt.Errorf("load room %s: %w", entry.Name(), err)
+		}
+		if !ok || file.RoomName != name {
+			continue
+		}
+		if found != nil && found.RoomID != file.RoomID {
+			return nil, fmt.Errorf("duplicate room name %q", name)
+		}
+		found = file
+	}
+	return found, nil
+}
+
+func newRoomFile(roomName, roomsDir string) (*roomstate.File, error) {
 	idBytes, err := security.RandomToken(6)
 	if err != nil {
 		return nil, fmt.Errorf("generate room id: %w", err)
@@ -213,17 +269,29 @@ func loadOrCreateRoom(configDir, roomName string) (*roomstate.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("generate agent link token: %w", err)
 	}
-	file = &roomstate.File{
+	file := &roomstate.File{
 		RoomID:     "room_" + idBytes,
 		RoomName:   roomName,
 		HumanToken: humanToken,
 		AgentToken: agentToken,
 		CreatedAt:  time.Now().UTC(),
 	}
-	if err := roomstate.Save(path, file); err != nil {
+	if err := saveRoomFile(roomsDir, file); err != nil {
 		return nil, fmt.Errorf("save room state: %w", err)
 	}
 	return file, nil
+}
+
+func saveRoomFile(roomsDir string, file *roomstate.File) error {
+	return roomstate.Save(filepath.Join(roomsDir, file.RoomID+".json"), file)
+}
+
+func randomRoomName() (string, error) {
+	buf := make([]byte, 2)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return "atrium-room-" + hex.EncodeToString(buf), nil
 }
 
 func stateFilePath(stateDir, roomID string) string {
