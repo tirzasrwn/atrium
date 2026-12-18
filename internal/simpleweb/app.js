@@ -37,6 +37,12 @@
     historyInFlight: false,
     historyPending: false,
     historyError: false,
+    mermaidCache: new Map(), // theme + "\n" + source -> svg string
+    mermaidLoad: null,
+    mermaidSeq: 0,
+    modalSource: null,
+    modalTrigger: null,
+    modalZoom: 1,
     replyTo: null,
     mentionItems: [],
     mentionIndex: 0,
@@ -146,6 +152,8 @@
     for (var i = 0; i < buttons.length; i++) {
       buttons[i].addEventListener("click", function () {
         applyTheme(currentTheme === "dark" ? "light" : "dark", true);
+        if (state.member) renderFeed();
+        if (state.modalSource) renderModalDiagram();
       });
     }
   };
@@ -305,6 +313,328 @@
     if (last < text.length) container.appendChild(document.createTextNode(text.slice(last)));
   };
 
+  // --- Mermaid diagrams ----------------------------------------------------
+
+  var MERMAID_THEME_VARS = {
+    light: {
+      darkMode: false,
+      background: "#eff1f5",
+      primaryColor: "#e6e9ef",
+      primaryTextColor: "#4c4f69",
+      primaryBorderColor: "#7c7f93",
+      lineColor: "#5c5f77",
+      secondaryColor: "#dce0e8",
+      tertiaryColor: "#eff1f5",
+      textColor: "#4c4f69",
+      mainBkg: "#e6e9ef",
+      nodeBorder: "#7c7f93",
+      clusterBkg: "#dce0e8",
+      clusterBorder: "#7c7f93",
+      edgeLabelBackground: "#eff1f5",
+      titleColor: "#4c4f69",
+      fontFamily: '"FiraCode Nerd Font", monospace',
+      fontSize: "14px"
+    },
+    dark: {
+      darkMode: true,
+      background: "#24273a",
+      primaryColor: "#1e2030",
+      primaryTextColor: "#cad3f5",
+      primaryBorderColor: "#8087a2",
+      lineColor: "#a5adcb",
+      secondaryColor: "#363a4f",
+      tertiaryColor: "#24273a",
+      textColor: "#cad3f5",
+      mainBkg: "#1e2030",
+      nodeBorder: "#8087a2",
+      clusterBkg: "#363a4f",
+      clusterBorder: "#8087a2",
+      edgeLabelBackground: "#24273a",
+      titleColor: "#cad3f5",
+      fontFamily: '"FiraCode Nerd Font", monospace',
+      fontSize: "14px"
+    }
+  };
+
+  var mermaidConfiguredTheme = null;
+
+  var mermaidConfig = function (theme) {
+    var vars = MERMAID_THEME_VARS[theme] || MERMAID_THEME_VARS.light;
+    return {
+      startOnLoad: false,
+      securityLevel: "strict",
+      suppressErrorRendering: true,
+      theme: "base",
+      themeVariables: vars,
+      htmlLabels: false,
+      flowchart: { htmlLabels: false, useMaxWidth: true },
+      sequence: { useMaxWidth: true }
+    };
+  };
+
+  var loadMermaid = function () {
+    if (window.mermaid) return Promise.resolve(window.mermaid);
+    if (state.mermaidLoad) return state.mermaidLoad;
+    state.mermaidLoad = new Promise(function (resolve, reject) {
+      var script = document.createElement("script");
+      script.src = "/app-mermaid.js";
+      script.async = true;
+      script.onload = function () {
+        if (window.mermaid) resolve(window.mermaid);
+        else reject(new Error("Mermaid library unavailable"));
+      };
+      script.onerror = function () {
+        state.mermaidLoad = null;
+        reject(new Error("Failed to load Mermaid library"));
+      };
+      var parent = document.head || document.body;
+      if (parent && parent.appendChild) parent.appendChild(script);
+      else reject(new Error("Mermaid script container unavailable"));
+    });
+    return state.mermaidLoad;
+  };
+
+  var ensureMermaid = function () {
+    return loadMermaid().then(function (m) {
+      if (mermaidConfiguredTheme !== currentTheme) {
+        if (typeof m.initialize === "function") m.initialize(mermaidConfig(currentTheme));
+        mermaidConfiguredTheme = currentTheme;
+      }
+      return m;
+    });
+  };
+
+  var parseMermaidSegments = function (body) {
+    var lines = String(body || "").split("\n");
+    var segments = [];
+    var buf = [];
+    var openRe = /^\s*```\s*mermaid\s*$/i;
+    var closeRe = /^\s*```\s*$/;
+    var i = 0;
+    while (i < lines.length) {
+      if (openRe.test(lines[i])) {
+        var j = i + 1;
+        while (j < lines.length && !closeRe.test(lines[j])) j++;
+        if (j < lines.length) {
+          if (buf.length) {
+            segments.push({ kind: "text", text: buf.join("\n") });
+            buf = [];
+          }
+          segments.push({ kind: "mermaid", source: lines.slice(i + 1, j).join("\n").trim() });
+          i = j + 1;
+          continue;
+        }
+      }
+      buf.push(lines[i]);
+      i++;
+    }
+    if (buf.length) segments.push({ kind: "text", text: buf.join("\n") });
+    return segments;
+  };
+
+  var insertSvg = function (container, svg) {
+    if (!svg) throw new Error("empty diagram");
+    if (typeof DOMParser !== "function") throw new Error("SVG parser unavailable");
+    var parsed = new DOMParser().parseFromString(svg, "image/svg+xml");
+    var root = parsed && parsed.documentElement;
+    if (!root || String(root.nodeName || "").toLowerCase() === "parsererror") {
+      throw new Error("invalid diagram SVG");
+    }
+    var node = (typeof document.importNode === "function") ? document.importNode(root, true) : root;
+    container.replaceChildren(node);
+  };
+
+  var getMermaidSvg = function (source) {
+    var key = currentTheme + "\n" + source;
+    if (state.mermaidCache.has(key)) return Promise.resolve(state.mermaidCache.get(key));
+    return ensureMermaid().then(function (m) {
+      var id = "mermaid-" + (++state.mermaidSeq);
+      return m.render(id, source);
+    }).then(function (result) {
+      var svg = result && result.svg ? result.svg : "";
+      if (!svg) throw new Error("empty diagram");
+      state.mermaidCache.set(key, svg);
+      return svg;
+    });
+  };
+
+  var showMermaidFallback = function (container, source, err, message) {
+    container.replaceChildren();
+    var pre = el("pre", "mermaid-fallback", source);
+    container.appendChild(pre);
+    var note = el("p", "mermaid-error", message || "Could not render Mermaid diagram.");
+    note.setAttribute("role", "alert");
+    if (err && err.message) note.setAttribute("title", String(err.message));
+    container.appendChild(note);
+  };
+
+  var applyModalZoom = function () {
+    var zoom = $("diagram-zoom");
+    if (zoom && zoom.style) zoom.style.transform = "scale(" + state.modalZoom + ")";
+  };
+
+  var setModalZoom = function (value) {
+    state.modalZoom = Math.max(0.5, Math.min(3, Math.round(value * 100) / 100));
+    applyModalZoom();
+  };
+
+  var restoreModalFocus = function () {
+    var trigger = state.modalTrigger;
+    state.modalTrigger = null;
+    state.modalSource = null;
+    if (trigger && typeof trigger.focus === "function") {
+      trigger.focus();
+      setTimeout(function () {
+        var dialog = $("diagram-modal");
+        if (dialog && dialog.getAttribute && dialog.getAttribute("open") === null) trigger.focus();
+      }, 0);
+    }
+  };
+
+  var renderModalDiagram = function () {
+    var canvas = $("diagram-zoom");
+    if (!canvas) return;
+    var source = state.modalSource;
+    if (!source) return;
+    applyModalZoom();
+    var key = currentTheme + "\n" + source;
+    var showSvg = function (svg) {
+      try { insertSvg(canvas, svg); } catch (err) { showMermaidFallback(canvas, source, err); }
+    };
+    if (state.mermaidCache.has(key)) { showSvg(state.mermaidCache.get(key)); return; }
+    canvas.replaceChildren(el("p", "mermaid-loading", "Rendering diagram..."));
+    getMermaidSvg(source).then(function (svg) {
+      if (state.modalSource !== source) return;
+      showSvg(svg);
+    }).catch(function (err) {
+      if (state.modalSource !== source) return;
+      showMermaidFallback(canvas, source, err);
+    });
+  };
+
+  var openDiagramModal = function (source, trigger) {
+    var dialog = $("diagram-modal");
+    if (!dialog) return;
+    state.modalSource = source;
+    state.modalTrigger = trigger || null;
+    state.modalZoom = 1;
+    var sourcePre = $("diagram-modal-source");
+    sourcePre.textContent = source;
+    sourcePre.hidden = true;
+    var sourceBtn = $("diagram-source-toggle");
+    sourceBtn.setAttribute("aria-expanded", "false");
+    sourceBtn.setAttribute("aria-label", "Show diagram source");
+    renderModalDiagram();
+    if (trigger && typeof trigger.focus === "function") trigger.focus();
+    if (typeof dialog.showModal === "function") {
+      try { dialog.showModal(); } catch (err) { void err; dialog.setAttribute("open", ""); }
+    } else dialog.setAttribute("open", "");
+    var closeBtn = $("diagram-close");
+    if (closeBtn && typeof closeBtn.focus === "function") closeBtn.focus();
+  };
+
+  var closeDiagramModal = function () {
+    var dialog = $("diagram-modal");
+    if (!dialog) return;
+    if (typeof dialog.close === "function") {
+      try { dialog.close(); return; } catch (err) { void err; }
+    }
+    if (dialog.removeAttribute) dialog.removeAttribute("open");
+    restoreModalFocus();
+  };
+
+  var wireDiagramModal = function () {
+    var dialog = $("diagram-modal");
+    if (!dialog) return;
+    $("diagram-close").addEventListener("click", closeDiagramModal);
+    dialog.addEventListener("close", restoreModalFocus);
+    $("diagram-zoom-in").addEventListener("click", function () { setModalZoom(state.modalZoom + 0.25); });
+    $("diagram-zoom-out").addEventListener("click", function () { setModalZoom(state.modalZoom - 0.25); });
+    $("diagram-zoom-reset").addEventListener("click", function () { setModalZoom(1); });
+    $("diagram-source-toggle").addEventListener("click", function () {
+      var sourcePre = $("diagram-modal-source");
+      sourcePre.hidden = !sourcePre.hidden;
+      var expanded = !sourcePre.hidden;
+      var btn = $("diagram-source-toggle");
+      btn.setAttribute("aria-expanded", expanded ? "true" : "false");
+      btn.setAttribute("aria-label", expanded ? "Hide diagram source" : "Show diagram source");
+    });
+  };
+
+  var renderMermaidInto = function (viewport, source) {
+    var key = currentTheme + "\n" + source;
+    var showSvg = function (svg) {
+      var btn = el("button", "mermaid-diagram");
+      btn.type = "button";
+      btn.setAttribute("aria-label", "Open Mermaid diagram");
+      btn.setAttribute("title", "Open diagram");
+      try { insertSvg(btn, svg); } catch (err) { showMermaidFallback(viewport, source, err); return; }
+      btn.addEventListener("click", function () { openDiagramModal(source, btn); });
+      viewport.replaceChildren(btn);
+    };
+    if (state.mermaidCache.has(key)) { showSvg(state.mermaidCache.get(key)); return; }
+    viewport.replaceChildren(el("p", "mermaid-loading", "Rendering diagram..."));
+    getMermaidSvg(source).then(function (svg) {
+      if (viewport.isConnected === false) return;
+      showSvg(svg);
+    }).catch(function (err) {
+      if (viewport.isConnected === false) return;
+      showMermaidFallback(viewport, source, err);
+    });
+  };
+
+  var mermaidBlock = function (source) {
+    var figure = el("figure", "mermaid-block");
+    var viewport = el("div", "mermaid-viewport");
+    var sourcePre = el("pre", "mermaid-source", source);
+    sourcePre.hidden = true;
+    var actions = el("div", "mermaid-actions");
+    var sourceBtn = el("button", "ghost icon-btn mermaid-source-btn");
+    sourceBtn.type = "button";
+    sourceBtn.setAttribute("aria-label", "Show Mermaid source");
+    sourceBtn.setAttribute("aria-expanded", "false");
+    sourceBtn.setAttribute("title", "Show source");
+    var icon = el("span", "icon", "\uf121");
+    icon.setAttribute("aria-hidden", "true");
+    sourceBtn.appendChild(icon);
+    sourceBtn.addEventListener("click", function () {
+      sourcePre.hidden = !sourcePre.hidden;
+      var expanded = !sourcePre.hidden;
+      sourceBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+      sourceBtn.setAttribute("aria-label", expanded ? "Hide Mermaid source" : "Show Mermaid source");
+      sourceBtn.setAttribute("title", expanded ? "Hide source" : "Show source");
+    });
+    actions.appendChild(sourceBtn);
+    figure.appendChild(viewport);
+    figure.appendChild(actions);
+    figure.appendChild(sourcePre);
+    renderMermaidInto(viewport, source);
+    return figure;
+  };
+
+  var renderMessageBody = function (container, body) {
+    var segments = parseMermaidSegments(body);
+    var hasMermaid = false;
+    for (var i = 0; i < segments.length; i++) {
+      if (segments[i].kind === "mermaid") hasMermaid = true;
+    }
+    if (!hasMermaid) {
+      appendBodyWithMentions(container, body);
+      return;
+    }
+    for (var j = 0; j < segments.length; j++) {
+      var seg = segments[j];
+      if (seg.kind === "mermaid") {
+        container.appendChild(mermaidBlock(seg.source));
+        continue;
+      }
+      if (!seg.text) continue;
+      var textDiv = el("div", "msg-text");
+      appendBodyWithMentions(textDiv, seg.text);
+      container.appendChild(textDiv);
+    }
+  };
+
   var bodyMentions = function (body, name) {
     if (!name) return false;
     var text = String(body || "");
@@ -430,7 +760,7 @@
       wrap.appendChild(quote);
     }
     var body = el("div", "msg-body");
-    appendBodyWithMentions(body, m.body || "");
+    renderMessageBody(body, m.body || "");
     wrap.appendChild(body);
     var actions = el("div", "msg-actions");
     var replyBtn = el("button", "reply-btn");
@@ -648,6 +978,12 @@
     state.historyInFlight = false;
     state.historyPending = false;
     state.historyError = false;
+    state.mermaidCache.clear();
+    state.mermaidLoad = null;
+    state.mermaidSeq = 0;
+    state.modalSource = null;
+    state.modalTrigger = null;
+    state.modalZoom = 1;
     state.lastMentionId = null;
     clearReplyTo();
     hideMentionMenu();
@@ -1160,6 +1496,13 @@
       ev.preventDefault();
       sendMessage();
     });
+    $("chat-input").addEventListener("keydown", function (ev) {
+      if (ev.key !== "Enter" || ev.shiftKey || ev.isComposing) return;
+      var menu = $("mention-menu");
+      if (menu && !menu.hidden) return;
+      ev.preventDefault();
+      $("chat-form").requestSubmit();
+    });
     $("chat-input").addEventListener("input", notifyTyping);
     $("leave-btn").addEventListener("click", leaveRoom);
     $("mention-badge").addEventListener("click", function () {
@@ -1237,6 +1580,7 @@
   wireTheme();
   wireJoin();
   wireRoom();
+  wireDiagramModal();
   wireMentions();
   sessionProbe().then(function (ok) {
     if (ok) startRoom();

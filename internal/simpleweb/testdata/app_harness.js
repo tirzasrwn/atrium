@@ -62,6 +62,7 @@ function makeElement(tag, id, doc) {
     getAttribute(name) {
       return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null;
     },
+    removeAttribute(name) { delete attrs[name]; },
     addEventListener(type, fn) {
       (listeners[type] || (listeners[type] = [])).push(fn);
     },
@@ -153,12 +154,21 @@ async function createApp(options) {
         if (["join-view", "room-view", "reply-bar", "mention-menu", "typing-indicator", "mention-badge", "read-only-note"].includes(id)) {
           e.hidden = true;
         }
+        if (id === "diagram-modal") {
+          e.showModal = function () { e.open = true; e.setAttribute("open", ""); };
+          e.close = function () {
+            e.open = false;
+            e.removeAttribute("open");
+            e.dispatchEvent("close", {});
+          };
+        }
         doc.elements.set(id, e);
       }
       return doc.elements.get(id);
     }
   };
   doc.body = makeElement("body", "body", doc);
+  doc.head = makeElement("head", "head", doc);
   doc.documentElement = makeElement("html", "html", doc);
   doc.cookie = "";
   doc.themeButtons = [
@@ -227,8 +237,18 @@ async function createApp(options) {
     crypto: {},
     addEventListener(type, fn) { (winListeners[type] || (winListeners[type] = [])).push(fn); },
     confirm() { return true; },
-    matchMedia() { return { matches: false }; }
+    matchMedia() { return { matches: false }; },
+    mermaid: opts.mermaid || null
   };
+
+  function FakeDOMParser() {
+    this.parseFromString = function (svg) {
+      const el = makeElement("svg", "", doc);
+      el.nodeName = "svg";
+      el.textContent = String(svg);
+      return { documentElement: el };
+    };
+  }
 
   const context = {
     document: doc,
@@ -237,6 +257,7 @@ async function createApp(options) {
     history: { replaceState() {} },
     fetch: fakeFetch,
     WebSocket: FakeWebSocket,
+    DOMParser: FakeDOMParser,
     setTimeout(fn, delay) {
       const id = env.nextTimer++;
       env.timers.set(id, { fn, delay });
@@ -415,6 +436,89 @@ test("left/kicked members are removed from the member list and participants reco
   env.docEvent("visibilitychange", {});
   await flush(30);
   assert(!memberText().includes("Alice"), "participants snapshot must remove members absent from the live list");
+});
+
+test("mermaid fences render inline, preserve text, and cache per theme", async (assert) => {
+  const calls = { init: [], render: [] };
+  const mermaidMock = {
+    initialize(cfg) { calls.init.push(cfg); },
+    render(id, src) {
+      calls.render.push(src);
+      return Promise.resolve({ svg: '<svg data-src="' + src.replace(/"/g, "&quot;") + '"></svg>' });
+    }
+  };
+  const env = await createApp({
+    mermaid: mermaidMock,
+    historyMessages: [
+      { id: "m1", seq: 1, from_id: "hum_a", from: "Alice", from_kind: "human", body: "Intro @Alice\n```mermaid\nflowchart LR\n  A-->B\n```\nOutro", created_at: "2026-12-18T00:00:01Z" },
+      { id: "m2", seq: 2, from_id: "hum_a", from: "Alice", from_kind: "human", body: "```mermaid\ngraph TD\n  C-->D\n```", created_at: "2026-12-18T00:00:02Z" }
+    ]
+  });
+  await flush(50);
+  const feed = env.doc.getElementById("feed");
+  assert.strictEqual(feed.querySelectorAll(".mermaid-block").length, 2, "two mermaid blocks should render");
+  assert(env.feedText().includes("Intro"), "text before diagram should render");
+  assert(env.feedText().includes("Outro"), "text after diagram should render");
+  assert(env.feedText().includes("@Alice"), "mention text should remain");
+  assert.strictEqual(calls.init.length, 1, "mermaid should initialize once");
+  assert.strictEqual(calls.init[0].securityLevel, "strict", "strict security level");
+  assert.strictEqual(calls.init[0].startOnLoad, false, "no auto start");
+  assert.strictEqual(calls.init[0].themeVariables.background, "#eff1f5", "light theme variables");
+  assert.strictEqual(calls.render.length, 2, "two diagrams rendered");
+  assert.strictEqual(feed.querySelectorAll(".mermaid-diagram").length, 2, "diagram buttons present");
+
+  env.doc.themeButtons[0].dispatchEvent("click", {});
+  await flush(50);
+  assert.strictEqual(calls.init.length, 2, "mermaid reinitialized for dark theme");
+  assert.strictEqual(calls.init[1].themeVariables.background, "#24273a", "dark theme variables");
+  assert.strictEqual(calls.render.length, 4, "both diagrams re-rendered for dark theme");
+  env.doc.themeButtons[0].dispatchEvent("click", {});
+  await flush(50);
+  assert.strictEqual(calls.render.length, 4, "returning to light uses cache");
+});
+
+test("mermaid modal zoom/source/close and fallback work", async (assert) => {
+  const mermaidMock = {
+    initialize() {},
+    render(id, src) {
+      if (src.includes("broken")) return Promise.reject(new Error("parse error"));
+      return Promise.resolve({ svg: "<svg></svg>" });
+    }
+  };
+  const env = await createApp({
+    mermaid: mermaidMock,
+    historyMessages: [
+      { id: "m1", seq: 1, from_id: "hum_a", from: "Alice", from_kind: "human", body: "```mermaid\nflowchart LR\n A-->B\n```", created_at: "2026-12-18T00:00:01Z" },
+      { id: "m2", seq: 2, from_id: "hum_a", from: "Alice", from_kind: "human", body: "```mermaid\nbroken\n```", created_at: "2026-12-18T00:00:02Z" },
+      { id: "m3", seq: 3, from_id: "hum_a", from: "Alice", from_kind: "human", body: "```mermaid\nunclosed", created_at: "2026-12-18T00:00:03Z" }
+    ]
+  });
+  await flush(50);
+  const feed = env.doc.getElementById("feed");
+  assert.strictEqual(feed.querySelectorAll(".mermaid-block").length, 2, "only closed fences render as diagrams");
+  assert(env.feedText().includes("Could not render Mermaid diagram."), "failed diagram shows fallback error");
+  assert(env.feedText().includes("broken"), "failed diagram shows source");
+  assert(env.feedText().includes("```mermaid"), "unclosed fence stays text");
+
+  const trigger = feed.querySelectorAll(".mermaid-diagram")[0];
+  assert(!!trigger, "diagram button exists");
+  trigger.dispatchEvent("click", {});
+  await flush(20);
+  const dialog = env.doc.getElementById("diagram-modal");
+  assert(dialog.getAttribute("open") !== null, "modal opens");
+  assert(env.doc.getElementById("diagram-zoom").children.length > 0, "modal renders diagram");
+  env.doc.getElementById("diagram-zoom-in").dispatchEvent("click", {});
+  assert.strictEqual(env.doc.getElementById("diagram-zoom").style.transform, "scale(1.25)", "zoom in");
+  env.doc.getElementById("diagram-zoom-out").dispatchEvent("click", {});
+  env.doc.getElementById("diagram-zoom-out").dispatchEvent("click", {});
+  assert.strictEqual(env.doc.getElementById("diagram-zoom").style.transform, "scale(0.75)", "zoom out");
+  env.doc.getElementById("diagram-zoom-reset").dispatchEvent("click", {});
+  assert.strictEqual(env.doc.getElementById("diagram-zoom").style.transform, "scale(1)", "reset zoom");
+  env.doc.getElementById("diagram-source-toggle").dispatchEvent("click", {});
+  assert(!env.doc.getElementById("diagram-modal-source").hidden, "modal source shows");
+  env.doc.getElementById("diagram-close").dispatchEvent("click", {});
+  assert.strictEqual(dialog.getAttribute("open"), null, "modal closes");
+  assert.strictEqual(env.doc.activeElement, trigger, "focus returns to diagram trigger");
 });
 
 test("feed shows loading and error states while history is pending or fails", async (assert) => {

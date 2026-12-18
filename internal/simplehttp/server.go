@@ -68,6 +68,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /app.js", s.handleAppJS)
 	m.HandleFunc("GET /app.css", s.handleAppCSS)
 	m.HandleFunc("GET /app-font.ttf", s.handleAppFont)
+	m.HandleFunc("GET /app-mermaid.js", s.handleAppMermaid)
 
 	m.HandleFunc("POST /api/v1/join", s.handleJoin)
 	m.HandleFunc("GET /api/v1/auth/session", s.handleSession)

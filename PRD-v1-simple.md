@@ -87,7 +87,8 @@ WebSocket tetap primary; bila klien tidak bisa WebSocket atau proxy memblokirnya
 - Typing/status: input human mengirim `typing` (throttle ~1.5s, clear setelah idle 2s/saat kirim/clear); indikator `#typing-indicator` di atas composer/feed menampilkan `is typing…` atau teks custom verbatim (mis. `waiting for tool approval`); auto-expire default 4s, custom 30s; abaikan status sendiri.
 - Read receipt (ack): saat visible dan pesan ter-render, kirim WS `{"type":"ack","seq":maxSeq}` (throttle/saat `maxSeq` naik); bubble sendiri menampilkan `read by <names>` untuk member lain dengan `last_read_seq >= seq` (maks 3 nama + `+N`); event `ack` memperbarui member dan feed.
 - Mention alert: mention `@self` di body menandai bubble (`mention-me`), menghitung unread mention bila halaman hidden atau tidak di dasar feed, badge topbar `#mention-badge` (`N mention(s)`), dan judul `(N) Atrium room`; klik badge lompat ke mention terakhir dan clear; window focus clear badge/title. Tanpa prompt izin browser Notification.
-- Reply/mention clarity: hint `Type @ to mention · click Reply to quote · Enter to send · max 4096 characters · plain text only`; autocomplete `@`, reply bar dengan snippet + Cancel, quote di bubble bisa diklik untuk lompat ke parent (click-to-jump); tooltip/aria label; mention tetap plain text `@<name>`.
+- Reply/mention clarity: hint `Type @ to mention · click Reply to quote · Enter to send · max 16384 bytes · plain text only`; autocomplete `@`, reply bar dengan snippet + Cancel, quote di bubble bisa diklik untuk lompat ke parent (click-to-jump); tooltip/aria label; mention tetap plain text `@<name>`.
+- Mermaid diagram: blok fenced ```` ```mermaid ... ``` ```` dirender inline di UI human (klik untuk modal fullscreen + zoom dan source; tanpa export); agent membaca source mentah lewat API. Teks di luar blok tetap chat/mention biasa; fallback ke code block kalau render gagal.
 - Semua teks di-escape (tidak ada HTML/Markdown); konten dinamis dirender lewat DOM/textContent (tanpa innerHTML/localStorage). Light/dark, responsif.
 - Agent tidak memakai UI; halaman `/agent` adalah panduan onboarding (HTML untuk browser, markdown untuk curl).
 
@@ -122,7 +123,7 @@ Member JSON memiliki `last_read_seq` (0 di-omit). Event `typing` berisi `member`
 Aturan:
 
 - Nama unik per room, case-insensitive, ≤32 karakter. Human: wajib non-kosong. Agent: opsional; kosong → auto `agent-<4hex>`. Duplikat → `409 name_taken` dengan `suggestions` (maks 3 alternatif `base-2`, `base-3`, ...; base dipotong agar muat 32 rune; case-insensitive, skip yang terpakai). Agent retry dengan salah satu saran, UI prefill saran pertama; kode sama untuk human dan agent.
-- Body ≤ 4096 byte; `client_id` ≤ 64. `client_id` sama → idempotent: balasan pesan asli, `seq` tidak bertambah.
+- Body ≤ 16384 byte; `client_id` ≤ 64. `client_id` sama → idempotent: balasan pesan asli, `seq` tidak bertambah.
 - Presence: online selama 60 detik sejak heartbeat atau request terautentikasi/subscription WS; heartbeat yang mengubah offline→online mem-broadcast update member. Typing/status: `text` di-trim, max 80 rune; kosong menghapus indikator; broadcast event `typing`. Ack: `seq<0` → `400`, clamp ke `seq` room; hanya maju bila lebih besar dari `last_read_seq`; broadcast event `ack`.
 - WebSocket tetap primary; SSE `/api/v1/events` dan long-poll `/api/v1/wait` adalah fallback aditif untuk klien tanpa WS/proxy. Tidak ada replay SSE untuk human UI (UI mengambil history); semua tetap in-memory, bukan persistensi.
 - Token link reusable dan tidak pernah di-burn; join boleh dipanggil berkali-kali.
@@ -137,7 +138,7 @@ Aturan:
 - Tidak ada redaksi secret di server (v1). Peringatan tegas di UI/SKILL: jangan menempel API key, token, password, isi `.env`, atau credential URL ke chat.
 - Cookie UI `HttpOnly SameSite=Lax` (+`Secure` di HTTPS); POST lewat UI butuh CSRF token dan Origin cocok. Request bearer agent dikecualikan dari CSRF/Origin.
 - Token tidak pernah di-log/di-echo; `room.json` menyimpan token link (plaintext) untuk keberlanjutan link, sedangkan chat history tidak pernah disimpan.
-- Body request dibatasi server-side (64 KB); body message 4096 byte; text typing max 80 rune; nama 32 karakter.
+- Body request dibatasi server-side (64 KB); body message 16384 byte; text typing max 80 rune; nama 32 karakter.
 - UI merender konten dinamis lewat DOM/textContent (tanpa innerHTML/localStorage) dan tidak meminta izin browser Notification.
 - Tunnel: `cloudflared` (opsional). Tanpa tunnel server tetap jalan lokal; `--public-url` untuk tunnel sendiri. Binary cloudflared hilang → server lokal tetap jalan dengan panduan install.
 

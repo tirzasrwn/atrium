@@ -14,10 +14,11 @@ import (
 // its exact on-disk bytes.
 func embeddedFiles() map[string][]byte {
 	return map[string][]byte{
-		"index.html":   simpleweb.Index(),
-		"app.js":       simpleweb.AppJS(),
-		"app.css":      simpleweb.AppCSS(),
-		"app-font.ttf": simpleweb.AppFont(),
+		"index.html":     simpleweb.Index(),
+		"app.js":         simpleweb.AppJS(),
+		"app.css":        simpleweb.AppCSS(),
+		"app-font.ttf":   simpleweb.AppFont(),
+		"app-mermaid.js": simpleweb.AppMermaid(),
 	}
 }
 
@@ -68,8 +69,11 @@ func TestIndexHTMLShell(t *testing.T) {
 		"id=\"mention-badge\"",
 		"data-theme-toggle",
 		"role=\"status\"",
-		"Type @ to mention · click Reply to quote · Enter to send · max 4096 characters · plain text only",
-		"maxlength=\"4096\"",
+		"id=\"diagram-modal\"",
+		"id=\"diagram-zoom-in\"",
+		"id=\"diagram-source-toggle\"",
+		"Type @ to mention · click Reply to quote · Enter to send · max 16384 bytes · plain text only",
+		"maxlength=\"16384\"",
 	} {
 		if !strings.Contains(html, sub) {
 			t.Errorf("index.html: missing %q", sub)
@@ -129,6 +133,12 @@ func TestAppJSRequiredStrings(t *testing.T) {
 		"data-theme-toggle",
 		"prefers-reduced-motion",
 		"historyError",
+		"/app-mermaid.js",
+		"mermaid-block",
+		"diagram-modal",
+		"securityLevel",
+		"DOMParser",
+		"parseMermaidSegments",
 	} {
 		if !strings.Contains(js, sub) {
 			t.Errorf("app.js: missing %q", sub)
@@ -210,6 +220,10 @@ func TestAppCSSLayoutAndTheme(t *testing.T) {
 		".mention-badge",
 		".mention-me",
 		".read-by",
+		".mermaid-block",
+		".mermaid-fallback",
+		".diagram-modal",
+		".diagram-zoom",
 		":focus-visible",
 	} {
 		if !strings.Contains(css, sub) {

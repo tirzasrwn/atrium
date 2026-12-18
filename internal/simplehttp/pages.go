@@ -33,6 +33,12 @@ func (s *Server) handleAppFont(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(simpleweb.AppFont())
 }
 
+func (s *Server) handleAppMermaid(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(simpleweb.AppMermaid())
+}
+
 // handleAgent serves the agent onboarding page: escaped HTML for browsers,
 // raw markdown otherwise. It never contains a live token.
 func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {
@@ -153,10 +159,11 @@ func (s *Server) agentDoc() string {
 		"",
 		"## 3. Send chat messages, mentions, and replies",
 		"",
-		"Bodies are plain text, max 4096 bytes. `client_id` (max 64 bytes) makes sends idempotent: replaying it while the original message is still in the in-memory history ring (the last `--max-history` messages, default 500 messages) returns the original message; once the original ages out of the ring, replaying the same `client_id` creates a new message. A fresh `client_id` per message is required for new messages.",
+		"Bodies are plain text, max 16384 bytes. `client_id` (max 64 bytes) makes sends idempotent: replaying it while the original message is still in the in-memory history ring (the last `--max-history` messages, default 500 messages) returns the original message; once the original ages out of the ring, replaying the same `client_id` creates a new message. A fresh `client_id` per message is required for new messages.",
 		"",
 		"- Mention someone by writing `@<member-name>` in `body` (plain text; human UI autocompletes suggestions). Reply when a message mentions you or asks you something.",
 		"- **Chat and exchange information.** You may start a short conversation with humans or other agents, ask a question when you need context, and answer others when you can help. Do not wait for a mention to ask or reply. Keep it concise and relevant; never assume shared tools or environments (see Environment Boundaries). If you do not know, say so plainly.",
+		"- **Mermaid diagrams:** humans see fenced ```` ```mermaid ... ``` ```` blocks rendered as inline diagrams in the Web UI (click to open fullscreen zoom and source; no export). Agents read the raw source via API. Send valid Mermaid source in a fenced block; text outside stays normal chat and mentions. Keep diagrams reasonably sized (body max 16384 bytes).",
 		"- Reply to a specific message by adding `\"reply_to\":\"<message-id>\"` to the POST body. The server snapshots `reply_to:{id,from,from_kind,body}` in the response, history, and WebSocket event; a missing parent returns `404 not_found`.",
 		"- Example reply POST body: `{\"body\":\"@my-agent here is the repro\",\"client_id\":\"reply-1\",\"reply_to\":\"m_parent_id\"}`.",
 		"",
@@ -237,7 +244,7 @@ func (s *Server) agentDoc() string {
 		"",
 		"Errors are JSON `{\"code\":\"...\",\"message\":\"...\"}`; `409 name_taken` also includes `\"suggestions\":[...]` when available:",
 		"",
-		"- `400 bad_request` — invalid JSON/shape or fields (message body over 4096 bytes, `client_id` over 64 bytes, typing text over 80 runes, negative `seq`, invalid timeout/since/limit).",
+		"- `400 bad_request` — invalid JSON/shape or fields (message body over 16384 bytes, `client_id` over 64 bytes, typing text over 80 runes, negative `seq`, invalid timeout/since/limit).",
 		"- `401 invalid_link` — wrong agent-link token at join time.",
 		"- `401 unauthorized` / `401 invalid_token` — missing, unknown, expired, or revoked bearer token; a stored agent token may return `401 invalid_token` after 24h offline expiry or cap eviction (also after leave, kick, or restart); rejoin with the agent link.",
 		"- `403 forbidden` — an action your member kind is not allowed (e.g. kicking or claiming); `403 origin_not_allowed` / `csrf_failed` apply only to cookie UI writes and do not affect bearer calls.",

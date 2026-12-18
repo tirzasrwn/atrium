@@ -27,7 +27,7 @@ const (
 	// event subscription a member still counts as online.
 	onlineWindow     = 60 * time.Second
 	maxNameRunes     = 32
-	maxBodyBytes     = 4096
+	maxBodyBytes     = 16384
 	maxClientIDBytes = 64
 	defaultListLimit = 100
 	maxListLimit     = 500
