@@ -28,11 +28,13 @@
     csrf: "",
     items: [],           // {kind:"message", message} | {kind:"notice", text}
     messages: new Map(), // message id -> message
-    clients: new Map(),  // client_id -> message id (send dedupe)
+    clients: new Map(),  // sender + client_id -> message id (send dedupe)
     members: new Map(),  // member id -> {id,name,kind,online: null|true|false,last_read_seq?}
     maxSeq: 0,
     lastAckedSeq: 0,
     historyRequested: false,
+    historyInFlight: false,
+    historyPending: false,
     replyTo: null,
     mentionItems: [],
     mentionIndex: 0,
@@ -121,12 +123,28 @@
     if (typeof m.last_read_seq === "number") cur.last_read_seq = m.last_read_seq;
   };
 
+  var validMessage = function (m) {
+    return !!m && typeof m === "object" && !Array.isArray(m) &&
+      typeof m.id === "string" && m.id.length > 0 &&
+      typeof m.seq === "number" && isFinite(m.seq) && m.seq >= 0 &&
+      typeof m.from_id === "string" && m.from_id.length > 0 &&
+      typeof m.from === "string" && typeof m.body === "string";
+  };
+
+  var clientKey = function (m) {
+    return String(m.from_id || "") + "\u0000" + String(m.client_id);
+  };
+
   var addMessage = function (m) {
-    if (!m || !m.id) return false;
-    if (m.client_id && state.clients.has(m.client_id)) return false;
+    if (!validMessage(m)) return false;
     if (state.messages.has(m.id)) return false;
+    var ckey = "";
+    if (m.client_id) {
+      ckey = clientKey(m);
+      if (state.clients.has(ckey)) return false;
+    }
     state.messages.set(m.id, m);
-    if (m.client_id) state.clients.set(m.client_id, m.id);
+    if (ckey) state.clients.set(ckey, m.id);
     if (m.from_id) upsertMember({ id: m.from_id, name: m.from, kind: m.from_kind });
     if (m.seq > state.maxSeq) state.maxSeq = m.seq;
     state.items.push({ kind: "message", message: m });
@@ -536,6 +554,8 @@
     state.maxSeq = 0;
     state.lastAckedSeq = 0;
     state.historyRequested = false;
+    state.historyInFlight = false;
+    state.historyPending = false;
     state.lastMentionId = null;
     clearReplyTo();
     hideMentionMenu();
@@ -662,17 +682,20 @@
   var handleEvent = function (ev) {
     if (!ev || typeof ev.type !== "string") return;
     if (ev.type === "message") {
-      if (addMessage(ev.message)) {
+      var message = ev.message;
+      if (!validMessage(message)) return;
+      var prevMaxSeq = state.maxSeq;
+      if (addMessage(message)) {
         var wasHidden = document.visibilityState === "hidden";
         var atBottom = nearBottom($("feed"));
         renderFeed();
-        if (mentionsMe(ev.message) && (wasHidden || !atBottom)) {
-          bumpMentionAlert(ev.message.id);
+        if (mentionsMe(message) && (wasHidden || !atBottom)) {
+          bumpMentionAlert(message.id);
         }
       }
       // If the stream dropped a message earlier, the next live seq reveals the
       // gap; refill from history so connected clients self-heal.
-      if (state.historyRequested && ev.message.seq > state.maxSeq + 1) {
+      if (state.historyRequested && message.seq > prevMaxSeq + 1) {
         void refetchHistory();
       }
     } else if (ev.type === "member" || ev.type === "owner") {
@@ -709,12 +732,24 @@
   // --- Server calls --------------------------------------------------------
 
   var refetchHistory = async function () {
+    if (state.historyInFlight) {
+      state.historyPending = true;
+      return;
+    }
+    state.historyInFlight = true;
     try {
-      var data = await api(API.history);
-      state.historyRequested = true;
-      mergeHistory((data && data.messages) || []);
-    } catch (err) {
-      void err; // keep whatever feed we already have
+      do {
+        state.historyPending = false;
+        try {
+          var data = await api(API.history);
+          state.historyRequested = true;
+          mergeHistory((data && data.messages) || []);
+        } catch (err) {
+          void err; // keep whatever feed we already have
+        }
+      } while (state.historyPending);
+    } finally {
+      state.historyInFlight = false;
     }
   };
 

@@ -1,6 +1,8 @@
 package simplehttp
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -14,7 +16,9 @@ const (
 )
 
 // handleWait is the long-poll fallback: it waits up to timeout for messages
-// after the member's server-side cursor (or `since` for replay-only calls).
+// after the member's shared delivery cursor (or `since` for replay-only calls).
+// Without `since`, messages posted before the member joined and an agent's own
+// messages are skipped, matching WS/SSE delivery semantics.
 func (s *Server) handleWait(w http.ResponseWriter, r *http.Request) {
 	q, err := s.authenticate(r)
 	if err != nil {
@@ -43,8 +47,11 @@ func (s *Server) handleWait(w http.ResponseWriter, r *http.Request) {
 		}
 		since = &v
 	}
-	msgs, err := s.svc.Wait(q.member, timeout, since)
+	msgs, err := s.svc.WaitContext(r.Context(), q.member, timeout, since)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return
+		}
 		writeError(w, err)
 		return
 	}

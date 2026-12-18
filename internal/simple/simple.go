@@ -34,6 +34,12 @@ const (
 	// sseBuffer is the per-subscriber event buffer; events are dropped, not
 	// blocked, for slower readers.
 	sseBuffer = 64
+	// Offline members are reclaimed after a grace period, and the number of
+	// offline members retained is capped to keep the in-memory tables bounded.
+	offlineMemberTTL  = 24 * time.Hour
+	maxOfflineMembers = 256
+	maxMembers        = 512
+	cleanupSweepEvery = 30 * time.Second
 )
 
 // Event types carried on subscription channels.
@@ -139,14 +145,13 @@ type Config struct {
 
 // memberState is the live server-side record of one participant.
 type memberState struct {
-	member      Member
-	tokenHash   string
-	lastSeen    time.Time
-	lastReadSeq int64
-	cursor      int64 // legacy wait cursor (kept for internal Wait tests)
-	wsCursor    int64 // last message seq delivered over WebSocket
-	owner       *Owner
-	notify      chan struct{}
+	member         Member
+	tokenHash      string
+	lastSeen       time.Time
+	lastReadSeq    int64
+	deliveryCursor int64 // last message seq delivered over WebSocket/SSE/long-poll
+	owner          *Owner
+	notify         chan struct{}
 }
 
 func (st *memberState) touch(now time.Time) { st.lastSeen = now }
@@ -186,6 +191,7 @@ type Service struct {
 	seq         int64
 	pubOrder    int64
 	history     []Message
+	lastSweep   time.Time
 	closed      bool
 	hub         *hub
 }
@@ -269,6 +275,8 @@ func (s *Service) join(kind Kind, name string) (string, Member, error) {
 	if s.closed {
 		return "", Member{}, errRoomClosed()
 	}
+	nowT := s.now()
+	s.sweepLocked(nowT, true)
 	if name == "" && kind == KindHuman {
 		return "", Member{}, model.E(model.CodeBadRequest, "name is required")
 	}
@@ -291,19 +299,23 @@ func (s *Service) join(kind Kind, name string) (string, Member, error) {
 			Suggestions: suggestions,
 		}
 	}
+	for len(s.members) >= maxMembers {
+		if err := s.evictOfflineForHardCapLocked(nowT); err != nil {
+			return "", Member{}, err
+		}
+	}
 	rawToken, err := security.RandomToken(24)
 	if err != nil {
 		return "", Member{}, model.E(model.CodeInternal, "generate member token: %v", err)
 	}
-	nowT := s.now()
 	id := newID(kindPrefix(kind))
 	m := Member{ID: id, Name: name, Kind: kind, Online: true, JoinedAt: nowT}
 	st := &memberState{
-		member:    m,
-		tokenHash: security.HashToken(rawToken),
-		lastSeen:  nowT,
-		wsCursor:  s.seq, // only replay messages posted after this member joined
-		notify:    make(chan struct{}, 16),
+		member:         m,
+		tokenHash:      security.HashToken(rawToken),
+		lastSeen:       nowT,
+		deliveryCursor: s.seq, // only replay messages posted after this member joined
+		notify:         make(chan struct{}, 16),
 	}
 	s.members[id] = st
 	s.names[key] = id
@@ -333,6 +345,8 @@ func (s *Service) authorize(rawToken string, want Kind) (Member, error) {
 	if s.closed {
 		return Member{}, errRoomClosed()
 	}
+	nowT := s.now()
+	s.sweepLocked(nowT, false)
 	id, ok := s.tokens[security.HashToken(rawToken)]
 	if !ok {
 		return Member{}, model.E(model.CodeInvalidToken, "invalid or expired token")
@@ -344,7 +358,6 @@ func (s *Service) authorize(rawToken string, want Kind) (Member, error) {
 	if st.member.Kind != want {
 		return Member{}, model.E(model.CodeInvalidToken, "token is not valid for this access kind")
 	}
-	nowT := s.now()
 	wasOnline := nowT.Sub(st.lastSeen) <= onlineWindow
 	st.touch(nowT)
 	view := st.memberView(nowT, false)
@@ -495,14 +508,7 @@ func (s *Service) PostMessageReply(member Member, body, clientID, replyTo string
 		CreatedAt: nowT,
 	}
 	s.history = append(s.history, msg)
-	if len(s.history) > s.maxHistory {
-		drop := len(s.history) - s.maxHistory
-		copy(s.history, s.history[drop:])
-		for i := s.maxHistory; i < len(s.history); i++ {
-			s.history[i] = Message{} // release refs earlier than the next append
-		}
-		s.history = s.history[:s.maxHistory]
-	}
+	s.trimHistoryLocked()
 	st.touch(nowT)
 	if clientID != "" {
 		byMember := s.idempotency[member.ID]
@@ -561,7 +567,7 @@ func (s *Service) PendingMessages(memberID string) []Message {
 	if !ok {
 		return nil
 	}
-	return messagesSince(s.history, st.wsCursor)
+	return messagesSince(s.history, st.deliveryCursor)
 }
 
 // MarkDelivered advances a member's WebSocket delivery cursor after the
@@ -569,44 +575,81 @@ func (s *Service) PendingMessages(memberID string) []Message {
 func (s *Service) MarkDelivered(memberID string, seq int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if st, ok := s.members[memberID]; ok && seq > st.wsCursor {
-		st.wsCursor = seq
+	if st, ok := s.members[memberID]; ok && seq > st.deliveryCursor {
+		st.deliveryCursor = seq
 	}
 }
 
-// Wait long-polls for messages after the member's server-side cursor (or
+// Wait long-polls for messages after the member's shared delivery cursor (or
 // sinceOverride for replay-only calls, which never advances the cursor).
-// It returns ascending messages, []Message{} plus nil on timeout. Membership
-// is re-checked on every wake; the timeout is wall-clock time.
+// Messages posted before the member joined and an agent's own messages are not
+// delivered by the cursor path; sinceOverride replays the full history range.
+// It returns ascending messages, []Message{} plus nil on timeout. Membership is
+// re-checked on every wake; the timeout is wall-clock time.
 func (s *Service) Wait(member Member, timeout time.Duration, sinceOverride *int64) ([]Message, error) {
+	return s.WaitContext(context.Background(), member, timeout, sinceOverride)
+}
+
+// WaitContext is Wait with cancellation support. Cancellation returns ctx.Err()
+// without consuming messages or advancing the member's delivery cursor.
+func (s *Service) WaitContext(ctx context.Context, member Member, timeout time.Duration, sinceOverride *int64) ([]Message, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if timeout < 0 {
 		timeout = 0
 	}
 	deadline := time.Now().Add(timeout)
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
 			return nil, errRoomClosed()
 		}
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+		nowT := s.now()
+		s.sweepLocked(nowT, false)
 		st, ok := s.members[member.ID]
 		if !ok {
 			s.mu.Unlock()
 			return nil, errNotMember()
 		}
-		threshold := st.cursor
+		threshold := st.deliveryCursor
 		if sinceOverride != nil {
 			threshold = *sinceOverride
 		}
-		msgs := messagesSince(s.history, threshold)
-		st.touch(s.now())
+		var out []Message
+		var maxSeq int64
+		for _, m := range s.history {
+			if m.Seq <= threshold {
+				continue
+			}
+			if m.Seq > maxSeq {
+				maxSeq = m.Seq
+			}
+			if sinceOverride == nil && st.member.Kind == KindAgent && m.FromID == st.member.ID {
+				continue
+			}
+			out = append(out, m)
+		}
+		st.touch(nowT)
 		notifyCh := st.notify
-		if len(msgs) > 0 {
-			if sinceOverride == nil {
-				st.cursor = msgs[len(msgs)-1].Seq
+		if len(out) > 0 {
+			if sinceOverride == nil && maxSeq > st.deliveryCursor {
+				st.deliveryCursor = maxSeq
 			}
 			s.mu.Unlock()
-			return msgs, nil
+			return out, nil
+		}
+		if sinceOverride == nil && maxSeq > st.deliveryCursor {
+			// Consumed only the member's own messages; advance past them and wait.
+			st.deliveryCursor = maxSeq
 		}
 		s.mu.Unlock()
 
@@ -616,15 +659,25 @@ func (s *Service) Wait(member Member, timeout time.Duration, sinceOverride *int6
 		}
 		timer := time.NewTimer(remain)
 		select {
+		case <-ctx.Done():
+			stopTimer(timer)
+			return nil, ctx.Err()
 		case _, open := <-notifyCh:
-			if !timer.Stop() {
-				<-timer.C
-			}
+			stopTimer(timer)
 			if !open {
 				return nil, errRoomClosed()
 			}
 		case <-timer.C:
 			return []Message{}, nil
+		}
+	}
+}
+
+func stopTimer(timer *time.Timer) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
 		}
 	}
 }
@@ -636,12 +689,13 @@ func (s *Service) Members(actor Member) ([]Member, error) {
 		s.mu.Unlock()
 		return nil, errRoomClosed()
 	}
+	nowT := s.now()
+	s.sweepLocked(nowT, false)
 	st, ok := s.members[actor.ID]
 	if !ok {
 		s.mu.Unlock()
 		return nil, errNotMember()
 	}
-	nowT := s.now()
 	st.touch(nowT)
 	out := make([]Member, 0, len(s.members))
 	for _, ms := range s.members {
@@ -786,25 +840,28 @@ func (s *Service) Leave(actor Member) error {
 // blocked, for slow readers.
 func (s *Service) Subscribe(ctx context.Context, member Member) (<-chan Event, error) {
 	s.mu.Lock()
-	order := s.pubOrder
-	_, live := s.members[member.ID]
-	isClosed := s.closed
-	if live && !isClosed {
-		if st := s.members[member.ID]; st != nil {
-			st.touch(s.now())
-		}
-	}
-	s.mu.Unlock()
-	if isClosed {
+	if s.closed {
+		s.mu.Unlock()
 		return nil, errRoomClosed()
 	}
+	st, live := s.members[member.ID]
 	if !live {
+		s.mu.Unlock()
 		return nil, errNotMember()
 	}
+	order := s.pubOrder
+	// Register while holding s.mu so a concurrent publish (which also needs
+	// s.mu) cannot be processed before this subscription exists, and a
+	// concurrent Kick/Leave cannot close the member before registration.
 	sub := s.hub.register(member.ID, order)
 	if sub == nil {
+		s.mu.Unlock()
 		return nil, errRoomClosed()
 	}
+	nowT := s.now()
+	st.touch(nowT)
+	s.sweepLocked(nowT, false)
+	s.mu.Unlock()
 	if ctx != nil {
 		if done := ctx.Done(); done != nil {
 			go func() {
@@ -846,6 +903,125 @@ func (s *Service) Room() Room {
 func (s *Service) IsSubscribed(memberID string) bool {
 	set := s.hub.subscribedMembers()
 	return set[memberID]
+}
+
+// sweepLocked reclaims offline members and their tokens/names/idempotency
+// entries. force bypasses the sweep interval (used on join to enforce the cap).
+func (s *Service) sweepLocked(nowT time.Time, force bool) {
+	if s.closed {
+		return
+	}
+	if !force && !s.lastSweep.IsZero() && nowT.Sub(s.lastSweep) < cleanupSweepEvery {
+		return
+	}
+	s.lastSweep = nowT
+	subs := s.hub.subscribedMembers()
+	type offlineMember struct {
+		id string
+		st *memberState
+	}
+	var offline []offlineMember
+	for id, st := range s.members {
+		if subs[id] {
+			continue
+		}
+		idle := nowT.Sub(st.lastSeen)
+		if idle > offlineMemberTTL {
+			s.evictMemberLocked(id, st)
+			continue
+		}
+		if idle > onlineWindow {
+			offline = append(offline, offlineMember{id: id, st: st})
+		}
+	}
+	if len(offline) <= maxOfflineMembers {
+		return
+	}
+	sort.Slice(offline, func(i, j int) bool {
+		if offline[i].st.lastSeen.Equal(offline[j].st.lastSeen) {
+			return offline[i].id < offline[j].id
+		}
+		return offline[i].st.lastSeen.Before(offline[j].st.lastSeen)
+	})
+	for _, m := range offline[:len(offline)-maxOfflineMembers] {
+		s.evictMemberLocked(m.id, m.st)
+	}
+}
+
+// evictOfflineForHardCapLocked frees one slot at the global member cap by
+// evicting the oldest non-subscribed offline member. If every retained member
+// is active or subscribed, the join is rejected with a rate-limit error.
+func (s *Service) evictOfflineForHardCapLocked(nowT time.Time) error {
+	subs := s.hub.subscribedMembers()
+	oldestID := ""
+	var oldest *memberState
+	for id, st := range s.members {
+		if subs[id] {
+			continue
+		}
+		if nowT.Sub(st.lastSeen) <= onlineWindow {
+			continue
+		}
+		if oldest == nil || st.lastSeen.Before(oldest.lastSeen) ||
+			(st.lastSeen.Equal(oldest.lastSeen) && id < oldestID) {
+			oldest = st
+			oldestID = id
+		}
+	}
+	if oldest == nil {
+		return model.RateLimit(model.CodeRateLimited, 60,
+			"room is at its %d-member capacity with active members; retry later or ask a human to kick an inactive agent",
+			maxMembers)
+	}
+	s.evictMemberLocked(oldestID, oldest)
+	return nil
+}
+
+func (s *Service) evictMemberLocked(id string, st *memberState) {
+	delete(s.members, id)
+	delete(s.names, strings.ToLower(st.member.Name))
+	delete(s.tokens, st.tokenHash)
+	delete(s.idempotency, id)
+	if st.member.Kind == KindHuman {
+		for _, other := range s.members {
+			if other.owner != nil && other.owner.ID == id {
+				other.owner = nil
+			}
+		}
+	}
+	select {
+	case st.notify <- struct{}{}:
+	default:
+	}
+}
+
+// trimHistoryLocked keeps at most maxHistory messages and drops idempotency
+// entries for messages leaving the history window.
+func (s *Service) trimHistoryLocked() {
+	if len(s.history) <= s.maxHistory {
+		return
+	}
+	drop := len(s.history) - s.maxHistory
+	for _, old := range s.history[:drop] {
+		if old.ClientID == "" {
+			continue
+		}
+		byMember := s.idempotency[old.FromID]
+		if byMember == nil {
+			continue
+		}
+		if cur, ok := byMember[old.ClientID]; ok && cur.ID == old.ID {
+			delete(byMember, old.ClientID)
+		}
+		if len(byMember) == 0 {
+			delete(s.idempotency, old.FromID)
+		}
+	}
+	copy(s.history, s.history[drop:])
+	for i := s.maxHistory; i < len(s.history); i++ {
+		s.history[i] = Message{} // release refs earlier than the next append
+	}
+	s.history = s.history[:s.maxHistory]
 }
 
 // bumpWaitersLocked nudges every member's wait channel; callers must hold
