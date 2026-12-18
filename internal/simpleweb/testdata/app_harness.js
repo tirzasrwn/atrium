@@ -159,6 +159,16 @@ async function createApp(options) {
     }
   };
   doc.body = makeElement("body", "body", doc);
+  doc.documentElement = makeElement("html", "html", doc);
+  doc.cookie = "";
+  doc.themeButtons = [
+    makeElement("button", "theme-1", doc),
+    makeElement("button", "theme-2", doc)
+  ];
+  doc.querySelectorAll = function (sel) {
+    if (sel === "[data-theme-toggle]") return doc.themeButtons;
+    return [];
+  };
 
   const env = {
     doc,
@@ -216,7 +226,8 @@ async function createApp(options) {
   const windowObj = {
     crypto: {},
     addEventListener(type, fn) { (winListeners[type] || (winListeners[type] = [])).push(fn); },
-    confirm() { return true; }
+    confirm() { return true; },
+    matchMedia() { return { matches: false }; }
   };
 
   const context = {
@@ -376,6 +387,30 @@ test("UI-2: concurrent gap refetches are coalesced (no concurrent fetch; pending
   first.resolve({ messages: [] });
   await flush(40);
   assert.strictEqual(env.historyCalls.length, baseline + 2, "one queued refetch should run after the in-flight fetch completes");
+});
+
+test("feed shows loading and error states while history is pending or fails", async (assert) => {
+  let resolveHistory;
+  const pending = new Promise((r) => { resolveHistory = r; });
+  const env = await createApp({ historyHandler: () => pending });
+  assert(env.feedText().includes("Loading messages..."), "feed should show loading copy while history is pending");
+  resolveHistory(fakeResponse({ message: "boom" }, 500));
+  await flush(30);
+  assert(env.feedText().includes("Could not load room history"), "feed should show error copy when history fails");
+});
+
+test("theme toggle switches light/dark and persists cookie", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  const doc = env.doc;
+  assert.strictEqual(doc.documentElement.getAttribute("data-theme"), "light", "default theme should be light");
+  assert.strictEqual(doc.themeButtons[0].textContent, "Dark", "light theme button should offer dark");
+  doc.themeButtons[0].dispatchEvent("click", {});
+  assert.strictEqual(doc.documentElement.getAttribute("data-theme"), "dark", "first click should switch to dark");
+  assert.strictEqual(doc.themeButtons[0].textContent, "Light", "dark theme button should offer light");
+  assert(doc.cookie.indexOf("atrium_theme=dark") >= 0, "dark theme should persist in cookie");
+  doc.themeButtons[0].dispatchEvent("click", {});
+  assert.strictEqual(doc.documentElement.getAttribute("data-theme"), "light", "second click should switch back to light");
+  assert(doc.cookie.indexOf("atrium_theme=light") >= 0, "light theme should persist in cookie");
 });
 
 async function main() {
