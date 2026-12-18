@@ -431,10 +431,12 @@ test("theme toggle switches light/dark and persists cookie", async (assert) => {
   const env = await createApp({ historyMessages: [] });
   const doc = env.doc;
   assert.strictEqual(doc.documentElement.getAttribute("data-theme"), "light", "default theme should be light");
-  assert.strictEqual(doc.themeButtons[0].textContent, "Dark", "light theme button should offer dark");
+  assert.strictEqual(doc.themeButtons[0].textContent, "\uf186", "light theme button should show moon icon");
+  assert.strictEqual(doc.themeButtons[0].getAttribute("aria-label"), "Switch to dark theme", "light theme button should offer dark");
   doc.themeButtons[0].dispatchEvent("click", {});
   assert.strictEqual(doc.documentElement.getAttribute("data-theme"), "dark", "first click should switch to dark");
-  assert.strictEqual(doc.themeButtons[0].textContent, "Light", "dark theme button should offer light");
+  assert.strictEqual(doc.themeButtons[0].textContent, "\uf185", "dark theme button should show sun icon");
+  assert.strictEqual(doc.themeButtons[0].getAttribute("aria-label"), "Switch to light theme", "dark theme button should offer light");
   assert(doc.cookie.indexOf("atrium_theme=dark") >= 0, "dark theme should persist in cookie");
   doc.themeButtons[0].dispatchEvent("click", {});
   assert.strictEqual(doc.documentElement.getAttribute("data-theme"), "light", "second click should switch back to light");

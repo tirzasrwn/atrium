@@ -129,8 +129,9 @@
       var buttons = document.querySelectorAll("[data-theme-toggle]");
       for (var i = 0; i < buttons.length; i++) {
         var next = currentTheme === "dark" ? "light" : "dark";
-        buttons[i].textContent = next === "dark" ? "Dark" : "Light";
+        buttons[i].textContent = next === "dark" ? "\uf186" : "\uf185";
         buttons[i].setAttribute("aria-label", "Switch to " + next + " theme");
+        buttons[i].setAttribute("title", "Switch to " + next + " theme");
       }
     }
     if (persist && typeof document.cookie === "string") {
@@ -432,10 +433,13 @@
     appendBodyWithMentions(body, m.body || "");
     wrap.appendChild(body);
     var actions = el("div", "msg-actions");
-    var replyBtn = el("button", "reply-btn", "Reply");
+    var replyBtn = el("button", "reply-btn");
     replyBtn.type = "button";
     replyBtn.title = "Reply to this message";
     replyBtn.setAttribute("aria-label", "Reply to " + (m.from || "message"));
+    var replyIcon = el("span", "icon", "\uf112");
+    replyIcon.setAttribute("aria-hidden", "true");
+    replyBtn.appendChild(replyIcon);
     replyBtn.addEventListener("click", function () { setReplyTo(m); });
     actions.appendChild(replyBtn);
     var receipt = readReceipt(m);
@@ -503,15 +507,23 @@
     if (m.kind === "agent" && state.member && state.member.kind === "human") {
       var actions = el("div", "member-actions");
       if (!m.owner) {
-        var claim = el("button", "claim-btn ghost", "Claim");
+        var claim = el("button", "claim-btn ghost icon-btn");
         claim.type = "button";
         claim.setAttribute("aria-label", "Claim " + m.name + " as your agent");
+        claim.setAttribute("title", "Claim");
+        var claimIcon = el("span", "icon", "\uf0c1");
+        claimIcon.setAttribute("aria-hidden", "true");
+        claim.appendChild(claimIcon);
         claim.addEventListener("click", function () { claimMember(m, claim); });
         actions.appendChild(claim);
       }
-      var kick = el("button", "kick-btn ghost", "Kick");
+      var kick = el("button", "kick-btn ghost icon-btn");
       kick.type = "button";
       kick.setAttribute("aria-label", "Kick " + m.name + " from the room");
+      kick.setAttribute("title", "Kick");
+      var kickIcon = el("span", "icon", "\uf05c");
+      kickIcon.setAttribute("aria-hidden", "true");
+      kick.appendChild(kickIcon);
       kick.addEventListener("click", function () { kickMember(m); });
       actions.appendChild(kick);
       li.appendChild(actions);
@@ -1176,10 +1188,12 @@
     var closePanel = function () {
       document.body.classList.remove("members-open");
       toggle.setAttribute("aria-expanded", "false");
+      toggle.setAttribute("aria-label", "Show members");
     };
     toggle.addEventListener("click", function () {
       var open = document.body.classList.toggle("members-open");
       toggle.setAttribute("aria-expanded", open ? "true" : "false");
+      toggle.setAttribute("aria-label", open ? "Hide members" : "Show members");
       if (open) $("members-close").focus();
     });
     $("members-close").addEventListener("click", function () {

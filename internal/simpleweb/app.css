@@ -1,3 +1,11 @@
+@font-face {
+  font-family: "FiraCode Nerd Font";
+  src: url("/app-font.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root,
 :root[data-theme="light"] {
   color-scheme: light;
@@ -97,6 +105,20 @@ body {
   clip: rect(0, 0, 0, 0);
   white-space: nowrap;
   border: 0;
+}
+
+.icon {
+  font-family: "FiraCode Nerd Font", monospace;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1rem;
+}
+
+.icon-btn {
+  min-width: 36px;
+  padding: 6px 8px;
 }
 
 button {
@@ -331,8 +353,8 @@ input[type="text"]::placeholder { color: var(--muted); opacity: 1; }
 
 #send-btn {
   flex: none;
-  min-width: 76px;
-  padding: 11px 16px;
+  min-width: 46px;
+  padding: 11px 14px;
   border-radius: 8px;
 }
 
@@ -425,9 +447,11 @@ input[type="text"]::placeholder { color: var(--muted); opacity: 1; }
   color: var(--muted);
   padding: 2px 6px;
   min-height: 26px;
+  min-width: 30px;
   font-size: 0.68rem;
   border-radius: 6px;
 }
+.reply-btn .icon { font-size: 0.92rem; }
 .reply-btn:hover { color: var(--text); background: var(--hover); filter: none; }
 .read-by { font-size: 0.66rem; color: var(--muted); margin-left: 6px; }
 
@@ -559,7 +583,7 @@ input[type="text"]::placeholder { color: var(--muted); opacity: 1; }
 
 .member-owner { display: block; font-size: 0.68rem; color: var(--muted); margin-top: 1px; }
 .member-actions { display: flex; align-items: center; gap: 4px; flex: 0 0 100%; padding-left: 38px; }
-.member-actions button { font-size: 0.68rem; padding: 4px 8px; min-height: 28px; border-radius: 6px; }
+.member-actions button { font-size: 0.68rem; padding: 4px 8px; min-width: 32px; min-height: 28px; border-radius: 6px; }
 .kick-btn:hover { color: var(--text); border-color: var(--danger); }
 .claim-btn:hover { color: var(--text); border-color: var(--accent); }
 

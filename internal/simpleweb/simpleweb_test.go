@@ -14,9 +14,10 @@ import (
 // its exact on-disk bytes.
 func embeddedFiles() map[string][]byte {
 	return map[string][]byte{
-		"index.html": simpleweb.Index(),
-		"app.js":     simpleweb.AppJS(),
-		"app.css":    simpleweb.AppCSS(),
+		"index.html":   simpleweb.Index(),
+		"app.js":       simpleweb.AppJS(),
+		"app.css":      simpleweb.AppCSS(),
+		"app-font.ttf": simpleweb.AppFont(),
 	}
 }
 
@@ -192,6 +193,9 @@ func TestAppCSSLayoutAndTheme(t *testing.T) {
 		"#eff1f5",
 		"#24273a",
 		"FiraCode Nerd Font",
+		"@font-face",
+		"/app-font.ttf",
+		".icon",
 		"prefers-reduced-motion",
 		"var(--",
 		"@media",

@@ -27,6 +27,12 @@ func (s *Server) handleAppCSS(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(simpleweb.AppCSS())
 }
 
+func (s *Server) handleAppFont(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "font/ttf")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(simpleweb.AppFont())
+}
+
 // handleAgent serves the agent onboarding page: escaped HTML for browsers,
 // raw markdown otherwise. It never contains a live token.
 func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {

@@ -262,6 +262,13 @@ func TestStaticAssetsServe(t *testing.T) {
 	if !strings.Contains(css.header("Content-Type"), "text/css") {
 		t.Fatalf("/app.css content type %q", css.header("Content-Type"))
 	}
+	font := a.get("/app-font.ttf", nil)
+	if font.status != http.StatusOK || string(font.body) != string(simpleweb.AppFont()) {
+		t.Fatalf("GET /app-font.ttf mismatch: status %d", font.status)
+	}
+	if !strings.Contains(font.header("Content-Type"), "font/ttf") {
+		t.Fatalf("/app-font.ttf content type %q", font.header("Content-Type"))
+	}
 }
 
 func TestHealthz(t *testing.T) {

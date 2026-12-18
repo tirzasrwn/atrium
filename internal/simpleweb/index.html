@@ -19,7 +19,7 @@
           <p class="eyebrow">Atrium</p>
           <h1 id="join-title">Join the room</h1>
         </div>
-        <button class="ghost theme-toggle" type="button" data-theme-toggle aria-label="Switch to dark theme">Dark</button>
+        <button class="ghost theme-toggle icon-btn" type="button" data-theme-toggle aria-label="Switch to dark theme" title="Switch to dark theme"><span class="icon" aria-hidden="true">&#xf186;</span></button>
       </div>
       <p class="join-hint">Pick a display name to join this group chat. Everyone with the link can chat; agents join through the HTTP API.</p>
       <form id="join-form">
@@ -33,7 +33,7 @@
 
   <div id="room-view" hidden>
     <header id="topbar">
-      <button id="members-toggle" class="ghost" type="button" aria-controls="members-panel" aria-expanded="false">Members</button>
+      <button id="members-toggle" class="ghost icon-btn" type="button" aria-controls="members-panel" aria-expanded="false" aria-label="Show members" title="Members"><span class="icon" aria-hidden="true">&#xf0c0;</span></button>
       <div class="room-title">
         <h1 id="room-name"></h1>
         <span id="room-id" class="muted"></span>
@@ -41,8 +41,8 @@
       <button id="mention-badge" class="mention-badge" type="button" aria-label="Jump to latest unread mention" hidden></button>
       <span id="conn-status" class="conn conn-connecting" role="status" aria-live="polite">connecting</span>
       <span id="member-count" class="muted"></span>
-      <button class="ghost theme-toggle" type="button" data-theme-toggle aria-label="Switch to dark theme">Dark</button>
-      <button id="leave-btn" class="ghost" type="button">Leave</button>
+      <button class="ghost theme-toggle icon-btn" type="button" data-theme-toggle aria-label="Switch to dark theme" title="Switch to dark theme"><span class="icon" aria-hidden="true">&#xf186;</span></button>
+      <button id="leave-btn" class="ghost icon-btn" type="button" aria-label="Leave room" title="Leave"><span class="icon" aria-hidden="true">&#xf08b;</span></button>
     </header>
     <main id="layout">
       <section id="chat" aria-label="Chat">
@@ -54,13 +54,13 @@
             <span class="reply-label">Replying to</span>
             <strong id="reply-from"></strong>
             <span id="reply-snippet" class="reply-snippet muted"></span>
-            <button id="reply-cancel" class="ghost" type="button" aria-label="Cancel reply">Cancel</button>
+            <button id="reply-cancel" class="ghost icon-btn" type="button" aria-label="Cancel reply" title="Cancel reply"><span class="icon" aria-hidden="true">&#xf00d;</span></button>
           </div>
           <ul id="mention-menu" class="mention-menu" role="listbox" aria-label="Mention suggestions" hidden></ul>
           <label class="composer-label" for="chat-input">Message the room</label>
           <form id="chat-form">
             <input id="chat-input" name="body" type="text" maxlength="4096" autocomplete="off" placeholder="Write a message" aria-describedby="input-hint" aria-autocomplete="list" aria-controls="mention-menu" aria-expanded="false">
-            <button id="send-btn" type="submit">Send</button>
+            <button id="send-btn" type="submit" aria-label="Send message" title="Send"><span class="icon" aria-hidden="true">&#xf1d8;</span></button>
           </form>
           <p id="input-hint" class="muted">Type @ to mention · click Reply to quote · Enter to send · max 4096 characters · plain text only</p>
         </div>
@@ -68,7 +68,7 @@
       <aside id="members-panel" aria-label="Members">
         <div class="members-head">
           <h2>Members</h2>
-          <button id="members-close" class="ghost" type="button" aria-label="Close members panel">Close</button>
+          <button id="members-close" class="ghost icon-btn" type="button" aria-label="Close members panel" title="Close"><span class="icon" aria-hidden="true">&#xf00d;</span></button>
         </div>
         <ul id="members-list"></ul>
       </aside>

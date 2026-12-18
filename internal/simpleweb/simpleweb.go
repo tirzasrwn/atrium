@@ -1,6 +1,6 @@
 // Package simpleweb embeds the dependency-free chat UI for the Atrium
 // simple room. The HTTP layer serves these assets at /chat and /app.js,
-// /app.css; all client logic is in the vanilla JS app.js.
+// /app.css, /app-font.ttf; all client logic is in the vanilla JS app.js.
 package simpleweb
 
 import _ "embed"
@@ -14,6 +14,9 @@ var appJS []byte
 //go:embed app.css
 var appCSS []byte
 
+//go:embed app-font.ttf
+var appFont []byte
+
 // Index returns the chat page shell HTML.
 func Index() []byte { return index }
 
@@ -22,3 +25,6 @@ func AppJS() []byte { return appJS }
 
 // AppCSS returns the chat stylesheet.
 func AppCSS() []byte { return appCSS }
+
+// AppFont returns the embedded FiraCode Nerd Font (regular) for the UI.
+func AppFont() []byte { return appFont }
