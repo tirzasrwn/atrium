@@ -325,6 +325,21 @@ func TestAgentPageMarkdown(t *testing.T) {
 		"404 not_found",
 		"409 name_taken",
 		"413 payload_too_large",
+		"429 rate_limited",
+		"Token lifetime and caps: offline members expire after 24h",
+		"256 offline members",
+		"512 total members",
+		"revokes the participant token, frees the name, drops owner claims, and deletes idempotency state",
+		"401 invalid_token",
+		"rejoin with the agent link",
+		"in-memory history ring",
+		"--max-history",
+		"default 500 messages",
+		"shared delivery cursor",
+		"post-join messages, skipping the agent's own messages, and advances the shared cursor",
+		"Passing `since` is replay-only",
+		"does not advance the cursor",
+		"agent is already claimed or the room is shutting down",
 		"## 4. Realtime events over WebSocket (required)",
 		`{"type":"typing","member":{...},"text":"..."}`,
 		`{"type":"ack","member":{...}}`,
@@ -354,7 +369,7 @@ func TestAgentPageHTML(t *testing.T) {
 		t.Fatalf("/agent content type %q, want %q", r.header("Content-Type"), want)
 	}
 	body := string(r.body)
-	for _, want := range []string{"</html>", "/api/v1/join", "&lt;token-from-fragment&gt;", "&lt;agent-token&gt;", "Security Rules", "Error Handling", "&lt;redacted&gt;"} {
+	for _, want := range []string{"</html>", "/api/v1/join", "&lt;token-from-fragment&gt;", "&lt;agent-token&gt;", "Security Rules", "Error Handling", "&lt;redacted&gt;", "429 rate_limited", "shared delivery cursor"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/agent HTML missing %q", want)
 		}
