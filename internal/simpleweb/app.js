@@ -42,7 +42,6 @@
     mermaidSeq: 0,
     modalSource: null,
     modalTrigger: null,
-    modalZoom: 1,
     replyTo: null,
     mentionItems: [],
     mentionIndex: 0,
@@ -320,38 +319,50 @@
     light: {
       darkMode: false,
       background: "#eff1f5",
-      primaryColor: "#e6e9ef",
+      mainBkg: "#ccd0da",
+      primaryColor: "#ccd0da",
       primaryTextColor: "#4c4f69",
-      primaryBorderColor: "#7c7f93",
-      lineColor: "#5c5f77",
-      secondaryColor: "#dce0e8",
-      tertiaryColor: "#eff1f5",
+      primaryBorderColor: "#7287fd",
+      secondaryColor: "#e6e9ef",
+      tertiaryColor: "#bcc0cc",
+      lineColor: "#8c8fa1",
       textColor: "#4c4f69",
-      mainBkg: "#e6e9ef",
-      nodeBorder: "#7c7f93",
-      clusterBkg: "#dce0e8",
-      clusterBorder: "#7c7f93",
+      nodeBorder: "#7287fd",
+      clusterBkg: "#e6e9ef",
+      clusterBorder: "#acb0be",
       edgeLabelBackground: "#eff1f5",
-      titleColor: "#4c4f69",
+      noteBkgColor: "#df8e1d",
+      noteTextColor: "#4c4f69",
+      actorBkg: "#ccd0da",
+      actorBorder: "#7287fd",
+      signalColor: "#4c4f69",
+      labelBoxBkgColor: "#ccd0da",
+      labelTextColor: "#4c4f69",
       fontFamily: '"FiraCode Nerd Font", monospace',
       fontSize: "14px"
     },
     dark: {
       darkMode: true,
       background: "#24273a",
-      primaryColor: "#1e2030",
+      mainBkg: "#363a4f",
+      primaryColor: "#363a4f",
       primaryTextColor: "#cad3f5",
-      primaryBorderColor: "#8087a2",
-      lineColor: "#a5adcb",
-      secondaryColor: "#363a4f",
-      tertiaryColor: "#24273a",
+      primaryBorderColor: "#b7bdf8",
+      secondaryColor: "#1e2030",
+      tertiaryColor: "#494d64",
+      lineColor: "#8087a2",
       textColor: "#cad3f5",
-      mainBkg: "#1e2030",
-      nodeBorder: "#8087a2",
-      clusterBkg: "#363a4f",
-      clusterBorder: "#8087a2",
+      nodeBorder: "#b7bdf8",
+      clusterBkg: "#1e2030",
+      clusterBorder: "#5b6078",
       edgeLabelBackground: "#24273a",
-      titleColor: "#cad3f5",
+      noteBkgColor: "#eed49f",
+      noteTextColor: "#24273a",
+      actorBkg: "#363a4f",
+      actorBorder: "#b7bdf8",
+      signalColor: "#cad3f5",
+      labelBoxBkgColor: "#363a4f",
+      labelTextColor: "#cad3f5",
       fontFamily: '"FiraCode Nerd Font", monospace',
       fontSize: "14px"
     }
@@ -469,27 +480,46 @@
     container.appendChild(note);
   };
 
-  var applyModalZoom = function () {
+  var ZOOM_MIN = 1;
+  var ZOOM_MAX = 3;
+  var ZOOM_STEP = 0.25;
+  var zoomState = { zoom: 1, x: 0, y: 0, drag: null };
+
+  var paintZoom = function () {
     var zoom = $("diagram-zoom");
-    if (zoom && zoom.style) zoom.style.transform = "scale(" + state.modalZoom + ")";
+    if (!zoom || !zoom.style) return;
+    zoom.style.transform = "translate(" + zoomState.x + "px, " + zoomState.y + "px) scale(" + zoomState.zoom + ")";
   };
 
-  var setModalZoom = function (value) {
-    state.modalZoom = Math.max(0.5, Math.min(3, Math.round(value * 100) / 100));
-    applyModalZoom();
+  var setZoom = function (value, keepPan) {
+    zoomState.zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, value));
+    if (!keepPan) {
+      zoomState.x = 0;
+      zoomState.y = 0;
+    }
+    paintZoom();
+  };
+
+  var stepZoom = function (steps) {
+    setZoom(zoomState.zoom + steps * ZOOM_STEP, true);
+  };
+
+  var panZoom = function (dx, dy) {
+    zoomState.x += dx;
+    zoomState.y += dy;
+    paintZoom();
+  };
+
+  var zoomOpen = function () {
+    var overlay = $("diagram-modal");
+    return !!(overlay && !overlay.hidden);
   };
 
   var restoreModalFocus = function () {
     var trigger = state.modalTrigger;
     state.modalTrigger = null;
     state.modalSource = null;
-    if (trigger && typeof trigger.focus === "function") {
-      trigger.focus();
-      setTimeout(function () {
-        var dialog = $("diagram-modal");
-        if (dialog && dialog.getAttribute && dialog.getAttribute("open") === null) trigger.focus();
-      }, 0);
-    }
+    if (trigger && typeof trigger.focus === "function") trigger.focus();
   };
 
   var renderModalDiagram = function () {
@@ -497,7 +527,6 @@
     if (!canvas) return;
     var source = state.modalSource;
     if (!source) return;
-    applyModalZoom();
     var key = currentTheme + "\n" + source;
     var showSvg = function (svg) {
       try { insertSvg(canvas, svg); } catch (err) { showMermaidFallback(canvas, source, err); }
@@ -514,51 +543,79 @@
   };
 
   var openDiagramModal = function (source, trigger) {
-    var dialog = $("diagram-modal");
-    if (!dialog) return;
+    var overlay = $("diagram-modal");
+    if (!overlay) return;
     state.modalSource = source;
     state.modalTrigger = trigger || null;
-    state.modalZoom = 1;
-    var sourcePre = $("diagram-modal-source");
-    sourcePre.textContent = source;
-    sourcePre.hidden = true;
-    var sourceBtn = $("diagram-source-toggle");
-    sourceBtn.setAttribute("aria-expanded", "false");
-    sourceBtn.setAttribute("aria-label", "Show diagram source");
+    zoomState.zoom = 1;
+    zoomState.x = 0;
+    zoomState.y = 0;
+    zoomState.drag = null;
+    overlay.classList.remove("dragging");
+    overlay.hidden = false;
     renderModalDiagram();
-    if (trigger && typeof trigger.focus === "function") trigger.focus();
-    if (typeof dialog.showModal === "function") {
-      try { dialog.showModal(); } catch (err) { void err; dialog.setAttribute("open", ""); }
-    } else dialog.setAttribute("open", "");
-    var closeBtn = $("diagram-close");
-    if (closeBtn && typeof closeBtn.focus === "function") closeBtn.focus();
+    paintZoom();
+    if (typeof overlay.focus === "function") overlay.focus();
   };
 
   var closeDiagramModal = function () {
-    var dialog = $("diagram-modal");
-    if (!dialog) return;
-    if (typeof dialog.close === "function") {
-      try { dialog.close(); return; } catch (err) { void err; }
-    }
-    if (dialog.removeAttribute) dialog.removeAttribute("open");
+    var overlay = $("diagram-modal");
+    if (!overlay) return;
+    overlay.hidden = true;
+    overlay.classList.remove("dragging");
+    zoomState.drag = null;
     restoreModalFocus();
   };
 
   var wireDiagramModal = function () {
-    var dialog = $("diagram-modal");
-    if (!dialog) return;
-    $("diagram-close").addEventListener("click", closeDiagramModal);
-    dialog.addEventListener("close", restoreModalFocus);
-    $("diagram-zoom-in").addEventListener("click", function () { setModalZoom(state.modalZoom + 0.25); });
-    $("diagram-zoom-out").addEventListener("click", function () { setModalZoom(state.modalZoom - 0.25); });
-    $("diagram-zoom-reset").addEventListener("click", function () { setModalZoom(1); });
-    $("diagram-source-toggle").addEventListener("click", function () {
-      var sourcePre = $("diagram-modal-source");
-      sourcePre.hidden = !sourcePre.hidden;
-      var expanded = !sourcePre.hidden;
-      var btn = $("diagram-source-toggle");
-      btn.setAttribute("aria-expanded", expanded ? "true" : "false");
-      btn.setAttribute("aria-label", expanded ? "Hide diagram source" : "Show diagram source");
+    var overlay = $("diagram-modal");
+    if (!overlay) return;
+    overlay.addEventListener("click", function (ev) {
+      if (ev.target === overlay) closeDiagramModal();
+    });
+    overlay.addEventListener("wheel", function (ev) {
+      if (ev.preventDefault) ev.preventDefault();
+      stepZoom(ev.deltaY < 0 ? 1 : -1);
+    }, { passive: false });
+    overlay.addEventListener("pointerdown", function (ev) {
+      if (ev.target === overlay || ev.button !== 0) return;
+      zoomState.drag = { x: ev.clientX, y: ev.clientY, left: zoomState.x, top: zoomState.y };
+      overlay.classList.add("dragging");
+      if (ev.preventDefault) ev.preventDefault();
+    });
+    window.addEventListener("pointermove", function (ev) {
+      var drag = zoomState.drag;
+      if (!drag) return;
+      zoomState.x = drag.left + ev.clientX - drag.x;
+      zoomState.y = drag.top + ev.clientY - drag.y;
+      paintZoom();
+    });
+    var endDrag = function () {
+      zoomState.drag = null;
+      overlay.classList.remove("dragging");
+    };
+    window.addEventListener("pointerup", endDrag);
+    window.addEventListener("pointercancel", endDrag);
+    document.addEventListener("keydown", function (ev) {
+      if (!zoomOpen()) return;
+      if (ev.key === "Escape") {
+        if (ev.preventDefault) ev.preventDefault();
+        closeDiagramModal();
+        return;
+      }
+      var handled = true;
+      switch (ev.key) {
+        case "+": case "=": stepZoom(1); break;
+        case "-": case "_": stepZoom(-1); break;
+        case "0": setZoom(1, true); break;
+        case "a": setZoom(1, false); break;
+        case "h": panZoom(-40, 0); break;
+        case "l": panZoom(40, 0); break;
+        case "k": panZoom(0, -40); break;
+        case "j": panZoom(0, 40); break;
+        default: handled = false;
+      }
+      if (handled && ev.preventDefault) ev.preventDefault();
     });
   };
 
@@ -621,7 +678,7 @@
     }
     if (!hasMermaid) {
       appendBodyWithMentions(container, body);
-      return;
+      return false;
     }
     for (var j = 0; j < segments.length; j++) {
       var seg = segments[j];
@@ -634,6 +691,7 @@
       appendBodyWithMentions(textDiv, seg.text);
       container.appendChild(textDiv);
     }
+    return true;
   };
 
   var bodyMentions = function (body, name) {
@@ -761,7 +819,10 @@
       wrap.appendChild(quote);
     }
     var body = el("div", "msg-body");
-    renderMessageBody(body, m.body || "");
+    if (renderMessageBody(body, m.body || "")) {
+      wrap.classList.add("msg-mermaid");
+      body.classList.add("has-mermaid");
+    }
     wrap.appendChild(body);
     var actions = el("div", "msg-actions");
     var replyBtn = el("button", "reply-btn");
@@ -984,7 +1045,6 @@
     state.mermaidSeq = 0;
     state.modalSource = null;
     state.modalTrigger = null;
-    state.modalZoom = 1;
     state.lastMentionId = null;
     clearReplyTo();
     hideMentionMenu();

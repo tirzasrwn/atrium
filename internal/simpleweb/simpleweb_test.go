@@ -70,8 +70,7 @@ func TestIndexHTMLShell(t *testing.T) {
 		"data-theme-toggle",
 		"role=\"status\"",
 		"id=\"diagram-modal\"",
-		"id=\"diagram-zoom-in\"",
-		"id=\"diagram-source-toggle\"",
+		"id=\"diagram-zoom\"",
 		"Type @ to mention · click Reply to quote · Enter to send · max 16384 bytes · plain text only",
 		"maxlength=\"16384\"",
 	} {
@@ -223,7 +222,7 @@ func TestAppCSSLayoutAndTheme(t *testing.T) {
 		".read-by",
 		".mermaid-block",
 		".mermaid-fallback",
-		".diagram-modal",
+		".diagram-overlay",
 		".diagram-zoom",
 		":focus-visible",
 	} {

@@ -76,24 +76,9 @@
   </div>
 </div>
 
-<dialog id="diagram-modal" class="diagram-modal" aria-label="Mermaid diagram">
-  <div class="diagram-modal-card">
-    <div class="diagram-toolbar">
-      <span class="diagram-title">Diagram</span>
-      <div class="diagram-controls">
-        <button id="diagram-zoom-out" class="ghost icon-btn" type="button" aria-label="Zoom out" title="Zoom out"><span class="icon" aria-hidden="true">&#xf010;</span></button>
-        <button id="diagram-zoom-reset" class="ghost icon-btn" type="button" aria-label="Reset zoom" title="Reset zoom"><span class="icon" aria-hidden="true">&#xf2f1;</span></button>
-        <button id="diagram-zoom-in" class="ghost icon-btn" type="button" aria-label="Zoom in" title="Zoom in"><span class="icon" aria-hidden="true">&#xf067;</span></button>
-        <button id="diagram-source-toggle" class="ghost icon-btn" type="button" aria-label="Show diagram source" aria-expanded="false" title="Source"><span class="icon" aria-hidden="true">&#xf121;</span></button>
-        <button id="diagram-close" class="ghost icon-btn" type="button" aria-label="Close diagram" title="Close"><span class="icon" aria-hidden="true">&#xf00d;</span></button>
-      </div>
-    </div>
-    <div id="diagram-canvas" class="diagram-canvas">
-      <div id="diagram-zoom" class="diagram-zoom"></div>
-    </div>
-    <pre id="diagram-modal-source" class="diagram-source" hidden></pre>
-  </div>
-</dialog>
+<div id="diagram-modal" class="diagram-overlay" hidden role="dialog" aria-modal="true" aria-label="Mermaid diagram" tabindex="-1">
+  <div id="diagram-zoom" class="diagram-zoom"></div>
+</div>
 
 </body>
 </html>
