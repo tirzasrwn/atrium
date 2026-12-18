@@ -35,6 +35,7 @@
     historyRequested: false,
     historyInFlight: false,
     historyPending: false,
+    historyError: false,
     replyTo: null,
     mentionItems: [],
     mentionIndex: 0,
@@ -91,6 +92,60 @@
   var newClientID = function () {
     if (window.crypto && typeof crypto.randomUUID === "function") return crypto.randomUUID();
     return "c-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+  };
+
+  // --- Theme ---------------------------------------------------------------
+
+  var THEME_COOKIE = "atrium_theme";
+  var currentTheme = "light";
+
+  var readThemeCookie = function () {
+    if (typeof document.cookie !== "string") return "";
+    var parts = document.cookie.split(";");
+    for (var i = 0; i < parts.length; i++) {
+      var pair = parts[i].trim().split("=");
+      if (pair[0] === THEME_COOKIE && (pair[1] === "light" || pair[1] === "dark")) return pair[1];
+    }
+    return "";
+  };
+
+  var systemTheme = function () {
+    if (typeof window.matchMedia === "function") {
+      try {
+        return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      } catch (err) {
+        void err;
+      }
+    }
+    return "light";
+  };
+
+  var applyTheme = function (theme, persist) {
+    currentTheme = theme === "dark" ? "dark" : "light";
+    var root = document.documentElement;
+    if (root && root.setAttribute) root.setAttribute("data-theme", currentTheme);
+    if (typeof document.querySelectorAll === "function") {
+      var buttons = document.querySelectorAll("[data-theme-toggle]");
+      for (var i = 0; i < buttons.length; i++) {
+        var next = currentTheme === "dark" ? "light" : "dark";
+        buttons[i].textContent = next === "dark" ? "Dark" : "Light";
+        buttons[i].setAttribute("aria-label", "Switch to " + next + " theme");
+      }
+    }
+    if (persist && typeof document.cookie === "string") {
+      document.cookie = THEME_COOKIE + "=" + currentTheme + "; Path=/; Max-Age=31536000; SameSite=Lax";
+    }
+  };
+
+  var wireTheme = function () {
+    applyTheme(readThemeCookie() || systemTheme(), false);
+    if (typeof document.querySelectorAll !== "function") return;
+    var buttons = document.querySelectorAll("[data-theme-toggle]");
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].addEventListener("click", function () {
+        applyTheme(currentTheme === "dark" ? "light" : "dark", true);
+      });
+    }
   };
 
   // --- State mutation ------------------------------------------------------
@@ -185,16 +240,9 @@
     return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   };
 
-  var avatarColor = function (seed) {
-    var hash = 0;
-    var s = String(seed || "?");
-    for (var i = 0; i < s.length; i++) hash = (hash * 31 + s.charCodeAt(i)) % 360;
-    return "hsl(" + hash + ",62%,52%)";
-  };
-
-  var avatar = function (seed, label) {
-    var node = el("span", "avatar", label);
-    node.style.backgroundColor = avatarColor(seed);
+  var avatar = function (seed, label, kind) {
+    void seed;
+    var node = el("span", "avatar" + (kind === "agent" ? " avatar-agent" : ""), label);
     return node;
   };
 
@@ -317,10 +365,12 @@
   var jumpToMessage = function (id) {
     if (!id) return;
     var nodes = $("feed").querySelectorAll(".msg");
+    var reduce = typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     for (var i = 0; i < nodes.length; i++) {
       if (nodes[i].getAttribute("data-mid") === id) {
         var node = nodes[i];
-        node.scrollIntoView({ block: "center", behavior: "smooth" });
+        node.scrollIntoView({ block: "center", behavior: reduce ? "auto" : "smooth" });
         node.classList.add("msg-flash");
         setTimeout(function () { node.classList.remove("msg-flash"); }, 1200);
         return;
@@ -349,7 +399,7 @@
     wrap.setAttribute("data-mid", m.id || "");
     if (groupStart) {
       var head = el("div", "msg-head");
-      head.appendChild(avatar(m.from_id || m.from, (m.from || "?").slice(0, 1).toUpperCase()));
+      head.appendChild(avatar(m.from_id || m.from, (m.from || "?").slice(0, 1).toUpperCase(), m.from_kind));
       head.appendChild(el("span", "msg-from", m.from || "(unknown)"));
       head.appendChild(kindBadge(m.from_kind));
       head.appendChild(el("span", "msg-at", timeLabel(m.created_at)));
@@ -359,7 +409,7 @@
       var quote = el("button", "reply-quote");
       quote.type = "button";
       quote.setAttribute("aria-label", "Jump to replied message from " + (m.reply_to.from || "unknown"));
-      quote.appendChild(el("span", "reply-quote-from", "↩ " + (m.reply_to.from || "(unknown)")));
+      quote.appendChild(el("span", "reply-quote-from", "Reply to " + (m.reply_to.from || "(unknown)")));
       quote.appendChild(el("span", "reply-quote-body", snippet(m.reply_to.body, 120)));
       quote.addEventListener("click", function () { jumpToMessage(m.reply_to.id); });
       wrap.appendChild(quote);
@@ -390,6 +440,14 @@
     var feed = $("feed");
     var atBottom = nearBottom(feed);
     feed.replaceChildren();
+    if (!state.items.length) {
+      var message = state.historyError
+        ? "Could not load room history. Check your connection and try again."
+        : (state.historyRequested ? "No messages yet. Say hello." : "Loading messages...");
+      var empty = el("p", "feed-empty", message);
+      empty.setAttribute("role", state.historyError ? "alert" : "status");
+      feed.appendChild(empty);
+    }
     var prev = null;
     for (var i = 0; i < state.items.length; i++) {
       var item = state.items[i];
@@ -411,16 +469,22 @@
 
   var memberRow = function (m) {
     var li = el("li", "member");
-    li.appendChild(avatar(m.id || m.name, (m.name || "?").slice(0, 1).toUpperCase()));
+    var av = avatar(m.id || m.name, (m.name || "?").slice(0, 1).toUpperCase(), m.kind);
+    av.classList.add("member-avatar");
+    li.appendChild(av);
     var meta = el("div", "member-meta");
     var row = el("div", "member-name-row");
     row.appendChild(el("span", "member-name", m.name + (m.id === meID() ? " (you)" : "")));
+    var presence = m.online === true ? "Online" : (m.online === false ? "Offline" : "Presence unknown");
+    var dot = el("span", "online " + (m.online === true ? "online-on" : m.online === false ? "online-off" : "online-unknown"));
+    dot.setAttribute("aria-label", presence);
+    dot.appendChild(el("span", "sr-only", presence));
+    row.appendChild(dot);
     row.appendChild(kindBadge(m.kind));
     meta.appendChild(row);
     if (m.kind === "agent" && m.owner && m.owner.name) {
       meta.appendChild(el("span", "member-owner", "owned by " + m.owner.name));
     }
-    meta.appendChild(el("span", "online " + (m.online === true ? "online-on" : m.online === false ? "online-off" : "online-unknown")));
     li.appendChild(meta);
     if (m.kind === "agent" && state.member && state.member.kind === "human") {
       var actions = el("div", "member-actions");
@@ -556,6 +620,7 @@
     state.historyRequested = false;
     state.historyInFlight = false;
     state.historyPending = false;
+    state.historyError = false;
     state.lastMentionId = null;
     clearReplyTo();
     hideMentionMenu();
@@ -743,9 +808,12 @@
         try {
           var data = await api(API.history);
           state.historyRequested = true;
+          state.historyError = false;
           mergeHistory((data && data.messages) || []);
         } catch (err) {
           void err; // keep whatever feed we already have
+          state.historyError = true;
+          renderFeed();
         }
       } while (state.historyPending);
     } finally {
@@ -821,6 +889,7 @@
     var readOnly = !state.member || state.member.kind === "agent";
     $("chat-form").hidden = readOnly;
     $("read-only-note").hidden = !readOnly;
+    if (!readOnly) $("chat-input").focus();
   };
 
   var startRoom = function () {
@@ -860,7 +929,7 @@
       try { token = decodeURIComponent(token); } catch (err) { void err; }
     }
     if (!token) {
-      errLine.textContent = "Missing room link token — reopen the invite link you were given.";
+      errLine.textContent = "Missing room link token. Reopen the invite link you were given.";
       return;
     }
     joinBtn.disabled = true;
@@ -878,10 +947,10 @@
           var first = String(suggestions[0]);
           var rest = suggestions.slice(1).map(String);
           nameInput.value = first;
-          errLine.textContent = "That name is taken — try " + first +
+          errLine.textContent = "That name is taken. Try " + first +
             (rest.length ? " (also: " + rest.join(", ") + ")" : "");
         } else {
-          errLine.textContent = "That name is taken in this room — pick another.";
+          errLine.textContent = "That name is taken in this room. Pick another.";
         }
       } else if (err.code === "invalid_link") {
         errLine.textContent = "This invite link is not valid for the room.";
@@ -912,6 +981,8 @@
     state.mentionIndex = 0;
     $("mention-menu").hidden = true;
     $("mention-menu").replaceChildren();
+    var input = $("chat-input");
+    if (input && input.setAttribute) input.setAttribute("aria-expanded", "false");
   };
 
   var selectMention = function (member) {
@@ -935,6 +1006,8 @@
       return;
     }
     menu.hidden = false;
+    var input = $("chat-input");
+    if (input && input.setAttribute) input.setAttribute("aria-expanded", "true");
     for (var i = 0; i < state.mentionItems.length; i++) {
       (function (member, idx) {
         var li = el("li", "mention-item" + (idx === state.mentionIndex ? " active" : ""));
@@ -991,7 +1064,7 @@
         ev.preventDefault();
         state.mentionIndex = (state.mentionIndex - 1 + state.mentionItems.length) % state.mentionItems.length;
         renderMentionMenu();
-      } else if (ev.key === "Enter" || ev.key === "Tab") {
+      } else if (ev.key === "Enter" || (ev.key === "Tab" && !ev.shiftKey)) {
         ev.preventDefault();
         selectMention(state.mentionItems[state.mentionIndex]);
       } else if (ev.key === "Escape") {
@@ -1081,8 +1154,18 @@
     toggle.addEventListener("click", function () {
       var open = document.body.classList.toggle("members-open");
       toggle.setAttribute("aria-expanded", open ? "true" : "false");
+      if (open) $("members-close").focus();
     });
-    $("members-close").addEventListener("click", closePanel);
+    $("members-close").addEventListener("click", function () {
+      closePanel();
+      toggle.focus();
+    });
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && document.body.classList.contains("members-open")) {
+        closePanel();
+        toggle.focus();
+      }
+    });
   };
 
   var sendMessage = async function () {
@@ -1111,6 +1194,7 @@
 
   // --- Boot ----------------------------------------------------------------
 
+  wireTheme();
   wireJoin();
   wireRoom();
   wireMentions();

@@ -11,59 +11,69 @@
 </head>
 <body>
 
-<div id="join-view" hidden>
-  <main class="join-card">
-    <h1>Atrium room</h1>
-    <p class="join-hint">Pick a display name to join this group chat. Everyone with the link can chat; agents join through the HTTP API.</p>
-    <form id="join-form">
-      <label for="name-input">Display name</label>
-      <input id="name-input" name="name" type="text" maxlength="32" autocomplete="off" required>
-      <button id="join-btn" type="submit">Join chat</button>
-    </form>
-    <p id="join-error" role="alert"></p>
-  </main>
-</div>
-
-<div id="room-view" hidden>
-  <header id="topbar">
-    <button id="members-toggle" class="ghost" type="button" aria-controls="members-panel" aria-expanded="false">Members</button>
-    <div class="room-title">
-      <h2 id="room-name"></h2>
-      <span id="room-id" class="muted"></span>
-    </div>
-    <button id="mention-badge" class="mention-badge" type="button" aria-label="Jump to latest unread mention" hidden></button>
-    <span id="conn-status" class="conn conn-connecting">connecting</span>
-    <span id="member-count" class="muted"></span>
-    <button id="leave-btn" class="ghost" type="button">Leave</button>
-  </header>
-  <main id="layout">
-    <section id="chat">
-      <div id="feed" aria-live="polite"></div>
-      <p id="read-only-note" hidden>Agents are observers in this page — send messages through the HTTP API instead.</p>
-      <p id="typing-indicator" class="typing-indicator muted" aria-live="polite" hidden></p>
-      <div id="composer" class="composer">
-        <div id="reply-bar" class="reply-bar" hidden>
-          <span class="reply-label">Replying to</span>
-          <strong id="reply-from"></strong>
-          <span id="reply-snippet" class="reply-snippet muted"></span>
-          <button id="reply-cancel" class="ghost" type="button" aria-label="Cancel reply">Cancel</button>
+<div id="app">
+  <div id="join-view" hidden>
+    <section class="join-card" aria-labelledby="join-title">
+      <div class="join-head">
+        <div>
+          <p class="eyebrow">Atrium</p>
+          <h1 id="join-title">Join the room</h1>
         </div>
-        <ul id="mention-menu" class="mention-menu" role="listbox" aria-label="Mention suggestions" hidden></ul>
-        <form id="chat-form">
-          <input id="chat-input" name="body" type="text" maxlength="4096" autocomplete="off" placeholder="Message the room" aria-label="Message the room" aria-describedby="input-hint">
-          <button id="send-btn" type="submit">Send</button>
-        </form>
-        <p id="input-hint" class="muted">Type @ to mention · click Reply to quote · Enter to send · max 4096 characters · plain text only</p>
+        <button class="ghost theme-toggle" type="button" data-theme-toggle aria-label="Switch to dark theme">Dark</button>
       </div>
+      <p class="join-hint">Pick a display name to join this group chat. Everyone with the link can chat; agents join through the HTTP API.</p>
+      <form id="join-form">
+        <label for="name-input">Display name</label>
+        <input id="name-input" name="name" type="text" maxlength="32" autocomplete="off" required>
+        <button id="join-btn" type="submit">Join chat</button>
+      </form>
+      <p id="join-error" role="alert"></p>
     </section>
-    <aside id="members-panel" aria-label="Members">
-      <div class="members-head">
-        <h3>Members</h3>
-        <button id="members-close" class="ghost" type="button" aria-label="Close members panel">Close</button>
+  </div>
+
+  <div id="room-view" hidden>
+    <header id="topbar">
+      <button id="members-toggle" class="ghost" type="button" aria-controls="members-panel" aria-expanded="false">Members</button>
+      <div class="room-title">
+        <h1 id="room-name"></h1>
+        <span id="room-id" class="muted"></span>
       </div>
-      <ul id="members-list"></ul>
-    </aside>
-  </main>
+      <button id="mention-badge" class="mention-badge" type="button" aria-label="Jump to latest unread mention" hidden></button>
+      <span id="conn-status" class="conn conn-connecting" role="status" aria-live="polite">connecting</span>
+      <span id="member-count" class="muted"></span>
+      <button class="ghost theme-toggle" type="button" data-theme-toggle aria-label="Switch to dark theme">Dark</button>
+      <button id="leave-btn" class="ghost" type="button">Leave</button>
+    </header>
+    <main id="layout">
+      <section id="chat" aria-label="Chat">
+        <div id="feed" aria-live="polite"></div>
+        <p id="read-only-note" hidden>Agents are observers in this page. Send messages through the HTTP API instead.</p>
+        <p id="typing-indicator" class="typing-indicator muted" aria-live="polite" hidden></p>
+        <div id="composer" class="composer">
+          <div id="reply-bar" class="reply-bar" hidden>
+            <span class="reply-label">Replying to</span>
+            <strong id="reply-from"></strong>
+            <span id="reply-snippet" class="reply-snippet muted"></span>
+            <button id="reply-cancel" class="ghost" type="button" aria-label="Cancel reply">Cancel</button>
+          </div>
+          <ul id="mention-menu" class="mention-menu" role="listbox" aria-label="Mention suggestions" hidden></ul>
+          <label class="composer-label" for="chat-input">Message the room</label>
+          <form id="chat-form">
+            <input id="chat-input" name="body" type="text" maxlength="4096" autocomplete="off" placeholder="Write a message" aria-describedby="input-hint" aria-autocomplete="list" aria-controls="mention-menu" aria-expanded="false">
+            <button id="send-btn" type="submit">Send</button>
+          </form>
+          <p id="input-hint" class="muted">Type @ to mention · click Reply to quote · Enter to send · max 4096 characters · plain text only</p>
+        </div>
+      </section>
+      <aside id="members-panel" aria-label="Members">
+        <div class="members-head">
+          <h2>Members</h2>
+          <button id="members-close" class="ghost" type="button" aria-label="Close members panel">Close</button>
+        </div>
+        <ul id="members-list"></ul>
+      </aside>
+    </main>
+  </div>
 </div>
 
 </body>

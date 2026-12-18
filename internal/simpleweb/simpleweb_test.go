@@ -65,6 +65,8 @@ func TestIndexHTMLShell(t *testing.T) {
 		"id=\"mention-menu\"",
 		"id=\"typing-indicator\"",
 		"id=\"mention-badge\"",
+		"data-theme-toggle",
+		"role=\"status\"",
 		"Type @ to mention · click Reply to quote · Enter to send · max 4096 characters · plain text only",
 		"maxlength=\"4096\"",
 	} {
@@ -120,6 +122,10 @@ func TestAppJSRequiredStrings(t *testing.T) {
 		"appendBodyWithMentions",
 		"data-mid",
 		"msg-flash",
+		"atrium_theme",
+		"data-theme-toggle",
+		"prefers-reduced-motion",
+		"historyError",
 	} {
 		if !strings.Contains(js, sub) {
 			t.Errorf("app.js: missing %q", sub)
@@ -180,6 +186,11 @@ func TestAppCSSLayoutAndTheme(t *testing.T) {
 	css := string(simpleweb.AppCSS())
 	for _, sub := range []string{
 		"prefers-color-scheme",
+		"data-theme=\"dark\"",
+		"#eff1f5",
+		"#24273a",
+		"FiraCode Nerd Font",
+		"prefers-reduced-motion",
 		"var(--",
 		"@media",
 		".msg",
