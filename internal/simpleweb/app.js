@@ -57,7 +57,8 @@
     es: null,
     reconnectDelay: 750,
     reconnectTimer: null,
-    leaving: false
+    leaving: false,
+    inviteToken: ""
   };
 
   var $ = function (id) { return document.getElementById(id); };
@@ -1298,9 +1299,12 @@
     }
     // The link token lives in the URL fragment; it is sent only in the join
     // request body and never stored or logged by this UI.
-    var token = location.hash.length > 1 ? location.hash.slice(1) : "";
-    if (token) {
+    var token = "";
+    if (location.hash.length > 1) {
+      token = location.hash.slice(1);
       try { token = decodeURIComponent(token); } catch (err) { void err; }
+    } else if (state.inviteToken) {
+      token = state.inviteToken;
     }
     if (!token) {
       errLine.textContent = "Missing room link token. Reopen the invite link you were given.";
@@ -1309,6 +1313,7 @@
     joinBtn.disabled = true;
     try {
       var data = await api(API.join, jsonInit({ kind: "human", name: name, token: token }));
+      state.inviteToken = token;
       // Fragment is cleared exactly once, after a successful join.
       history.replaceState(null, "", location.pathname + location.search);
       state.leaving = false;

@@ -109,6 +109,7 @@ func TestAppJSRequiredStrings(t *testing.T) {
 		`ev.type === "member"`,
 		`ev.type === "owner"`,
 		"departed",
+		"inviteToken",
 		"X-CSRF-Token",
 		"csrf_token",
 		"WebSocket",

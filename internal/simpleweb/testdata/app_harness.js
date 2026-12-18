@@ -180,8 +180,10 @@ async function createApp(options) {
     return [];
   };
 
+  const locationObj = { protocol: "http:", host: "example.test", hash: "", pathname: "/chat", search: "" };
   const env = {
     doc,
+    location: locationObj,
     fetchCalls: [],
     historyCalls: [],
     historyPlan: [],
@@ -202,6 +204,9 @@ async function createApp(options) {
   function fakeFetch(path, fetchOptions) {
     env.fetchCalls.push({ path, options: fetchOptions });
     if (path === "/api/v1/auth/session") {
+      return Promise.resolve(fakeResponse(sessionData));
+    }
+    if (path === "/api/v1/join") {
       return Promise.resolve(fakeResponse(sessionData));
     }
     if (path === "/api/v1/participants") {
@@ -253,8 +258,8 @@ async function createApp(options) {
   const context = {
     document: doc,
     window: windowObj,
-    location: { protocol: "http:", host: "example.test", hash: "", pathname: "/chat", search: "" },
-    history: { replaceState() {} },
+    location: locationObj,
+    history: { replaceState(_state, _title, url) { locationObj.hash = ""; locationObj.pathname = String(url || locationObj.pathname); } },
     fetch: fakeFetch,
     WebSocket: FakeWebSocket,
     DOMParser: FakeDOMParser,
@@ -519,6 +524,27 @@ test("mermaid modal zoom/source/close and fallback work", async (assert) => {
   env.doc.getElementById("diagram-close").dispatchEvent("click", {});
   assert.strictEqual(dialog.getAttribute("open"), null, "modal closes");
   assert.strictEqual(env.doc.activeElement, trigger, "focus returns to diagram trigger");
+});
+
+test("rejoin after leave reuses the invite token without reopening the link", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  env.location.hash = "#invite-token";
+  const nameInput = env.doc.getElementById("name-input");
+  const form = env.doc.getElementById("join-form");
+  const submit = { preventDefault() {} };
+  nameInput.value = "Me";
+  form.dispatchEvent("submit", submit);
+  await flush(40);
+  assert(env.location.hash === "", "join clears the fragment");
+  env.doc.getElementById("leave-btn").dispatchEvent("click", {});
+  await flush(40);
+  assert(!env.doc.getElementById("join-view").hidden, "leave returns to join view");
+  nameInput.value = "Me";
+  form.dispatchEvent("submit", submit);
+  await flush(40);
+  const joins = env.fetchCalls.filter((c) => c.path === "/api/v1/join");
+  assert.strictEqual(joins.length, 2, "rejoin should submit join again");
+  assert(joins[1].options.body.includes("invite-token"), "rejoin should reuse the saved invite token");
 });
 
 test("feed shows loading and error states while history is pending or fails", async (assert) => {
