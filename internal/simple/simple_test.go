@@ -326,14 +326,14 @@ func TestPostValidation(t *testing.T) {
 	if _, err := s.PostMessage(h, "   ", ""); errCode(t, err) != model.CodeBadRequest {
 		t.Fatalf("empty body: %v", err)
 	}
-	if _, err := s.PostMessage(h, strings.Repeat("e", 4097), ""); errCode(t, err) != model.CodeBadRequest {
+	if _, err := s.PostMessage(h, strings.Repeat("e", 16385), ""); errCode(t, err) != model.CodeBadRequest {
 		t.Fatalf("oversize body bytes: %v", err)
 	}
-	if _, err := s.PostMessage(h, strings.Repeat("é", 2049), ""); errCode(t, err) != model.CodeBadRequest {
+	if _, err := s.PostMessage(h, strings.Repeat("é", 8193), ""); errCode(t, err) != model.CodeBadRequest {
 		t.Fatalf("multibyte oversize body: %v", err)
 	}
-	if _, err := s.PostMessage(h, strings.Repeat("é", 2048), ""); err != nil {
-		t.Fatalf("4096-byte multibyte body should pass: %v", err)
+	if _, err := s.PostMessage(h, strings.Repeat("é", 8192), ""); err != nil {
+		t.Fatalf("16384-byte multibyte body should pass: %v", err)
 	}
 	if _, err := s.PostMessage(h, "ok", strings.Repeat("c", 65)); errCode(t, err) != model.CodeBadRequest {
 		t.Fatalf("oversize client_id: %v", err)

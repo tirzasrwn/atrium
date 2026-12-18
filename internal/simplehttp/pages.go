@@ -33,6 +33,12 @@ func (s *Server) handleAppFont(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(simpleweb.AppFont())
 }
 
+func (s *Server) handleAppMermaid(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(simpleweb.AppMermaid())
+}
+
 // handleAgent serves the agent onboarding page: escaped HTML for browsers,
 // raw markdown otherwise. It never contains a live token.
 func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {

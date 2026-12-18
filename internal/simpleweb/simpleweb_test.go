@@ -14,10 +14,11 @@ import (
 // its exact on-disk bytes.
 func embeddedFiles() map[string][]byte {
 	return map[string][]byte{
-		"index.html":   simpleweb.Index(),
-		"app.js":       simpleweb.AppJS(),
-		"app.css":      simpleweb.AppCSS(),
-		"app-font.ttf": simpleweb.AppFont(),
+		"index.html":     simpleweb.Index(),
+		"app.js":         simpleweb.AppJS(),
+		"app.css":        simpleweb.AppCSS(),
+		"app-font.ttf":   simpleweb.AppFont(),
+		"app-mermaid.js": simpleweb.AppMermaid(),
 	}
 }
 

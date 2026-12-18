@@ -17,6 +17,9 @@ var appCSS []byte
 //go:embed app-font.ttf
 var appFont []byte
 
+//go:embed app-mermaid.js
+var appMermaid []byte
+
 // Index returns the chat page shell HTML.
 func Index() []byte { return index }
 
@@ -28,3 +31,6 @@ func AppCSS() []byte { return appCSS }
 
 // AppFont returns the embedded FiraCode Nerd Font (regular) for the UI.
 func AppFont() []byte { return appFont }
+
+// AppMermaid returns the embedded Mermaid IIFE bundle for diagram rendering.
+func AppMermaid() []byte { return appMermaid }

@@ -269,6 +269,13 @@ func TestStaticAssetsServe(t *testing.T) {
 	if !strings.Contains(font.header("Content-Type"), "font/ttf") {
 		t.Fatalf("/app-font.ttf content type %q", font.header("Content-Type"))
 	}
+	mermaid := a.get("/app-mermaid.js", nil)
+	if mermaid.status != http.StatusOK || string(mermaid.body) != string(simpleweb.AppMermaid()) {
+		t.Fatalf("GET /app-mermaid.js mismatch: status %d", mermaid.status)
+	}
+	if !strings.Contains(mermaid.header("Content-Type"), "text/javascript") {
+		t.Fatalf("/app-mermaid.js content type %q", mermaid.header("Content-Type"))
+	}
 }
 
 func TestHealthz(t *testing.T) {
@@ -818,16 +825,16 @@ func TestMessageLimits(t *testing.T) {
 	s, _ := a.mustJoinHuman("Ana", f.humanLink)
 	h := a.humanHeaders(s, true)
 
-	tooBig := a.post("/api/v1/messages", h, map[string]any{"body": strings.Repeat("b", 4097)})
+	tooBig := a.post("/api/v1/messages", h, map[string]any{"body": strings.Repeat("b", 16385)})
 	if tooBig.status != http.StatusBadRequest {
-		t.Fatalf("4097-byte body: status %d, want 400: %s", tooBig.status, tooBig.body)
+		t.Fatalf("16385-byte body: status %d, want 400: %s", tooBig.status, tooBig.body)
 	}
 	if code, _ := tooBig.errCode(t); code != model.CodeBadRequest {
 		t.Fatalf("error code %q, want %q", code, model.CodeBadRequest)
 	}
-	exact := a.post("/api/v1/messages", h, map[string]any{"body": strings.Repeat("b", 4096)})
+	exact := a.post("/api/v1/messages", h, map[string]any{"body": strings.Repeat("b", 16384)})
 	if exact.status != http.StatusOK {
-		t.Fatalf("4096-byte body must pass: status %d: %s", exact.status, exact.body)
+		t.Fatalf("16384-byte body must pass: status %d: %s", exact.status, exact.body)
 	}
 	longID := a.post("/api/v1/messages", h, map[string]any{"body": "x", "client_id": strings.Repeat("c", 65)})
 	if longID.status != http.StatusBadRequest {
