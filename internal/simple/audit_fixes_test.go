@@ -428,3 +428,66 @@ func itoa3(n int) string {
 	}
 	return string(b[:])
 }
+
+func TestConcurrentSubscribeKickAndLeave(t *testing.T) {
+	cases := []struct {
+		name string
+		run  func(*Service, Member, Member) error
+	}{
+		{name: "kick", run: func(s *Service, actor, target Member) error {
+			_, err := s.Kick(actor, target.ID)
+			return err
+		}},
+		{name: "leave", run: func(s *Service, _, target Member) error {
+			return s.Leave(target)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := testService(t, nil)
+			actor := joinHumans(t, s, "alice")[0]
+			const trials = 200
+			for i := 0; i < trials; i++ {
+				a := joinAgents(t, s, "bot")[0]
+				start := make(chan struct{})
+				var ch <-chan Event
+				var subErr error
+				var mutErr error
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					<-start
+					ch, subErr = s.Subscribe(context.Background(), a)
+				}()
+				go func() {
+					defer wg.Done()
+					<-start
+					mutErr = tc.run(s, actor, a)
+				}()
+				close(start)
+				wg.Wait()
+				if mutErr != nil {
+					t.Fatalf("trial %d: %s: %v", i, tc.name, mutErr)
+				}
+				if subErr != nil {
+					continue // %s won before Subscribe checked membership.
+				}
+				closed := false
+				deadline := time.NewTimer(50 * time.Millisecond)
+				for !closed {
+					select {
+					case _, open := <-ch:
+						if !open {
+							closed = true
+						}
+					case <-deadline.C:
+						deadline.Stop()
+						t.Fatalf("trial %d: subscription remained open after concurrent %s", i, tc.name)
+					}
+				}
+				deadline.Stop()
+			}
+		})
+	}
+}

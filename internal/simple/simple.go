@@ -38,6 +38,7 @@ const (
 	// offline members retained is capped to keep the in-memory tables bounded.
 	offlineMemberTTL  = 24 * time.Hour
 	maxOfflineMembers = 256
+	maxMembers        = 512
 	cleanupSweepEvery = 30 * time.Second
 )
 
@@ -296,6 +297,11 @@ func (s *Service) join(kind Kind, name string) (string, Member, error) {
 			Code:        model.CodeNameTaken,
 			Message:     fmt.Sprintf("name %q is already taken in this room; pick another", name),
 			Suggestions: suggestions,
+		}
+	}
+	for len(s.members) >= maxMembers {
+		if err := s.evictOfflineForHardCapLocked(nowT); err != nil {
+			return "", Member{}, err
 		}
 	}
 	rawToken, err := security.RandomToken(24)
@@ -942,11 +948,47 @@ func (s *Service) sweepLocked(nowT time.Time, force bool) {
 	}
 }
 
+// evictOfflineForHardCapLocked frees one slot at the global member cap by
+// evicting the oldest non-subscribed offline member. If every retained member
+// is active or subscribed, the join is rejected with a rate-limit error.
+func (s *Service) evictOfflineForHardCapLocked(nowT time.Time) error {
+	subs := s.hub.subscribedMembers()
+	oldestID := ""
+	var oldest *memberState
+	for id, st := range s.members {
+		if subs[id] {
+			continue
+		}
+		if nowT.Sub(st.lastSeen) <= onlineWindow {
+			continue
+		}
+		if oldest == nil || st.lastSeen.Before(oldest.lastSeen) ||
+			(st.lastSeen.Equal(oldest.lastSeen) && id < oldestID) {
+			oldest = st
+			oldestID = id
+		}
+	}
+	if oldest == nil {
+		return model.RateLimit(model.CodeRateLimited, 60,
+			"room is at its %d-member capacity with active members; retry later or ask a human to kick an inactive agent",
+			maxMembers)
+	}
+	s.evictMemberLocked(oldestID, oldest)
+	return nil
+}
+
 func (s *Service) evictMemberLocked(id string, st *memberState) {
 	delete(s.members, id)
 	delete(s.names, strings.ToLower(st.member.Name))
 	delete(s.tokens, st.tokenHash)
 	delete(s.idempotency, id)
+	if st.member.Kind == KindHuman {
+		for _, other := range s.members {
+			if other.owner != nil && other.owner.ID == id {
+				other.owner = nil
+			}
+		}
+	}
 	select {
 	case st.notify <- struct{}{}:
 	default:

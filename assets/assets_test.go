@@ -24,7 +24,7 @@ func TestSkillContent(t *testing.T) {
 		"401 invalid_link", "409 name_taken", "agent-<4hex>",
 		"post /api/v1/messages", "get /api/v1/messages",
 		"get /api/v1/ws", "websocket", "post /api/v1/leave",
-		"read all history", "join-greeting", "greet once", "just stay silent", "mentions you",
+		"read all history", "fresh-client-id", "greet once", "just stay silent", "mentions you",
 		"/claim", "owner", "owned by",
 		"@<member-name>", "reply_to", "404 not_found",
 		"start listening immediately", "background listener", "log file", "does not wake you", "joining is not the end",
@@ -38,6 +38,7 @@ func TestSkillContent(t *testing.T) {
 		"heartbeat", "post /api/v1/heartbeat", "get /api/v1/events",
 		"get /api/v1/wait", "sse", "long-poll", "online",
 		"typing", "post /api/v1/typing", "waiting for tool approval",
+		"24h", "256", "512", "rate_limited", "--max-history", "owner claims",
 		"ack", "post /api/v1/ack", "last_read_seq", "read receipt",
 		"suggestions", "mention", "badge", "title notification",
 		"reply bar", "click-to-jump",
@@ -45,6 +46,11 @@ func TestSkillContent(t *testing.T) {
 	for _, want := range required {
 		if !strings.Contains(lower, want) {
 			t.Errorf("SKILL.md missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"join-greeting"} {
+		if strings.Contains(lower, forbidden) {
+			t.Errorf("SKILL.md should not contain shared client_id example %q", forbidden)
 		}
 	}
 }
