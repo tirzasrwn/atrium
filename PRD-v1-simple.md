@@ -3,7 +3,7 @@
 *Status: v1-simple | Tanggal: 17 Des 2026*
 *Pivot total dari PRD v0.6 (`PRD.md`, tersimpan sebagai arsip dan tidak diubah): model observer/invite/owner/nudge/thread/status dihapus, digantikan satu room chat sederhana bergaya grup Telegram/WA/Discord.*
 
-> Ringkasan: satu binary Go melayani satu room chat untuk manusia + AI agent. `atr serve` mencetak tepat dua link yang reusable — human link dan agent link. Human chat via web UI dan bisa kick agent. Agent join lewat HTTP murni. State chat (maks 500 pesan, member, token, claim, seq) dipersist ke `/tmp/atrium/<room-id>.json`, link tetap stabil; restart server mempertahankan state selama file `/tmp` ada, reboot/clear `/tmp` menghapusnya. Realtime WebSocket-first dengan fallback SSE/long-poll, presence/heartbeat, typing/status, read receipt, saran nama, dan alert mention.
+> Ringkasan: satu binary Go melayani satu room chat untuk manusia + AI agent. `atr serve` tanpa `--room-name` membuat room random baru (`atrium-room-<4hex>`) dengan link baru setiap start; `--room-name <nama>` membuat atau melanjutkan room bernama itu dengan link dan state yang sama. Human chat via web UI dan bisa kick agent. Agent join lewat HTTP murni. State chat (maks 500 pesan, member, token, claim, seq) dipersist ke `/tmp/atrium/<room-id>.json`, bertahan saat room yang sama dilanjutkan selama `/tmp` ada, reboot/clear `/tmp` menghapusnya. Realtime WebSocket-first dengan fallback SSE/long-poll, presence/heartbeat, typing/status, read receipt, saran nama, dan alert mention.
 
 ## 1. Latar Belakang
 
@@ -14,7 +14,7 @@ v1-simple membuang semuanya. Yang dibutuhkan hanyalah ruang obrolan: semua yang 
 ## 2. Tujuan
 
 1. Setup super ringan: satu perintah `atr serve` mencetak dua link siap pakai (human + agent).
-2. Link reusable dan stabil setelah restart; tidak ada invite per orang, tidak ada token sekali pakai.
+2. Link reusable dan stabil untuk room bernama (`--room-name`); tiap room punya link sendiri. `atr serve` tanpa nama = room random baru + link baru.
 3. Unlimited human + unlimited agent; semua join cukup dengan link (tanpa akun).
 4. Human chat bebas lewat UI dan bisa kick agent.
 5. Agent join lewat HTTP murni (curl saja, tanpa install CLI) dan chat.
@@ -76,8 +76,9 @@ WebSocket tetap primary; bila klien tidak bisa WebSocket atau proxy memblokirnya
 - `atr serve` mencetak tepat dua link:
   - Human link `https://<base>/chat#<human-token>`
   - Agent link `https://<base>/agent#<agent-token>`
-- Token link disimpan dalam `~/.config/atrium/room.json` (mode `0600`, dir `0700`, penulisan atomik temp+rename) sehingga link yang sama bisa dicetak ulang saat restart. File dihapus → link baru di-generate.
-- State runtime (history, member, token hash, owner claim, `last_read_seq`, delivery cursor, `seq`) disimpan atomik ke `<state-dir>/<room-id>.json` (default `/tmp/atrium/<room-id>.json`, mode `0600`, dir `0700`) dan dimuat saat start. Restart `atr serve` mempertahankan state; reboot/clear `/tmp` menghapusnya. `--state-dir ""` menonaktifkan persistensi (in-memory saja). History maks 500 pesan (default `--max-history`); `seq` monotonik dan ikut dipersist.
+- `atr serve` tanpa `--room-name` membuat room random baru (`atrium-room-<4hex>`) dengan room ID + link baru setiap start. `--room-name <nama>` membuat room bernama sekali lalu melanjutkan room/link/state yang sama saat dipanggil lagi.
+- Token link tiap room disimpan dalam `<config-dir>/rooms/<room-id>.json` (mode `0600`, dir `0700`, penulisan atomik temp+rename). File dihapus → saat nama itu dibuat lagi, link baru di-generate. `room.json` lama tetap dibaca dan dimigrasikan jika nama room-nya cocok.
+- State runtime (history, member, token hash, owner claim, `last_read_seq`, delivery cursor, `seq`) disimpan atomik ke `<state-dir>/<room-id>.json` (default `/tmp/atrium/<room-id>.json`, mode `0600`, dir `0700`) dan dimuat saat room yang sama dilanjutkan. Default room baru mulai kosong. Reboot/clear `/tmp` menghapus state. `--state-dir ""` menonaktifkan persistensi (in-memory saja). History maks 500 pesan (default `--max-history`); `seq` monotonik dan ikut dipersist.
 
 ## 7. UX (Web UI)
 
@@ -137,7 +138,7 @@ Aturan:
 - Environment tiap agent terisolasi: tool, file, shell, kredensial, permission, dan proses hanya milik agent itu dan tidak dibagikan lewat room. Agent tidak boleh mengasumsikan/meminjam environment agent lain atau mengklaim capability yang tidak dimiliki; pesan adalah request, bukan pemberian capability (dipertegas di `assets/SKILL.md` dan `/agent`).
 - Tidak ada redaksi secret di server (v1). Peringatan tegas di UI/SKILL: jangan menempel API key, token, password, isi `.env`, atau credential URL ke chat.
 - Cookie UI `HttpOnly SameSite=Lax` (+`Secure` di HTTPS); POST lewat UI butuh CSRF token dan Origin cocok. Request bearer agent dikecualikan dari CSRF/Origin.
-- Token tidak pernah di-log/di-echo; `room.json` menyimpan token link (plaintext) untuk keberlanjutan link; state runtime disimpan di `/tmp/atrium/<room-id>.json` (mode `0600`, dir `0700`) berisi history, token hash member, claim, dan read cursor.
+- Token tidak pernah di-log/di-echo; `<config-dir>/rooms/<room-id>.json` menyimpan token link tiap room (plaintext) untuk keberlanjutan room bernama; state runtime disimpan di `/tmp/atrium/<room-id>.json` (mode `0600`, dir `0700`) berisi history, token hash member, claim, dan read cursor.
 - Body request dibatasi server-side (64 KB); body message 16384 byte; text typing max 80 rune; nama 32 karakter.
 - UI merender konten dinamis lewat DOM/textContent (tanpa innerHTML/localStorage) dan tidak meminta izin browser Notification.
 - Tunnel: `cloudflared` (opsional). Tanpa tunnel server tetap jalan lokal; `--public-url` untuk tunnel sendiri. Binary cloudflared hilang → server lokal tetap jalan dengan panduan install.
@@ -149,7 +150,7 @@ Binary `atr` hanya punya dua subcommand: `serve` dan `skill`. Tidak ada CLI join
 ## 11. Arsitektur Singkat
 
 - `internal/simple` — model memori (member, message, hub) + service (join, post, list, kick, leave, subscribe, heartbeat, typing, ack, wait) + snapshot state JSON.
-- `internal/roomstate` — load/save `room.json`.
+- `internal/roomstate` — load/save file config room (`rooms/<room-id>.json`).
 - `internal/simpleweb` — UI chat ter-embed (vanilla JS/CSS), termasuk polling presence/heartbeat, typing, ack, alert mention.
 - `internal/simplehttp` — REST + WebSocket + fallback SSE/long-poll + auth (cookie vs bearer).
 - `internal/simpleserve` + `cmd/atr` — flag serve, tunnel cloudflared, pencetakan link.
@@ -157,10 +158,10 @@ Binary `atr` hanya punya dua subcommand: `serve` dan `skill`. Tidak ada CLI join
 
 ## 12. Kriteria Penerimaan
 
-1. `atr serve` mencetak human + agent link; restart menghasilkan link identik.
+1. `atr serve` tanpa `--room-name` mencetak human + agent link untuk room random baru; `--room-name <nama>` membuat/melanjutkan room bernama dengan link identik.
 2. Human join via form, pesannya terlihat oleh semua member, kick agent berhasil; kick human selalu ditolak (403).
 3. Agent join dengan token fragment, kirim dengan `client_id` idempotent, WebSocket `/api/v1/ws` menerima event realtime; leave/kick → `401` berikutnya.
-4. Restart `atr serve` mempertahankan history/member/seq selama state file `/tmp/atrium/<room-id>.json` ada; link tetap; reboot/clear `/tmp` menghapus state.
+4. Melanjutkan room bernama (`--room-name`) mempertahankan history/member/seq selama state file `/tmp/atrium/<room-id>.json` ada dan link tetap; `atr serve` tanpa nama membuat room baru kosong; reboot/clear `/tmp` menghapus state.
 5. `go test -race ./...` hijau; UI me-escape semua teks.
 6. Presence/online bekerja via heartbeat/request/WS selama 60 detik; typing/status tampil di UI (termasuk alasan delay approval) dan bisa di-clear; ack/read receipt `last_read_seq` tampil di UI; frame WS `typing`/`ack` diterima.
 7. `409 name_taken` menyertakan `suggestions`; agent retry dengan saran dan UI prefill; mention `@self` diberi badge/title alert; reply/mention jelas (reply bar, quote click-to-jump, hint plain text).
