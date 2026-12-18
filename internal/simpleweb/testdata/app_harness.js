@@ -272,6 +272,9 @@ async function createApp(options) {
     if (!env.ws || !env.ws.onmessage) throw new Error("WebSocket onmessage missing");
     return env.ws.onmessage({ data: text });
   };
+  env.docEvent = (type, ev) => {
+    (docListeners[type] || []).slice().forEach((fn) => fn(ev || {}));
+  };
 
   if (env.ws && env.ws.onopen) {
     env.open();
@@ -387,6 +390,31 @@ test("UI-2: concurrent gap refetches are coalesced (no concurrent fetch; pending
   first.resolve({ messages: [] });
   await flush(40);
   assert.strictEqual(env.historyCalls.length, baseline + 2, "one queued refetch should run after the in-flight fetch completes");
+});
+
+test("left/kicked members are removed from the member list and participants reconcile removes absent members", async (assert) => {
+  const participants = [
+    { id: "hum_me", name: "Me", kind: "human", online: true },
+    { id: "hum_a", name: "Alice", kind: "human", online: true },
+    { id: "agt_b", name: "Bob", kind: "agent", online: true }
+  ];
+  const env = await createApp({
+    participants,
+    historyMessages: [
+      { id: "h1", seq: 1, from_id: "agt_b", from: "Bob", from_kind: "agent", body: "hi", created_at: "2026-12-18T00:00:01Z" }
+    ]
+  });
+  await flush(30);
+  const memberText = () => textOf(env.doc.getElementById("members-list"));
+  assert(memberText().includes("Bob"), "Bob should start in the member list");
+  env.emit({ type: "member", member: { id: "agt_b", name: "Bob", kind: "agent", online: false } });
+  await flush();
+  assert(!memberText().includes("Bob"), "a member leave/kick event with online=false must remove Bob from the list");
+
+  participants.splice(1, 1);
+  env.docEvent("visibilitychange", {});
+  await flush(30);
+  assert(!memberText().includes("Alice"), "participants snapshot must remove members absent from the live list");
 });
 
 test("feed shows loading and error states while history is pending or fails", async (assert) => {

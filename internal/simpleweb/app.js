@@ -30,6 +30,7 @@
     messages: new Map(), // message id -> message
     clients: new Map(),  // sender + client_id -> message id (send dedupe)
     members: new Map(),  // member id -> {id,name,kind,online: null|true|false,last_read_seq?}
+    departed: new Set(), // member ids removed by leave/kick (do not re-add from history)
     maxSeq: 0,
     lastAckedSeq: 0,
     historyRequested: false,
@@ -157,6 +158,7 @@
 
   var upsertMember = function (m) {
     if (!m || !m.id) return;
+    if (state.departed.has(m.id)) return;
     var cur = state.members.get(m.id);
     if (!cur) {
       // online stays null when only inferred (a message sender), so the UI
@@ -176,6 +178,18 @@
     if (Object.prototype.hasOwnProperty.call(m, "owner")) cur.owner = toOwner(m.owner);
     if (m.online === true || m.online === false) cur.online = m.online;
     if (typeof m.last_read_seq === "number") cur.last_read_seq = m.last_read_seq;
+  };
+
+  var removeMember = function (id) {
+    if (!id) return;
+    state.members.delete(id);
+    state.departed.add(id);
+    var typing = state.typing.get(id);
+    if (typing) {
+      if (typing.timer) clearTimeout(typing.timer);
+      state.typing.delete(id);
+      renderTyping();
+    }
   };
 
   var validMessage = function (m) {
@@ -539,7 +553,7 @@
     if (!window.confirm("Kick " + target.name + " from the room?")) return;
     try {
       await api(API.kickPrefix + encodeURIComponent(target.id) + API.kickAction, jsonInit({}));
-      upsertMember({ id: target.id, name: target.name, kind: target.kind, online: false });
+      removeMember(target.id);
       renderMembers();
     } catch (err) {
       addNotice("Kick failed: " + err.message);
@@ -615,6 +629,7 @@
     state.messages.clear();
     state.clients.clear();
     state.members.clear();
+    state.departed.clear();
     state.maxSeq = 0;
     state.lastAckedSeq = 0;
     state.historyRequested = false;
@@ -763,7 +778,11 @@
       if (state.historyRequested && message.seq > prevMaxSeq + 1) {
         void refetchHistory();
       }
-    } else if (ev.type === "member" || ev.type === "owner") {
+    } else if (ev.type === "member") {
+      if (ev.member && ev.member.online === false) removeMember(ev.member.id);
+      else upsertMember(ev.member);
+      renderMembers();
+    } else if (ev.type === "owner") {
       upsertMember(ev.member);
       renderMembers();
     } else if (ev.type === "ack") {
@@ -828,7 +847,14 @@
       var data = await api(API.participants);
       var list = Array.isArray(data) ? data : (data && data.members);
       if (!Array.isArray(list)) return;
-      for (var i = 0; i < list.length; i++) upsertMember(list[i]);
+      var seen = Object.create(null);
+      for (var i = 0; i < list.length; i++) {
+        upsertMember(list[i]);
+        if (list[i] && list[i].id) seen[list[i].id] = true;
+      }
+      Array.from(state.members.keys()).forEach(function (id) {
+        if (!seen[id]) removeMember(id);
+      });
       renderMembers();
       renderFeed();
     } catch (err) {
