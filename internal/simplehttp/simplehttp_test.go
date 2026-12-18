@@ -370,6 +370,10 @@ func TestAgentPageMarkdown(t *testing.T) {
 		`{"type":"ack","member":{...}}`,
 		`{"type":"typing","text":"..."}`,
 		`{"type":"ack","seq":N}`,
+		"16384",
+		"mermaid",
+		"```mermaid",
+		"no export",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/agent markdown missing %q", want)
