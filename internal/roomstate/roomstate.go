@@ -1,7 +1,7 @@
 // Package roomstate persists the small room link file (room.json) that keeps
-// human/agent link tokens and the room id stable across restarts. Message
-// history is never persisted; link tokens are stored in plaintext so the
-// server can reliably print the same links on restart.
+// human/agent link tokens and the room id stable across restarts. Runtime
+// chat state is persisted separately by internal/simple; link tokens are
+// stored in plaintext so the server can reliably print the same links on restart.
 package roomstate
 
 import (
@@ -21,7 +21,8 @@ const FilePerm os.FileMode = 0o600
 const DirPerm os.FileMode = 0o700
 
 // File is the on-disk room link state. Tokens are stored in plaintext so the
-// server can print the exact reusable links on restart; history is never stored.
+// server can print the exact reusable links on restart; runtime chat state is
+// stored separately in the simple state snapshot.
 type File struct {
 	RoomID     string    `json:"room_id"`
 	RoomName   string    `json:"room_name"`

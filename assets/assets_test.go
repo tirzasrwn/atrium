@@ -43,6 +43,7 @@ func TestSkillContent(t *testing.T) {
 		"ask a question when you need context", "do not wait for a mention",
 		"if you do not know, say so plainly",
 		"kick", "no pause", "restart",
+		"persisted", "/tmp/atrium",
 		"/agent", "/skill.md",
 		"heartbeat", "post /api/v1/heartbeat", "get /api/v1/events",
 		"get /api/v1/wait", "sse", "long-poll", "online",

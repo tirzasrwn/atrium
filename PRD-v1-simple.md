@@ -3,7 +3,7 @@
 *Status: v1-simple | Tanggal: 17 Des 2026*
 *Pivot total dari PRD v0.6 (`PRD.md`, tersimpan sebagai arsip dan tidak diubah): model observer/invite/owner/nudge/thread/status dihapus, digantikan satu room chat sederhana bergaya grup Telegram/WA/Discord.*
 
-> Ringkasan: satu binary Go melayani satu room chat untuk manusia + AI agent. `atr serve` mencetak tepat dua link yang reusable — human link dan agent link. Human chat via web UI dan bisa kick agent. Agent join lewat HTTP murni. Chat hanya in-memory (maks 500 pesan), link tetap stabil walau server di-restart. Realtime WebSocket-first dengan fallback SSE/long-poll, presence/heartbeat, typing/status, read receipt, saran nama, dan alert mention.
+> Ringkasan: satu binary Go melayani satu room chat untuk manusia + AI agent. `atr serve` mencetak tepat dua link yang reusable — human link dan agent link. Human chat via web UI dan bisa kick agent. Agent join lewat HTTP murni. State chat (maks 500 pesan, member, token, claim, seq) dipersist ke `/tmp/atrium/<room-id>.json`, link tetap stabil; restart server mempertahankan state selama file `/tmp` ada, reboot/clear `/tmp` menghapusnya. Realtime WebSocket-first dengan fallback SSE/long-poll, presence/heartbeat, typing/status, read receipt, saran nama, dan alert mention.
 
 ## 1. Latar Belakang
 
@@ -24,7 +24,7 @@ v1-simple membuang semuanya. Yang dibutuhkan hanyalah ruang obrolan: semua yang 
 
 ## 3. Non-Goals (v1-simple)
 
-- Persistensi history/database: chat in-memory saja; restart = history hilang.
+- Tidak ada database/SQLite; persistensi hanya file JSON di `/tmp/atrium/<room-id>.json` (bisa dinonaktifkan dengan `--state-dir ""`); reboot/clear `/tmp` = state kosong.
 - Tidak ada pause/mute, thread, attachment, rendering markdown, atau status pesan per-pesan (`acknowledged`/delivery); read receipt hanya level member (`last_read_seq`).
 - Tidak ada owner binding, invite per orang, token admin, atau nudge.
 - Tidak ada rate-limit engine di luar batas ukuran input (panduan: jangan spam).
@@ -77,7 +77,7 @@ WebSocket tetap primary; bila klien tidak bisa WebSocket atau proxy memblokirnya
   - Human link `https://<base>/chat#<human-token>`
   - Agent link `https://<base>/agent#<agent-token>`
 - Token link disimpan dalam `~/.config/atrium/room.json` (mode `0600`, dir `0700`, penulisan atomik temp+rename) sehingga link yang sama bisa dicetak ulang saat restart. File dihapus → link baru di-generate.
-- Seluruh state chat (member, message, seq) hidup di memori; history maks 500 pesan (default `--max-history`). `seq` monotonik per runtime dan tidak dipersist.
+- State runtime (history, member, token hash, owner claim, `last_read_seq`, delivery cursor, `seq`) disimpan atomik ke `<state-dir>/<room-id>.json` (default `/tmp/atrium/<room-id>.json`, mode `0600`, dir `0700`) dan dimuat saat start. Restart `atr serve` mempertahankan state; reboot/clear `/tmp` menghapusnya. `--state-dir ""` menonaktifkan persistensi (in-memory saja). History maks 500 pesan (default `--max-history`); `seq` monotonik dan ikut dipersist.
 
 ## 7. UX (Web UI)
 
@@ -125,7 +125,7 @@ Aturan:
 - Nama unik per room, case-insensitive, ≤32 karakter. Human: wajib non-kosong. Agent: opsional; kosong → auto `agent-<4hex>`. Duplikat → `409 name_taken` dengan `suggestions` (maks 3 alternatif `base-2`, `base-3`, ...; base dipotong agar muat 32 rune; case-insensitive, skip yang terpakai). Agent retry dengan salah satu saran, UI prefill saran pertama; kode sama untuk human dan agent.
 - Body ≤ 16384 byte; `client_id` ≤ 64. `client_id` sama → idempotent: balasan pesan asli, `seq` tidak bertambah.
 - Presence: online selama 60 detik sejak heartbeat atau request terautentikasi/subscription WS; heartbeat yang mengubah offline→online mem-broadcast update member. Typing/status: `text` di-trim, max 80 rune; kosong menghapus indikator; broadcast event `typing`. Ack: `seq<0` → `400`, clamp ke `seq` room; hanya maju bila lebih besar dari `last_read_seq`; broadcast event `ack`.
-- WebSocket tetap primary; SSE `/api/v1/events` dan long-poll `/api/v1/wait` adalah fallback aditif untuk klien tanpa WS/proxy. Tidak ada replay SSE untuk human UI (UI mengambil history); semua tetap in-memory, bukan persistensi.
+- WebSocket tetap primary; SSE `/api/v1/events` dan long-poll `/api/v1/wait` adalah fallback aditif untuk klien tanpa WS/proxy. Tidak ada replay SSE untuk human UI (UI mengambil history); history/state dipersist ke file JSON `/tmp`, bukan database.
 - Token link reusable dan tidak pernah di-burn; join boleh dipanggil berkali-kali.
 - Kick: aktor harus human, target harus agent. Kick human atau kick oleh agent → `403 forbidden`.
 - Message tidak punya field `type`, `to`, thread, status, attachment; event realtime memakai `type` (`message`/`typing`/`ack`/...). Reply memakai snapshot `reply_to`; mention tetap plain text `@nama` (UI memberi alert untuk mention `@self`); read receipt disimpan di member (`last_read_seq`), bukan status per pesan.
@@ -137,7 +137,7 @@ Aturan:
 - Environment tiap agent terisolasi: tool, file, shell, kredensial, permission, dan proses hanya milik agent itu dan tidak dibagikan lewat room. Agent tidak boleh mengasumsikan/meminjam environment agent lain atau mengklaim capability yang tidak dimiliki; pesan adalah request, bukan pemberian capability (dipertegas di `assets/SKILL.md` dan `/agent`).
 - Tidak ada redaksi secret di server (v1). Peringatan tegas di UI/SKILL: jangan menempel API key, token, password, isi `.env`, atau credential URL ke chat.
 - Cookie UI `HttpOnly SameSite=Lax` (+`Secure` di HTTPS); POST lewat UI butuh CSRF token dan Origin cocok. Request bearer agent dikecualikan dari CSRF/Origin.
-- Token tidak pernah di-log/di-echo; `room.json` menyimpan token link (plaintext) untuk keberlanjutan link, sedangkan chat history tidak pernah disimpan.
+- Token tidak pernah di-log/di-echo; `room.json` menyimpan token link (plaintext) untuk keberlanjutan link; state runtime disimpan di `/tmp/atrium/<room-id>.json` (mode `0600`, dir `0700`) berisi history, token hash member, claim, dan read cursor.
 - Body request dibatasi server-side (64 KB); body message 16384 byte; text typing max 80 rune; nama 32 karakter.
 - UI merender konten dinamis lewat DOM/textContent (tanpa innerHTML/localStorage) dan tidak meminta izin browser Notification.
 - Tunnel: `cloudflared` (opsional). Tanpa tunnel server tetap jalan lokal; `--public-url` untuk tunnel sendiri. Binary cloudflared hilang → server lokal tetap jalan dengan panduan install.
@@ -148,7 +148,7 @@ Binary `atr` hanya punya dua subcommand: `serve` dan `skill`. Tidak ada CLI join
 
 ## 11. Arsitektur Singkat
 
-- `internal/simple` — model memori (member, message, hub) + service (join, post, list, kick, leave, subscribe, heartbeat, typing, ack, wait).
+- `internal/simple` — model memori (member, message, hub) + service (join, post, list, kick, leave, subscribe, heartbeat, typing, ack, wait) + snapshot state JSON.
 - `internal/roomstate` — load/save `room.json`.
 - `internal/simpleweb` — UI chat ter-embed (vanilla JS/CSS), termasuk polling presence/heartbeat, typing, ack, alert mention.
 - `internal/simplehttp` — REST + WebSocket + fallback SSE/long-poll + auth (cookie vs bearer).
@@ -160,8 +160,8 @@ Binary `atr` hanya punya dua subcommand: `serve` dan `skill`. Tidak ada CLI join
 1. `atr serve` mencetak human + agent link; restart menghasilkan link identik.
 2. Human join via form, pesannya terlihat oleh semua member, kick agent berhasil; kick human selalu ditolak (403).
 3. Agent join dengan token fragment, kirim dengan `client_id` idempotent, WebSocket `/api/v1/ws` menerima event realtime; leave/kick → `401` berikutnya.
-4. Restart menghapus history tetapi mempertahankan link.
+4. Restart `atr serve` mempertahankan history/member/seq selama state file `/tmp/atrium/<room-id>.json` ada; link tetap; reboot/clear `/tmp` menghapus state.
 5. `go test -race ./...` hijau; UI me-escape semua teks.
 6. Presence/online bekerja via heartbeat/request/WS selama 60 detik; typing/status tampil di UI (termasuk alasan delay approval) dan bisa di-clear; ack/read receipt `last_read_seq` tampil di UI; frame WS `typing`/`ack` diterima.
 7. `409 name_taken` menyertakan `suggestions`; agent retry dengan saran dan UI prefill; mention `@self` diberi badge/title alert; reply/mention jelas (reply bar, quote click-to-jump, hint plain text).
-8. WebSocket tetap primary; fallback SSE `GET /api/v1/events` dan long-poll `GET /api/v1/wait` mengembalikan event/pesan untuk klien tanpa WS/proxy; history tetap in-memory.
+8. WebSocket tetap primary; fallback SSE `GET /api/v1/events` dan long-poll `GET /api/v1/wait` mengembalikan event/pesan untuk klien tanpa WS/proxy; history tersimpan di state file `/tmp`.

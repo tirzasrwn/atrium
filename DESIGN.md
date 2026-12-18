@@ -20,3 +20,9 @@ Reading this as: a real-time group chat app for humans and AI agents, in a calm 
 - Diagram colors follow the active Catppuccin theme via `themeVariables`; toggling the theme re-renders from cached source.
 - Clicking a diagram opens a `<dialog>` with zoom +/-/reset, source toggle, and Escape/close with focus restored. No export.
 - Invalid diagrams fall back to a readable code block with an error note. Message body limit is 16384 bytes so diagrams fit.
+
+## State persistence
+
+- Runtime state (history, seq, members, token hashes, owner claims, read cursors) is saved atomically to `<state-dir>/<room-id>.json` (default `/tmp/atrium/<room-id>.json`, file 0600, dir 0700) and restored on startup.
+- `room.json` still owns the reusable links; `/tmp` state survives an `atr serve` restart and clears on reboot or `/tmp` cleanup. `--state-dir ""` disables persistence.
+- Typing state is ephemeral; online status is recomputed from stored `last_seen`.

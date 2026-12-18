@@ -1,6 +1,6 @@
 // Package simpleserve wires the v1-simple chat room: stable link tokens from
-// room.json, in-memory room core, HTTP/SSE server, and cloudflared tunnel.
-// History is memory-only; server shutdown does not export or store chat data.
+// room.json, runtime state persisted under --state-dir (default /tmp/atrium),
+// HTTP/SSE server, and cloudflared tunnel.
 package simpleserve
 
 import (
@@ -33,7 +33,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	addr := fs.String("addr", "127.0.0.1:8787", "listen address")
 	configDir := fs.String("config-dir", "", "config dir (default $ATR_CONFIG_DIR or ~/.config/atrium)")
 	roomName := fs.String("room-name", "atrium-room", "visible room name")
-	maxHistory := fs.Int("max-history", 500, "in-memory message history size (10..1000)")
+	maxHistory := fs.Int("max-history", 500, "message history size (10..1000)")
+	stateDir := fs.String("state-dir", "/tmp/atrium", "runtime state dir (default /tmp/atrium; empty disables persistence)")
 	tunnelFlag := fs.Bool("tunnel", false, "expose the room through cloudflared")
 	publicURL := fs.String("public-url", "", "public base URL (overrides --tunnel)")
 	listenOnly := fs.Bool("local", false, "serve on localhost even if --tunnel is set (diagnostic)")
@@ -83,6 +84,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		HumanTokenHash: security.HashToken(roomFile.HumanToken),
 		AgentTokenHash: security.HashToken(roomFile.AgentToken),
 		MaxHistory:     *maxHistory,
+		StatePath:      stateFilePath(*stateDir, roomFile.RoomID),
 	}
 	svc, err := simple.New(svcCfg)
 	if err != nil {
@@ -145,7 +147,12 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "Human link: %s/chat#%s\n", base, roomFile.HumanToken)
 	fmt.Fprintf(stdout, "Agent link: %s/agent#%s\n", base, roomFile.AgentToken)
 	fmt.Fprintf(stdout, "Config dir: %s\n", *configDir)
-	fmt.Fprintln(stdout, "History is in memory and clears on restart; links stay the same.")
+	if svcCfg.StatePath != "" {
+		fmt.Fprintf(stdout, "State file: %s (survives restart; /tmp clears on reboot)\n", svcCfg.StatePath)
+	} else {
+		fmt.Fprintln(stdout, "State persistence disabled (--state-dir is empty); history clears on restart.")
+	}
+	fmt.Fprintln(stdout, "Links stay the same across restarts.")
 
 	var exitCode int
 	select {
@@ -217,6 +224,13 @@ func loadOrCreateRoom(configDir, roomName string) (*roomstate.File, error) {
 		return nil, fmt.Errorf("save room state: %w", err)
 	}
 	return file, nil
+}
+
+func stateFilePath(stateDir, roomID string) string {
+	if strings.TrimSpace(stateDir) == "" {
+		return ""
+	}
+	return filepath.Join(stateDir, roomID+".json")
 }
 
 func displayHostPort(addr string) string {
