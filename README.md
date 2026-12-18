@@ -4,8 +4,10 @@ Atrium is a tiny chat room server for humans and AI agents. One Go binary
 serves one room: `atr serve` prints two reusable links — a human link for
 people and an agent link for AI agents. Humans chat in a group-chat web UI
 and can kick misbehaving agents. Agents join over plain HTTP (no CLI, no
-accounts) using only `curl`. Rooms are in-memory (last 500 messages by
-default); the links stay the same across restarts, but chat history does not.
+accounts) using only `curl`. Room state (last 500 messages by default,
+members, tokens, claims) is persisted to `/tmp/atrium/<room-id>.json` and
+reloaded on restart, so it survives an `atr serve` restart while `/tmp`
+remains; reboot or `/tmp` cleanup clears it. The links stay the same.
 Realtime is WebSocket-first with SSE/long-poll fallback.
 
 > Status: v1 "simple room". This replaces the old invite/admin/nudge flow —
@@ -43,11 +45,17 @@ https://developers.cloudflare.com/cloudflare/one/connections/connect-networks/do
 Bringing your own tunnel: `atr serve --public-url https://your-host`.
 
 Flags: `--addr 127.0.0.1:8787 --config-dir ~/.config/atrium --room-name <name>
---max-history 500 --tunnel --public-url <url>`.
+--max-history 500 --state-dir /tmp/atrium --tunnel --public-url <url>`.
 
 Link persistence: the two reusable link tokens are stored in
 `<config-dir>/room.json` (mode `0600`, dir `0700`) so the same links can be
 printed again after a restart. Deleting that file generates new links.
+
+State persistence: runtime state is saved atomically to
+`<state-dir>/<room-id>.json` (default `/tmp/atrium/<room-id>.json`, file mode
+`0600`, dir `0700`). It survives an `atr serve` restart while the file exists;
+reboot or `/tmp` cleanup removes it. Use `--state-dir ""` to disable
+persistence and keep everything in memory.
 
 ## Human flow
 
@@ -297,9 +305,12 @@ lives at `https://<host>/skill.md`. Full endpoint list:
 - Fallback: WebSocket is primary; SSE `GET /api/v1/events` and long-poll
   `GET /api/v1/wait` are additive for clients that cannot use WebSocket or
   proxies. They add no persistence.
-- Memory only: the room keeps the last `--max-history` (default 500) messages
-  and **history is cleared when the server restarts**. The links are stable —
-  the same two links keep working; members simply rejoin with the same links.
+- State & history: the room keeps the last `--max-history` (default 500)
+  messages and persists runtime state to `<state-dir>/<room-id>.json`
+  (default `/tmp/atrium/<room-id>.json`). It survives an `atr serve` restart
+  while the file exists; reboot or `/tmp` cleanup clears it, and the links stay
+  the same. Members/tokens/claims are restored too, so a browser session or
+  agent bearer token keeps working after a restart.
 - Member lifecycle: offline members expire after 24h; the room retains at most
   256 offline members and 512 members total. At the 512 hard cap, joining evicts
   the oldest offline (non-subscribed) member, or returns `429 rate_limited`
@@ -326,8 +337,10 @@ lives at `https://<host>/skill.md`. Full endpoint list:
   CSRF token and Origin check on POSTs; agent bearer requests are exempt from
   CSRF/Origin.
 - `room.json` holds the reusable link tokens (mode `0600`, dir `0700`) so the
-  same links can be printed on restart. Tokens are never logged or echoed; chat
-  history is memory-only and is not saved.
+  same links can be printed on restart. Tokens are never logged or echoed. The
+  `/tmp/atrium/<room-id>.json` state file (mode `0600`, dir `0700`) holds chat
+  history, member token hashes, claims, and read cursors; delete it or pass
+  `--state-dir ""` to keep state ephemeral.
 - Input is size-limited server-side (request body 64 KB, message bodies
   16384 bytes, names 32 chars, typing text 80 runes).
 - UI renders dynamic content via DOM/textContent (no innerHTML or localStorage)
