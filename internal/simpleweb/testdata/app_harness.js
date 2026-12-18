@@ -1,0 +1,413 @@
+"use strict";
+const fs = require("fs");
+const vm = require("vm");
+
+const appPath = process.argv[2];
+if (!appPath) {
+  console.error("usage: node harness.js <app.js>");
+  process.exit(2);
+}
+const appJS = fs.readFileSync(appPath, "utf8");
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add(...names) { names.forEach((n) => set.add(n)); },
+    remove(...names) { names.forEach((n) => set.delete(n)); },
+    contains(name) { return set.has(name); },
+    toggle(name, force) {
+      if (force === undefined) force = !set.has(name);
+      if (force) set.add(name); else set.delete(name);
+      return force;
+    }
+  };
+}
+
+function makeElement(tag, id, doc) {
+  const listeners = Object.create(null);
+  const attrs = Object.create(null);
+  const node = {
+    nodeType: 1,
+    tagName: String(tag || "div").toUpperCase(),
+    id: id || "",
+    className: "",
+    textContent: "",
+    value: "",
+    hidden: false,
+    disabled: false,
+    children: [],
+    style: {},
+    attributes: attrs,
+    scrollHeight: 0,
+    scrollTop: 0,
+    clientHeight: 0,
+    selectionStart: 0,
+    selectionEnd: 0,
+    classList: makeClassList(),
+    appendChild(child) {
+      if (child && child.parentNode) {
+        const i = this.children.indexOf(child);
+        if (i >= 0) this.children.splice(i, 1);
+      }
+      this.children.push(child);
+      if (child) child.parentNode = this;
+      return child;
+    },
+    replaceChildren(...nodes) {
+      this.children.forEach((c) => { if (c) c.parentNode = null; });
+      this.children = [];
+      nodes.forEach((n) => this.appendChild(n));
+    },
+    setAttribute(name, value) { attrs[name] = String(value); },
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null;
+    },
+    addEventListener(type, fn) {
+      (listeners[type] || (listeners[type] = [])).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = listeners[type];
+      if (arr) {
+        const i = arr.indexOf(fn);
+        if (i >= 0) arr.splice(i, 1);
+      }
+    },
+    dispatchEvent(type, ev) {
+      (listeners[type] || []).slice().forEach((fn) => fn(ev));
+    },
+    focus() { doc.activeElement = node; },
+    blur() {},
+    scrollIntoView() {},
+    setSelectionRange(start, end) {
+      node.selectionStart = start;
+      node.selectionEnd = end == null ? start : end;
+    },
+    querySelectorAll(sel) {
+      const out = [];
+      const want = sel.startsWith(".") ? sel.slice(1) : null;
+      (function walk(n) {
+        (n.children || []).forEach((c) => {
+          if (!c || c.nodeType !== 1) return;
+          if (want && String(c.className || "").split(/\s+/).includes(want)) out.push(c);
+          walk(c);
+        });
+      })(node);
+      return out;
+    }
+  };
+  return node;
+}
+
+function textOf(node) {
+  if (!node) return "";
+  if (node.nodeType === 3) return String(node.textContent || "");
+  if (node.children && node.children.length) {
+    return node.children.map(textOf).join("");
+  }
+  return String(node.textContent || "");
+}
+
+function fakeResponse(data, status) {
+  const code = status || 200;
+  return {
+    ok: code >= 200 && code < 300,
+    status: code,
+    json: async () => data
+  };
+}
+
+function makeDeferred() {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return {
+    promise,
+    resolve(data) { resolve(fakeResponse(data)); }
+  };
+}
+
+const sleepImmediate = () => new Promise((r) => setImmediate(r));
+async function flush(n) {
+  const rounds = n || 20;
+  for (let i = 0; i < rounds; i++) {
+    await Promise.resolve();
+    if (i % 5 === 4) await sleepImmediate();
+  }
+}
+
+async function createApp(options) {
+  const opts = options || {};
+  const docListeners = Object.create(null);
+  const winListeners = Object.create(null);
+  const doc = {
+    title: "Atrium room",
+    visibilityState: "visible",
+    activeElement: null,
+    body: null,
+    elements: new Map(),
+    addEventListener(type, fn) { (docListeners[type] || (docListeners[type] = [])).push(fn); },
+    createElement(tag) { return makeElement(tag, "", doc); },
+    createTextNode(text) { return { nodeType: 3, textContent: String(text), children: [], parentNode: null }; },
+    getElementById(id) {
+      if (!doc.elements.has(id)) {
+        const e = makeElement("div", id, doc);
+        if (["join-view", "room-view", "reply-bar", "mention-menu", "typing-indicator", "mention-badge", "read-only-note"].includes(id)) {
+          e.hidden = true;
+        }
+        doc.elements.set(id, e);
+      }
+      return doc.elements.get(id);
+    }
+  };
+  doc.body = makeElement("body", "body", doc);
+
+  const env = {
+    doc,
+    fetchCalls: [],
+    historyCalls: [],
+    historyPlan: [],
+    ws: null,
+    timers: new Map(),
+    intervals: new Map(),
+    nextTimer: 1,
+    defer: makeDeferred
+  };
+
+  const sessionData = opts.session || {
+    member: { id: "hum_me", name: "Me", kind: "human", online: true },
+    room: { id: "room1", name: "Room One" },
+    csrf_token: "csrf-test"
+  };
+  const participants = opts.participants || [];
+
+  function fakeFetch(path, fetchOptions) {
+    env.fetchCalls.push({ path, options: fetchOptions });
+    if (path === "/api/v1/auth/session") {
+      return Promise.resolve(fakeResponse(sessionData));
+    }
+    if (path === "/api/v1/participants") {
+      return Promise.resolve(fakeResponse({ members: participants }));
+    }
+    if (path.indexOf("/api/v1/messages") === 0) {
+      env.historyCalls.push({ path, options: fetchOptions });
+      if (opts.historyHandler) return opts.historyHandler(env, path, fetchOptions);
+      if (env.historyPlan.length) {
+        const item = env.historyPlan.shift();
+        if (item && item.deferred) return item.deferred.promise;
+        return Promise.resolve(fakeResponse({ messages: (item && item.messages) || [] }));
+      }
+      return Promise.resolve(fakeResponse({ messages: opts.historyMessages || [] }));
+    }
+    return Promise.resolve(fakeResponse({ ok: true }));
+  }
+
+  function FakeWebSocket(url) {
+    const ws = {
+      url,
+      readyState: 0,
+      sent: [],
+      closed: false,
+      send(data) { ws.sent.push(JSON.parse(String(data))); },
+      close() { ws.readyState = 3; ws.closed = true; }
+    };
+    env.ws = ws;
+    return ws;
+  }
+
+  const windowObj = {
+    crypto: {},
+    addEventListener(type, fn) { (winListeners[type] || (winListeners[type] = [])).push(fn); },
+    confirm() { return true; }
+  };
+
+  const context = {
+    document: doc,
+    window: windowObj,
+    location: { protocol: "http:", host: "example.test", hash: "", pathname: "/chat", search: "" },
+    history: { replaceState() {} },
+    fetch: fakeFetch,
+    WebSocket: FakeWebSocket,
+    setTimeout(fn, delay) {
+      const id = env.nextTimer++;
+      env.timers.set(id, { fn, delay });
+      return id;
+    },
+    clearTimeout(id) { env.timers.delete(id); },
+    setInterval(fn, delay) {
+      const id = env.nextTimer++;
+      env.intervals.set(id, { fn, delay });
+      return id;
+    },
+    clearInterval(id) { env.intervals.delete(id); },
+    console
+  };
+  vm.createContext(context);
+  vm.runInContext(appJS, context, { filename: appPath });
+
+  await flush(30);
+  env.feedText = () => textOf(doc.getElementById("feed"));
+  env.feedMessages = () => doc.getElementById("feed").children
+    .filter((c) => c && c.nodeType === 1 && String(c.className || "").split(/\s+/).includes("msg"))
+    .map((c) => ({ className: c.className, mid: c.getAttribute("data-mid"), text: textOf(c) }));
+  env.open = () => {
+    if (!env.ws) throw new Error("WebSocket was not created");
+    env.ws.readyState = 1;
+    if (env.ws.onopen) env.ws.onopen({});
+  };
+  env.emit = (obj) => {
+    if (!env.ws || !env.ws.onmessage) throw new Error("WebSocket onmessage missing");
+    return env.ws.onmessage({ data: JSON.stringify(obj) });
+  };
+  env.raw = (text) => {
+    if (!env.ws || !env.ws.onmessage) throw new Error("WebSocket onmessage missing");
+    return env.ws.onmessage({ data: text });
+  };
+
+  if (env.ws && env.ws.onopen) {
+    env.open();
+    await flush(30);
+  }
+  return env;
+}
+
+function msg(id, seq, fromID, from, clientID, body) {
+  return {
+    type: "message",
+    message: {
+      id,
+      seq,
+      client_id: clientID,
+      from_id: fromID,
+      from,
+      from_kind: "human",
+      body,
+      created_at: "2026-12-18T00:00:00Z"
+    }
+  };
+}
+
+const tests = [];
+function test(name, fn) { tests.push({ name, fn }); }
+
+test("UI-1: same client_id from different members is kept (history and live)", async (assert) => {
+  const env = await createApp({
+    historyMessages: [
+      { id: "h1", seq: 1, client_id: "join-greeting", from_id: "hum_a", from: "Alice", from_kind: "human", body: "history A", created_at: "2026-12-18T00:00:01Z" },
+      { id: "h2", seq: 2, client_id: "join-greeting", from_id: "hum_b", from: "Bob", from_kind: "human", body: "history B", created_at: "2026-12-18T00:00:02Z" }
+    ]
+  });
+  assert(env.feedText().includes("history A"), "history message from Alice should be rendered");
+  assert(env.feedText().includes("history B"), "history message from Bob with the same client_id should be rendered");
+  env.emit(msg("m3", 3, "agt_c", "Agent C", "join-greeting", "live C"));
+  await flush();
+  assert(env.feedText().includes("live C"), "live message from a third member with the same client_id should be rendered");
+  assert.strictEqual(env.feedMessages().length, 3, "all three distinct messages should be in the feed");
+});
+
+test("UI-1: message id dedupe and per-sender client_id dedupe remain", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  env.emit(msg("m1", 1, "hum_a", "Alice", "cid-1", "first"));
+  env.emit(msg("m2", 2, "hum_a", "Alice", "cid-1", "same sender same client id"));
+  env.emit(msg("m1", 3, "hum_b", "Bob", "cid-2", "same message id replay"));
+  env.emit(msg("m3", 4, "hum_b", "Bob", "cid-1", "other sender same client id"));
+  await flush();
+  const feed = env.feedText();
+  assert(feed.includes("first"), "first message should render");
+  assert(!feed.includes("same sender same client id"), "same sender + same client_id should be deduped");
+  assert(!feed.includes("same message id replay"), "duplicate message id should be deduped");
+  assert(feed.includes("other sender same client id"), "different sender + same client_id should be kept");
+  assert.strictEqual(env.feedMessages().length, 2, "only two distinct messages should render");
+});
+
+test("UI-2: live seq gap triggers history refetch; contiguous seq does not", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  const baseline = env.historyCalls.length;
+  env.emit(msg("m1", 1, "hum_a", "Alice", "c1", "one"));
+  env.emit(msg("m2", 2, "hum_a", "Alice", "c2", "two"));
+  await flush();
+  assert.strictEqual(env.historyCalls.length, baseline, "contiguous messages must not trigger history refetch");
+  env.emit(msg("m5", 5, "hum_a", "Alice", "c5", "five"));
+  await flush();
+  assert.strictEqual(env.historyCalls.length, baseline + 1, "seq gap (2 -> 5) must trigger one history refetch");
+});
+
+test("UI-2: malformed WS message frames are ignored without throwing or refetching", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  const baseline = env.historyCalls.length;
+  const badFrames = [
+    { type: "message" },
+    { type: "message", message: null },
+    { type: "message", message: 42 },
+    { type: "message", message: [] },
+    { type: "message", message: {} },
+    { type: "message", message: { id: "no-seq", body: "bad" } },
+    { type: "message", message: { id: "string-seq", seq: "3", body: "bad" } },
+    { type: "message", message: { id: "", seq: 4, body: "bad" } },
+    { type: "message", message: { id: "nan-seq", seq: Number.NaN, body: "bad" } },
+    { type: "message", message: { id: "neg-seq", seq: -1, from_id: "hum_a", from: "A", body: "bad" } },
+    { type: "message", message: { id: "no-from-id", seq: 7, from: "A", body: "bad" } },
+    { type: "message", message: { id: "no-body", seq: 8, from_id: "hum_a", from: "A" } },
+    { type: "message", message: { id: "bad-from", seq: 9, from_id: "hum_a", from: 42, body: "bad" } }
+  ];
+  badFrames.forEach((frame) => {
+    let threw = null;
+    try { env.emit(frame); } catch (err) { threw = err; }
+    assert(!threw, "malformed frame should not throw: " + JSON.stringify(frame) + " -> " + threw);
+  });
+  let rawThrew = null;
+  try { env.raw("{not json"); } catch (err) { rawThrew = err; }
+  assert(!rawThrew, "invalid JSON WS frame should not throw");
+  await flush();
+  assert.strictEqual(env.feedMessages().length, 0, "malformed message frames must not be added to the feed");
+  assert.strictEqual(env.historyCalls.length, baseline, "malformed message frames must not trigger history refetch");
+});
+
+test("UI-2: concurrent gap refetches are coalesced (no concurrent fetch; pending refetch runs after)", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  const baseline = env.historyCalls.length;
+  const first = env.defer();
+  env.historyPlan.push({ deferred: first });
+  env.emit(msg("m3", 3, "hum_a", "Alice", "c3", "three"));
+  env.emit(msg("m6", 6, "hum_a", "Alice", "c6", "six"));
+  await flush();
+  assert.strictEqual(env.historyCalls.length, baseline + 1, "only one history fetch may be in flight while a gap is being refilled");
+  env.emit(msg("m9", 9, "hum_a", "Alice", "c9", "nine"));
+  await flush();
+  assert.strictEqual(env.historyCalls.length, baseline + 1, "a second gap while fetch is in flight must not start a concurrent fetch");
+  first.resolve({ messages: [] });
+  await flush(40);
+  assert.strictEqual(env.historyCalls.length, baseline + 2, "one queued refetch should run after the in-flight fetch completes");
+});
+
+async function main() {
+  let failed = 0;
+  for (const t of tests) {
+    const failures = [];
+    const assert = (cond, message) => { if (!cond) failures.push(message); };
+    assert.strictEqual = (a, b, message) => {
+      if (a !== b) failures.push((message || "strictEqual") + " (got " + JSON.stringify(a) + ", want " + JSON.stringify(b) + ")");
+    };
+    try {
+      await t.fn(assert);
+    } catch (err) {
+      failures.push("threw: " + (err && err.stack ? err.stack : String(err)));
+    }
+    if (failures.length) {
+      failed++;
+      console.log("FAIL " + t.name);
+      failures.forEach((f) => console.log("  - " + f));
+    } else {
+      console.log("PASS " + t.name);
+    }
+  }
+  if (failed) {
+    console.log(failed + " test(s) failed");
+    process.exitCode = 1;
+  } else {
+    console.log("all " + tests.length + " tests passed");
+  }
+}
+
+main().catch((err) => {
+  console.error(err && err.stack ? err.stack : err);
+  process.exitCode = 1;
+});
