@@ -1,7 +1,7 @@
-// Package simple implements the in-memory chat-room core for Atrium
-// v1-simple: reusable link tokens, live members, an in-memory message ring,
-// per-member long-poll wait cursors and an SSE event hub. Nothing here is
-// persisted; link/pairing state lives in internal/roomstate.
+// Package simple implements the chat-room core for Atrium
+// v1-simple: reusable link tokens, live members, a message ring, and an
+// optional JSON state snapshot (Config.StatePath). Link/pairing state lives
+// in internal/roomstate.
 package simple
 
 import (
@@ -141,6 +141,9 @@ type Config struct {
 	AgentTokenHash string
 	MaxHistory     int
 	Now            func() time.Time
+	// StatePath, when non-empty, persists the room runtime state to this file
+	// and restores it in New.
+	StatePath string
 }
 
 // memberState is the live server-side record of one participant.
@@ -173,13 +176,13 @@ func (st *memberState) memberView(now time.Time, sse bool) Member {
 	return m
 }
 
-// Service is the in-memory room core. All exported methods are safe for
-// concurrent use.
+// Service is the room core. All exported methods are safe for concurrent use.
 type Service struct {
 	humanHash  string
 	agentHash  string
 	maxHistory int
 	now        func() time.Time
+	statePath  string
 
 	mu sync.Mutex
 	// Guards everything below.
@@ -230,6 +233,7 @@ func New(cfg Config) (*Service, error) {
 		agentHash:   cfg.AgentTokenHash,
 		maxHistory:  cfg.MaxHistory,
 		now:         now,
+		statePath:   cfg.StatePath,
 		room:        room,
 		members:     map[string]*memberState{},
 		names:       map[string]string{},
@@ -238,6 +242,12 @@ func New(cfg Config) (*Service, error) {
 	}
 	s.hub = newHub()
 	go s.hub.run()
+	if cfg.StatePath != "" {
+		if err := s.loadStateLocked(cfg.StatePath); err != nil {
+			s.hub.close()
+			return nil, err
+		}
+	}
 	return s, nil
 }
 
@@ -324,6 +334,7 @@ func (s *Service) join(kind Kind, name string) (string, Member, error) {
 	view := st.memberView(nowT, false)
 	s.publishLocked(Event{Type: EventMember, Member: &view})
 	s.publishLocked(Event{Type: EventNotice, Notice: name + " joined"})
+	_ = s.saveStateLocked()
 	return rawToken, view, nil
 }
 
@@ -434,6 +445,7 @@ func (s *Service) Ack(member Member, seq int64) (Member, error) {
 		st.lastReadSeq = seq
 		view := st.memberView(nowT, false)
 		s.publishLocked(Event{Type: EventAck, Member: &view})
+		_ = s.saveStateLocked()
 	}
 	return st.memberView(nowT, false), nil
 }
@@ -521,6 +533,7 @@ func (s *Service) PostMessageReply(member Member, body, clientID, replyTo string
 	msgCopy := msg
 	s.publishLocked(Event{Type: EventMessage, Seq: msg.Seq, Message: &msgCopy})
 	s.bumpWaitersLocked()
+	_ = s.saveStateLocked()
 	return msg, nil
 }
 
@@ -761,6 +774,7 @@ func (s *Service) Kick(actor Member, targetID string) (Member, error) {
 	s.publishLocked(Event{Type: EventMember, Member: &kicked})
 	s.publishLocked(Event{Type: EventNotice, Notice: fmt.Sprintf("%s kicked %s", actorSt.member.Name, targetSt.member.Name)})
 	s.hub.closeMember(targetID)
+	_ = s.saveStateLocked()
 	return removed, nil
 }
 
@@ -800,6 +814,7 @@ func (s *Service) Claim(actor Member, targetID string) (Member, error) {
 	claimed.Owner = &Owner{ID: owner.ID, Name: owner.Name}
 	s.publishLocked(Event{Type: EventOwner, Member: &claimed})
 	s.publishLocked(Event{Type: EventNotice, Notice: fmt.Sprintf("%s claimed %s", name, targetSt.member.Name)})
+	_ = s.saveStateLocked()
 	return claimed, nil
 }
 
@@ -831,6 +846,7 @@ func (s *Service) Leave(actor Member) error {
 	s.publishLocked(Event{Type: EventMember, Member: &leftMember})
 	s.publishLocked(Event{Type: EventNotice, Notice: fmt.Sprintf("%s left", st.member.Name)})
 	s.hub.closeMember(actor.ID)
+	_ = s.saveStateLocked()
 	return nil
 }
 
@@ -884,6 +900,7 @@ func (s *Service) Close() {
 	if s.closed {
 		return
 	}
+	_ = s.saveStateLocked()
 	s.closed = true
 	for _, st := range s.members {
 		close(st.notify)
@@ -915,6 +932,7 @@ func (s *Service) sweepLocked(nowT time.Time, force bool) {
 		return
 	}
 	s.lastSweep = nowT
+	evicted := false
 	subs := s.hub.subscribedMembers()
 	type offlineMember struct {
 		id string
@@ -928,23 +946,27 @@ func (s *Service) sweepLocked(nowT time.Time, force bool) {
 		idle := nowT.Sub(st.lastSeen)
 		if idle > offlineMemberTTL {
 			s.evictMemberLocked(id, st)
+			evicted = true
 			continue
 		}
 		if idle > onlineWindow {
 			offline = append(offline, offlineMember{id: id, st: st})
 		}
 	}
-	if len(offline) <= maxOfflineMembers {
-		return
-	}
-	sort.Slice(offline, func(i, j int) bool {
-		if offline[i].st.lastSeen.Equal(offline[j].st.lastSeen) {
-			return offline[i].id < offline[j].id
+	if len(offline) > maxOfflineMembers {
+		sort.Slice(offline, func(i, j int) bool {
+			if offline[i].st.lastSeen.Equal(offline[j].st.lastSeen) {
+				return offline[i].id < offline[j].id
+			}
+			return offline[i].st.lastSeen.Before(offline[j].st.lastSeen)
+		})
+		for _, m := range offline[:len(offline)-maxOfflineMembers] {
+			s.evictMemberLocked(m.id, m.st)
+			evicted = true
 		}
-		return offline[i].st.lastSeen.Before(offline[j].st.lastSeen)
-	})
-	for _, m := range offline[:len(offline)-maxOfflineMembers] {
-		s.evictMemberLocked(m.id, m.st)
+	}
+	if evicted {
+		_ = s.saveStateLocked()
 	}
 }
 
