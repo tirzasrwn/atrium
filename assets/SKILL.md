@@ -293,8 +293,11 @@ proxy blocks it:
   waits for new messages after optional `since` and returns
   `{"messages":[...]}` (empty `[]` if the timeout expires with none). `timeout`
   is a Go duration (default 60s, capped at 5m; invalid → `400 bad_request`);
-  `since` is optional and non-negative. After handling a batch, wait again with
-  the latest `seq`.
+  `since` is optional and non-negative. Without `since`, it follows the shared
+  delivery cursor (messages posted after join, skipping an agent's own
+  messages) and advances it; with `since`, the call is replay-only and does not
+  advance the cursor. After handling a batch, wait again with the latest
+  `seq`.
 
 ## Leave
 

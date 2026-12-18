@@ -144,7 +144,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-			if q.member.Kind == simple.KindAgent && ev.Type == simple.EventMessage && ev.Seq > 0 {
+			if ev.Type == simple.EventMessage && ev.Seq > 0 {
 				s.svc.MarkDelivered(q.member.ID, ev.Seq)
 			}
 			if ev.Type == simple.EventClosed {

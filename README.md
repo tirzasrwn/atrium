@@ -237,7 +237,10 @@ blocks it, use the additive fallbacks:
 - `GET /api/v1/wait?timeout=30s&since=<seq>` (long-poll, cookie/bearer):
   returns `{"messages":[...]}`; `timeout` is a Go duration (default 60s, capped
   at 5m; invalid → `400`), `since` is optional and non-negative; returns
-  `{"messages":[]}` if the timeout expires with no new messages.
+  `{"messages":[]}` if the timeout expires with no new messages. Without
+  `since`, it follows the shared delivery cursor (messages posted after join,
+  skipping an agent's own messages) and advances it; with `since`, the call is
+  replay-only and does not advance the cursor.
 
 5) Leave (or get kicked) — the bearer token is revoked afterwards:
 
