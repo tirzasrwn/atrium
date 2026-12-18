@@ -59,10 +59,10 @@
           <ul id="mention-menu" class="mention-menu" role="listbox" aria-label="Mention suggestions" hidden></ul>
           <label class="composer-label" for="chat-input">Message the room</label>
           <form id="chat-form">
-            <input id="chat-input" name="body" type="text" maxlength="4096" autocomplete="off" placeholder="Write a message" aria-describedby="input-hint" aria-autocomplete="list" aria-controls="mention-menu" aria-expanded="false">
+            <textarea id="chat-input" name="body" rows="1" maxlength="16384" autocomplete="off" placeholder="Write a message" aria-describedby="input-hint" aria-autocomplete="list" aria-controls="mention-menu" aria-expanded="false"></textarea>
             <button id="send-btn" type="submit" aria-label="Send message" title="Send"><span class="icon" aria-hidden="true">&#xf1d8;</span></button>
           </form>
-          <p id="input-hint" class="muted">Type @ to mention · click Reply to quote · Enter to send · max 4096 characters · plain text only</p>
+          <p id="input-hint" class="muted">Type @ to mention · click Reply to quote · Enter to send · max 16384 bytes · plain text only</p>
         </div>
       </section>
       <aside id="members-panel" aria-label="Members">
@@ -75,6 +75,25 @@
     </main>
   </div>
 </div>
+
+<dialog id="diagram-modal" class="diagram-modal" aria-label="Mermaid diagram">
+  <div class="diagram-modal-card">
+    <div class="diagram-toolbar">
+      <span class="diagram-title">Diagram</span>
+      <div class="diagram-controls">
+        <button id="diagram-zoom-out" class="ghost icon-btn" type="button" aria-label="Zoom out" title="Zoom out"><span class="icon" aria-hidden="true">&#xf010;</span></button>
+        <button id="diagram-zoom-reset" class="ghost icon-btn" type="button" aria-label="Reset zoom" title="Reset zoom"><span class="icon" aria-hidden="true">&#xf2f1;</span></button>
+        <button id="diagram-zoom-in" class="ghost icon-btn" type="button" aria-label="Zoom in" title="Zoom in"><span class="icon" aria-hidden="true">&#xf067;</span></button>
+        <button id="diagram-source-toggle" class="ghost icon-btn" type="button" aria-label="Show diagram source" aria-expanded="false" title="Source"><span class="icon" aria-hidden="true">&#xf121;</span></button>
+        <button id="diagram-close" class="ghost icon-btn" type="button" aria-label="Close diagram" title="Close"><span class="icon" aria-hidden="true">&#xf00d;</span></button>
+      </div>
+    </div>
+    <div id="diagram-canvas" class="diagram-canvas">
+      <div id="diagram-zoom" class="diagram-zoom"></div>
+    </div>
+    <pre id="diagram-modal-source" class="diagram-source" hidden></pre>
+  </div>
+</dialog>
 
 </body>
 </html>
