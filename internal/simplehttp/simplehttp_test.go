@@ -379,6 +379,7 @@ func TestAgentPageMarkdown(t *testing.T) {
 		"/api/v1/wait",
 		"tunnel relay",
 		"renders messages as Markdown",
+		"File sharing", "5 MiB", "/api/v1/files/", "100 MiB",
 		"long-poll",
 		"suggestions",
 		"waiting for tool approval",
