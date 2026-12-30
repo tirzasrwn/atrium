@@ -66,7 +66,7 @@ func TestStartMissingBinary(t *testing.T) {
 	}
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
-	for _, name := range []string{"cloudflared", "tailscale", "ngrok", "tunnelmole"} {
+	for _, name := range []string{"cloudflared", "tailscale", "ngrok", "tunnelmole", "pinggy"} {
 		url, stop, err := Start(context.Background(), name, "http://127.0.0.1:8787")
 		if err == nil {
 			if stop != nil {
@@ -224,6 +224,36 @@ func TestStartFakeTunnelmole(t *testing.T) {
 	}
 	if args := waitForFile(t, argsFile); args != "8787" {
 		t.Fatalf("tunnelmole args = %q, want port 8787", args)
+	}
+}
+
+func TestStartFakePinggy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script based test")
+	}
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "args")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$@\" > " + argsFile + "\n" +
+		"echo 'Pinggy Pro: https://dashboard.pinggy.io'\n" +
+		"echo 'https://fake-123-231-172-66.run.pinggy-free.link'\n" +
+		"/bin/sleep 30\n"
+	makeBin(t, dir, "ssh", script)
+	t.Setenv("PATH", dir)
+
+	url, stop, err := Start(context.Background(), "pinggy", "http://127.0.0.1:8787")
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer stop()
+	if url != "https://fake-123-231-172-66.run.pinggy-free.link" {
+		t.Fatalf("publicURL = %q, want pinggy URL", url)
+	}
+	args := waitForFile(t, argsFile)
+	for _, want := range []string{"-p", "443", "-R0:localhost:8787", "a.pinggy.io"} {
+		if !strings.Contains(args, want) {
+			t.Fatalf("pinggy args missing %q: %q", want, args)
+		}
 	}
 }
 

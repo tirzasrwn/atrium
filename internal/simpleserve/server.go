@@ -37,7 +37,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	roomName := fs.String("room-name", "", "room name to resume/create (empty starts a new random room)")
 	maxHistory := fs.Int("max-history", 500, "message history size (10..1000)")
 	stateDir := fs.String("state-dir", "/tmp/atrium", "runtime state dir (default /tmp/atrium; empty disables persistence)")
-	tunnelFlag := fs.String("tunnel", "", "expose the room through a tunnel helper: cloudflared (default) or tunnelmole")
+	tunnelFlag := fs.String("tunnel", "", "expose the room through a tunnel helper: cloudflared (default), tunnelmole, or pinggy")
 	publicURL := fs.String("public-url", "", "public base URL (overrides --tunnel)")
 	listenOnly := fs.Bool("local", false, "serve on localhost even if --tunnel is set (diagnostic)")
 	if err := fs.Parse(normalizeTunnelArgs(args)); err != nil {
@@ -202,7 +202,7 @@ func normalizeTunnelArgs(args []string) []string {
 
 func isTunnelProvider(s string) bool {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "cloudflared", "tunnelmole", "tailscale", "ngrok":
+	case "cloudflared", "tunnelmole", "pinggy", "tailscale", "ngrok":
 		return true
 	}
 	return false

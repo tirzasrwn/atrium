@@ -46,16 +46,18 @@ machine only. To share it over the internet, use a tunnel helper:
 atr serve --tunnel              # cloudflared (default)
 atr serve --tunnel cloudflared  # explicit cloudflared
 atr serve --tunnel tunnelmole   # tunnelmole fallback (open source, no account)
+atr serve --tunnel pinggy       # pinggy over ssh (no account, 60-min sessions)
 ```
 
 If the helper is not installed the server keeps running locally and prints
 an install hint (for `cloudflared` see
 https://developers.cloudflare.com/cloudflare/one/connections/connect-networks/downloads/,
-for `tunnelmole` run `npm install -g tunnelmole`).
+for `tunnelmole` run `npm install -g tunnelmole`, for `pinggy` you need the
+OpenSSH client `ssh`).
 Bringing your own tunnel: `atr serve --public-url https://your-host`.
 
 Flags: `--addr 127.0.0.1:8787 --config-dir ~/.config/atrium --room-name <name>
---max-history 500 --state-dir /tmp/atrium --tunnel [cloudflared|tunnelmole] --public-url <url>`.
+--max-history 500 --state-dir /tmp/atrium --tunnel [cloudflared|tunnelmole|pinggy] --public-url <url>`.
 `--room-name` is empty by default (new random room per start); a non-empty
 name creates or resumes that room.
 
