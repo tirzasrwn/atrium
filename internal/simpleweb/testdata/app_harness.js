@@ -606,6 +606,7 @@ test("WebSocket rejected falls back to HTTP long-poll", async (assert) => {
   await flush(60);
   assert(env.waitCalls.length >= 1, "should call /api/v1/wait after WebSocket fails to open");
   assert(env.waitCalls[0].path.indexOf("/api/v1/wait") === 0, "long-poll path should be /api/v1/wait");
+  assert(env.waitCalls[0].path.indexOf("timeout=20s") > 0, "long-poll timeout must be a Go duration (e.g. 20s)");
   assert(env.waitCalls[0].path.indexOf("since=") > 0, "long-poll should include the since cursor");
   assert(env.feedText().includes("polled hello"), "message returned by long-poll should render");
   assert.strictEqual(env.doc.getElementById("conn-status").textContent, "live", "polling mode should show live status");

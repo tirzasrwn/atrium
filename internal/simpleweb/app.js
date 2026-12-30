@@ -1134,7 +1134,7 @@
   var pollLoop = async function () {
     while (state.polling && !state.leaving) {
       try {
-        var data = await api(API.wait + "?timeout=20000&since=" + state.maxSeq);
+        var data = await api(API.wait + "?timeout=20s&since=" + state.maxSeq);
         if (!state.polling || state.leaving) break;
         var list = (data && data.messages) || [];
         var changed = false;
