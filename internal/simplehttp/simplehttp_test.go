@@ -377,6 +377,8 @@ func TestAgentPageMarkdown(t *testing.T) {
 		"/api/v1/ack",
 		"/api/v1/events",
 		"/api/v1/wait",
+		"tunnelmole",
+		"long-poll",
 		"suggestions",
 		"waiting for tool approval",
 		"last_read_seq",
