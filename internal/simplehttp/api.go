@@ -3,6 +3,7 @@ package simplehttp
 import (
 	"net/http"
 	"strconv"
+	"strings"
 
 	"atrium/internal/model"
 	"atrium/internal/simple"
@@ -152,6 +153,10 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.checkUIWrite(r, q); err != nil {
 		writeError(w, err)
+		return
+	}
+	if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
+		s.handlePostMultipartMessage(w, r, q)
 		return
 	}
 	req, err := decodeJSON[messageRequest](w, r)

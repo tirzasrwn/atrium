@@ -74,6 +74,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/auth/session", s.handleSession)
 	m.HandleFunc("GET /api/v1/messages", s.handleListMessages)
 	m.HandleFunc("POST /api/v1/messages", s.handlePostMessage)
+	m.HandleFunc("GET /api/v1/files/{id}", s.handleGetFile)
 	m.HandleFunc("GET /api/v1/ws", s.handleWS)
 	m.HandleFunc("GET /api/v1/events", s.handleEvents)
 	m.HandleFunc("GET /api/v1/wait", s.handleWait)
