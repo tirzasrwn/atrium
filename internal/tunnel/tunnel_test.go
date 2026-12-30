@@ -31,17 +31,18 @@ func TestDetectOrderAndMissing(t *testing.T) {
 			t.Fatalf("Detect() = %q, %v; want empty,false", name, ok)
 		}
 	})
-	t.Run("ngrok only", func(t *testing.T) {
+	t.Run("removed helpers are ignored", func(t *testing.T) {
 		dir := t.TempDir()
 		makeBin(t, dir, "ngrok", "#!/bin/sh\nexit 0\n")
+		makeBin(t, dir, "tmole", "#!/bin/sh\nexit 0\n")
+		makeBin(t, dir, "ssh", "#!/bin/sh\nexit 0\n")
 		t.Setenv("PATH", dir)
-		if name, ok := Detect(); !ok || name != "ngrok" {
-			t.Fatalf("Detect() = %q, %v; want ngrok,true", name, ok)
+		if name, ok := Detect(); ok || name != "" {
+			t.Fatalf("Detect() = %q, %v; want empty,false", name, ok)
 		}
 	})
-	t.Run("tailscale over ngrok", func(t *testing.T) {
+	t.Run("tailscale only", func(t *testing.T) {
 		dir := t.TempDir()
-		makeBin(t, dir, "ngrok", "#!/bin/sh\nexit 0\n")
 		makeBin(t, dir, "tailscale", "#!/bin/sh\nexit 0\n")
 		t.Setenv("PATH", dir)
 		if name, ok := Detect(); !ok || name != "tailscale" {
@@ -50,7 +51,6 @@ func TestDetectOrderAndMissing(t *testing.T) {
 	})
 	t.Run("cloudflared first", func(t *testing.T) {
 		dir := t.TempDir()
-		makeBin(t, dir, "ngrok", "#!/bin/sh\nexit 0\n")
 		makeBin(t, dir, "tailscale", "#!/bin/sh\nexit 0\n")
 		makeBin(t, dir, "cloudflared", "#!/bin/sh\nexit 0\n")
 		t.Setenv("PATH", dir)
@@ -66,7 +66,7 @@ func TestStartMissingBinary(t *testing.T) {
 	}
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
-	for _, name := range []string{"cloudflared", "tailscale", "ngrok", "tunnelmole", "pinggy"} {
+	for _, name := range []string{"cloudflared", "tailscale"} {
 		url, stop, err := Start(context.Background(), name, "http://127.0.0.1:8787")
 		if err == nil {
 			if stop != nil {
@@ -85,8 +85,10 @@ func TestStartMissingBinary(t *testing.T) {
 			t.Fatalf("%s: error lacks name/install guidance: %v", name, err)
 		}
 	}
-	if _, _, err := Start(context.Background(), "nope", "http://127.0.0.1:8787"); err == nil {
-		t.Fatal("expected error for unsupported helper")
+	for _, name := range []string{"ngrok", "tunnelmole", "pinggy", "nope"} {
+		if _, _, err := Start(context.Background(), name, "http://127.0.0.1:8787"); err == nil {
+			t.Fatalf("%s: expected error for unsupported helper", name)
+		}
 	}
 }
 
@@ -174,100 +176,11 @@ func atoi(s string) int {
 	return n
 }
 
-func TestStartFakeNgrokStdout(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell-script based test")
-	}
-	dir := t.TempDir()
-	argsFile := filepath.Join(dir, "args")
-	script := "#!/bin/sh\n" +
-		"printf '%s\\n' \"$@\" > " + argsFile + "\n" +
-		"echo 'url=https://fake-ngrok.ngrok-free.app'\n" +
-		"/bin/sleep 30\n"
-	makeBin(t, dir, "ngrok", script)
-	t.Setenv("PATH", dir)
-
-	url, stop, err := Start(context.Background(), "ngrok", "http://127.0.0.1:9999")
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer stop()
-	if url != "https://fake-ngrok.ngrok-free.app" {
-		t.Fatalf("publicURL = %q", url)
-	}
-	if args := waitForFile(t, argsFile); args != "http\nhttp://127.0.0.1:9999" {
-		t.Fatalf("ngrok args = %q", args)
-	}
-}
-
-func TestStartFakeTunnelmole(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell-script based test")
-	}
-	dir := t.TempDir()
-	argsFile := filepath.Join(dir, "args")
-	script := "#!/bin/sh\n" +
-		"printf '%s\\n' \"$@\" > " + argsFile + "\n" +
-		"echo 'https://fake-tmole.tunnelmole.net ⟶   http://localhost:8787'\n" +
-		"echo 'Share to Reddit: https://dashboard.tunnelmole.com/share/reddit/abc'\n" +
-		"/bin/sleep 30\n"
-	makeBin(t, dir, "tmole", script)
-	t.Setenv("PATH", dir)
-
-	url, stop, err := Start(context.Background(), "tunnelmole", "http://127.0.0.1:8787")
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer stop()
-	if url != "https://fake-tmole.tunnelmole.net" {
-		t.Fatalf("publicURL = %q, want tunnelmole URL", url)
-	}
-	if args := waitForFile(t, argsFile); args != "8787" {
-		t.Fatalf("tunnelmole args = %q, want port 8787", args)
-	}
-}
-
-func TestStartFakePinggy(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell-script based test")
-	}
-	dir := t.TempDir()
-	argsFile := filepath.Join(dir, "args")
-	termFile := filepath.Join(dir, "term")
-	script := "#!/bin/sh\n" +
-		"printf '%s\\n' \"$@\" > " + argsFile + "\n" +
-		"printf '%s\\n' \"$TERM\" > " + termFile + "\n" +
-		"echo 'Pinggy Pro: https://dashboard.pinggy.io'\n" +
-		"echo 'https://fake-123-231-172-66.run.pinggy-free.link'\n" +
-		"/bin/sleep 30\n"
-	makeBin(t, dir, "ssh", script)
-	t.Setenv("PATH", dir)
-	t.Setenv("TERM", "xterm-256color")
-
-	url, stop, err := Start(context.Background(), "pinggy", "http://127.0.0.1:8787")
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer stop()
-	if url != "https://fake-123-231-172-66.run.pinggy-free.link" {
-		t.Fatalf("publicURL = %q, want pinggy URL", url)
-	}
-	args := waitForFile(t, argsFile)
-	for _, want := range []string{"-p", "443", "-R0:localhost:8787", "a.pinggy.io"} {
-		if !strings.Contains(args, want) {
-			t.Fatalf("pinggy args missing %q: %q", want, args)
-		}
-	}
-	if term := waitForFile(t, termFile); term != "dumb" {
-		t.Fatalf("pinggy TERM = %q, want dumb", term)
-	}
-}
-
 func TestLineCollectorStripsANSI(t *testing.T) {
 	c := &lineCollector{urlCh: make(chan string, 1)}
-	c.write(1, []byte("\x1b[5;4Hhttps://ansi-drawn.tunnelmole.net\x1b[0m\n"))
+	c.write(1, []byte("\x1b[5;4Hhttps://ansi-drawn.trycloudflare.com\x1b[0m\n"))
 	u, ok := c.firstURL()
-	if !ok || u != "https://ansi-drawn.tunnelmole.net" {
+	if !ok || u != "https://ansi-drawn.trycloudflare.com" {
 		t.Fatalf("firstURL = %q, %v; want URL without ANSI escapes", u, ok)
 	}
 }

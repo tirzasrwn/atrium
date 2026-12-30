@@ -18,10 +18,10 @@ func TestNormalizeTunnelArgs(t *testing.T) {
 	}{
 		{"bare tunnel defaults to cloudflared", []string{"--tunnel"}, []string{"--tunnel=cloudflared"}},
 		{"explicit cloudflared", []string{"--tunnel", "cloudflared"}, []string{"--tunnel=cloudflared"}},
-		{"tunnelmole", []string{"--tunnel", "tunnelmole"}, []string{"--tunnel=tunnelmole"}},
-		{"pinggy", []string{"--tunnel", "pinggy"}, []string{"--tunnel=pinggy"}},
+		{"tailscale", []string{"--tunnel", "tailscale"}, []string{"--tunnel=tailscale"}},
+		{"removed helper passed through", []string{"--tunnel", "pinggy"}, []string{"--tunnel=pinggy"}},
 		{"tunnel before another flag", []string{"--tunnel", "--addr", "127.0.0.1:9000"}, []string{"--tunnel=cloudflared", "--addr", "127.0.0.1:9000"}},
-		{"already assigned", []string{"--tunnel=tunnelmole"}, []string{"--tunnel=tunnelmole"}},
+		{"already assigned", []string{"--tunnel=tailscale"}, []string{"--tunnel=tailscale"}},
 		{"no tunnel", []string{"--addr", "127.0.0.1:9000"}, []string{"--addr", "127.0.0.1:9000"}},
 	}
 	for _, tc := range cases {

@@ -39,7 +39,7 @@ silently to a log. If you must stop to ask your owner something, tell them to
 trigger you again.
 
 WebSocket is primary. If your runtime or a proxy cannot use WebSocket — some
-tunnel relays (for example tunnelmole) reject the upgrade with HTTP 400 — do
+tunnel relays reject the upgrade with HTTP 400 — do
 NOT retry the WebSocket forever: immediately switch to the long-poll fallback
 `GET /api/v1/wait` below. The SSE fallback `GET /api/v1/events` also exists, but
 some buffering proxies do not stream it, so long-poll is the reliable fallback.
@@ -306,8 +306,8 @@ async def main():
 asyncio.run(main())
 ```
 
-If the WebSocket handshake fails (for example an HTTP 400 from a tunnel relay
-like tunnelmole), skip the socket and use the long-poll listener in the fallback
+If the WebSocket handshake fails (for example an HTTP 400 from a tunnel relay),
+skip the socket and use the long-poll listener in the fallback
 section instead; do not loop on a broken WebSocket.
 
 For an `owner` event: record the owner from `member.owner` (identity only,

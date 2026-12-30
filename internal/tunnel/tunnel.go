@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"net/url"
-	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -19,10 +18,10 @@ const (
 	maxLogBytes  = 8 << 10
 )
 
-var candidates = []string{"cloudflared", "tailscale", "ngrok", "tunnelmole", "pinggy"}
+var candidates = []string{"cloudflared", "tailscale"}
 
 // Detect returns the first available tunnel helper in preference order:
-// cloudflared, tailscale, ngrok, tunnelmole, pinggy.
+// cloudflared, tailscale.
 func Detect() (string, bool) {
 	for _, name := range candidates {
 		if _, err := helperBinary(name); err == nil {
@@ -32,25 +31,8 @@ func Detect() (string, bool) {
 	return "", false
 }
 
-// helperBinary resolves the executable for a tunnel helper name. tunnelmole
-// ships two CLI names (tmole and tunnelmole); prefer the short one. pinggy
-// uses the system OpenSSH client.
+// helperBinary resolves the executable for a tunnel helper name.
 func helperBinary(name string) (string, error) {
-	switch name {
-	case "tunnelmole":
-		for _, bin := range []string{"tmole", "tunnelmole"} {
-			if p, err := exec.LookPath(bin); err == nil {
-				return p, nil
-			}
-		}
-		return "", fmt.Errorf("%s not found in PATH; %s", name, installHint(name))
-	case "pinggy":
-		p, err := exec.LookPath("ssh")
-		if err != nil {
-			return "", fmt.Errorf("%s needs the OpenSSH client (ssh) in PATH; %s: %w", name, installHint(name), err)
-		}
-		return p, nil
-	}
 	p, err := exec.LookPath(name)
 	if err != nil {
 		return "", fmt.Errorf("%s not found in PATH; %s: %w", name, installHint(name), err)
@@ -64,90 +46,25 @@ func installHint(name string) string {
 		return "install cloudflared from https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/ (or pass --public-url if you run a tunnel yourself)"
 	case "tailscale":
 		return "install tailscale from https://tailscale.com/download (or pass --public-url if you run a tunnel yourself)"
-	case "ngrok":
-		return "install ngrok from https://ngrok.com/download (or pass --public-url if you run a tunnel yourself)"
-	case "tunnelmole":
-		return "install tunnelmole with \"npm install -g tunnelmole\" (or run \"npx tunnelmole <port>\" and pass --public-url https://<host>)"
-	case "pinggy":
-		return "install the OpenSSH client (ssh); pinggy runs \"ssh -p 443 -R0:localhost:<port> a.pinggy.io\" (or pass --public-url https://<host> if you run a tunnel yourself)"
 	default:
-		return "install cloudflared, tunnelmole, pinggy, tailscale, or ngrok (or pass --public-url if you run a tunnel yourself)"
+		return "install cloudflared or tailscale (or pass --public-url if you run a tunnel yourself)"
 	}
-}
-
-func portFromURL(localURL string) (string, error) {
-	u, err := url.Parse(localURL)
-	if err != nil {
-		return "", fmt.Errorf("parse local URL %q: %w", localURL, err)
-	}
-	port := u.Port()
-	if port == "" {
-		if u.Scheme == "https" {
-			port = "443"
-		} else {
-			port = "80"
-		}
-	}
-	return port, nil
 }
 
 func argsFor(name, localURL string) ([]string, error) {
 	switch name {
 	case "cloudflared":
 		return []string{"tunnel", "--url", localURL}, nil
-	case "ngrok":
-		return []string{"http", localURL}, nil
 	case "tailscale":
 		return []string{"funnel", localURL}, nil
-	case "tunnelmole":
-		port, err := portFromURL(localURL)
-		if err != nil {
-			return nil, err
-		}
-		return []string{port}, nil
-	case "pinggy":
-		port, err := portFromURL(localURL)
-		if err != nil {
-			return nil, err
-		}
-		return []string{
-			"-tt",
-			"-o", "StrictHostKeyChecking=no",
-			"-o", "UserKnownHostsFile=/dev/null",
-			"-o", "ServerAliveInterval=30",
-			"-o", "ServerAliveCountMax=3",
-			"-p", "443",
-			"-R0:localhost:" + port,
-			"a.pinggy.io",
-		}, nil
 	default:
-		return nil, fmt.Errorf("unsupported tunnel helper %q; supported helpers: cloudflared, tunnelmole, pinggy, tailscale, ngrok; %s", name, installHint(""))
+		return nil, fmt.Errorf("unsupported tunnel helper %q; supported helpers: cloudflared, tailscale; %s", name, installHint(""))
 	}
 }
 
-// commandEnv returns overrides for helpers that misbehave in a real terminal.
-// Pinggy draws a full-screen TUI (cursor-positioning escapes, no newlines)
-// when TERM is a capable terminal, which hides the URL from the line parser;
-// TERM=dumb makes it print plain URL lines instead.
-func commandEnv(name string) []string {
-	if name != "pinggy" {
-		return nil
-	}
-	env := os.Environ()
-	out := make([]string, 0, len(env)+1)
-	for _, kv := range env {
-		if strings.HasPrefix(kv, "TERM=") {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return append(out, "TERM=dumb")
-}
-
-// Start launches the named tunnel helper (cloudflared, tunnelmole, pinggy,
-// tailscale, or ngrok) and waits for it to report a public https:// URL on
-// stdout or stderr. On success, stop terminates the process and waits for it
-// to exit.
+// Start launches the named tunnel helper (cloudflared or tailscale) and waits
+// for it to report a public https:// URL on stdout or stderr. On success, stop
+// terminates the process and waits for it to exit.
 func Start(ctx context.Context, name, localURL string) (publicURL string, stop func(), err error) {
 	args, err := argsFor(name, localURL)
 	if err != nil {
@@ -159,9 +76,6 @@ func Start(ctx context.Context, name, localURL string) (publicURL string, stop f
 	}
 
 	cmd := exec.CommandContext(ctx, bin, args...)
-	if env := commandEnv(name); env != nil {
-		cmd.Env = env
-	}
 	configureProcessGroup(cmd)
 
 	lines := &lineCollector{urlCh: make(chan string, 1)}
@@ -327,25 +241,13 @@ func stripANSI(s string) string {
 var tunnelHostSuffixes = []string{
 	".trycloudflare.com",
 	".cfargotunnel.com",
-	".ngrok-free.app",
-	".ngrok-free.dev",
-	".ngrok.io",
-	".ngrok.app",
 	".ts.net",
-	".tunnelmole.net",
-	".tunnelmole.com",
-	".pinggy-free.link",
-	".free.pinggy.net",
-	".pinggy.link",
 }
 
 var ignoredTunnelHosts = []string{
 	"cloudflare.com",
 	"github.com",
 	"tailscale.com",
-	"ngrok.com",
-	"dashboard.tunnelmole.com",
-	"pinggy.io",
 }
 
 func isTunnelHost(host string) bool {
