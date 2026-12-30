@@ -49,13 +49,13 @@ func TestDetectOrderAndMissing(t *testing.T) {
 			t.Fatalf("Detect() = %q, %v; want tailscale,true", name, ok)
 		}
 	})
-	t.Run("cloudflared first", func(t *testing.T) {
+	t.Run("tailscale first", func(t *testing.T) {
 		dir := t.TempDir()
-		makeBin(t, dir, "tailscale", "#!/bin/sh\nexit 0\n")
 		makeBin(t, dir, "cloudflared", "#!/bin/sh\nexit 0\n")
+		makeBin(t, dir, "tailscale", "#!/bin/sh\nexit 0\n")
 		t.Setenv("PATH", dir)
-		if name, ok := Detect(); !ok || name != "cloudflared" {
-			t.Fatalf("Detect() = %q, %v; want cloudflared,true", name, ok)
+		if name, ok := Detect(); !ok || name != "tailscale" {
+			t.Fatalf("Detect() = %q, %v; want tailscale,true", name, ok)
 		}
 	})
 }

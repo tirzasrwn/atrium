@@ -16,11 +16,11 @@ func TestNormalizeTunnelArgs(t *testing.T) {
 		in   []string
 		want []string
 	}{
-		{"bare tunnel defaults to cloudflared", []string{"--tunnel"}, []string{"--tunnel=cloudflared"}},
+		{"bare tunnel defaults to tailscale", []string{"--tunnel"}, []string{"--tunnel=tailscale"}},
+		{"explicit tailscale", []string{"--tunnel", "tailscale"}, []string{"--tunnel=tailscale"}},
 		{"explicit cloudflared", []string{"--tunnel", "cloudflared"}, []string{"--tunnel=cloudflared"}},
-		{"tailscale", []string{"--tunnel", "tailscale"}, []string{"--tunnel=tailscale"}},
 		{"removed helper passed through", []string{"--tunnel", "pinggy"}, []string{"--tunnel=pinggy"}},
-		{"tunnel before another flag", []string{"--tunnel", "--addr", "127.0.0.1:9000"}, []string{"--tunnel=cloudflared", "--addr", "127.0.0.1:9000"}},
+		{"tunnel before another flag", []string{"--tunnel", "--addr", "127.0.0.1:9000"}, []string{"--tunnel=tailscale", "--addr", "127.0.0.1:9000"}},
 		{"already assigned", []string{"--tunnel=tailscale"}, []string{"--tunnel=tailscale"}},
 		{"no tunnel", []string{"--addr", "127.0.0.1:9000"}, []string{"--addr", "127.0.0.1:9000"}},
 	}

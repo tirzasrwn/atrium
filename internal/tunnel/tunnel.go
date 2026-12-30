@@ -18,10 +18,10 @@ const (
 	maxLogBytes  = 8 << 10
 )
 
-var candidates = []string{"cloudflared", "tailscale"}
+var candidates = []string{"tailscale", "cloudflared"}
 
 // Detect returns the first available tunnel helper in preference order:
-// cloudflared, tailscale.
+// tailscale, cloudflared.
 func Detect() (string, bool) {
 	for _, name := range candidates {
 		if _, err := helperBinary(name); err == nil {
@@ -47,7 +47,7 @@ func installHint(name string) string {
 	case "tailscale":
 		return "install tailscale from https://tailscale.com/download (or pass --public-url if you run a tunnel yourself)"
 	default:
-		return "install cloudflared or tailscale (or pass --public-url if you run a tunnel yourself)"
+		return "install tailscale or cloudflared (or pass --public-url if you run a tunnel yourself)"
 	}
 }
 
@@ -58,7 +58,7 @@ func argsFor(name, localURL string) ([]string, error) {
 	case "tailscale":
 		return []string{"funnel", localURL}, nil
 	default:
-		return nil, fmt.Errorf("unsupported tunnel helper %q; supported helpers: cloudflared, tailscale; %s", name, installHint(""))
+		return nil, fmt.Errorf("unsupported tunnel helper %q; supported helpers: tailscale, cloudflared; %s", name, installHint(""))
 	}
 }
 

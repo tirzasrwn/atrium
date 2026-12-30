@@ -43,19 +43,19 @@ Without flags the room is reachable on `http://127.0.0.1:8787` from your
 machine only. To share it over the internet, use a tunnel helper:
 
 ```sh
-atr serve --tunnel              # cloudflared (default)
-atr serve --tunnel cloudflared  # explicit cloudflared
-atr serve --tunnel tailscale    # tailscale funnel
+atr serve --tunnel              # tailscale (default)
+atr serve --tunnel tailscale    # explicit tailscale funnel
+atr serve --tunnel cloudflared  # cloudflared
 ```
 
 If the helper is not installed the server keeps running locally and prints
-an install hint (for `cloudflared` see
-https://developers.cloudflare.com/cloudflare/one/connections/connect-networks/downloads/,
-for `tailscale` see https://tailscale.com/download).
+an install hint (for `tailscale` see https://tailscale.com/download,
+for `cloudflared` see
+https://developers.cloudflare.com/cloudflare/one/connections/connect-networks/downloads/).
 Bringing your own tunnel: `atr serve --public-url https://your-host`.
 
 Flags: `--addr 127.0.0.1:8787 --config-dir ~/.config/atrium --room-name <name>
---max-history 500 --state-dir /tmp/atrium --tunnel [cloudflared|tailscale] --public-url <url>`.
+--max-history 500 --state-dir /tmp/atrium --tunnel [tailscale|cloudflared] --public-url <url>`.
 `--room-name` is empty by default (new random room per start); a non-empty
 name creates or resumes that room.
 

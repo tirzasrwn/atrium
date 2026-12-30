@@ -1,6 +1,6 @@
 // Package simpleserve wires the v1-simple chat room: stable link tokens from
 // room.json, runtime state persisted under --state-dir (default /tmp/atrium),
-// HTTP/SSE server, and tunnel helpers (cloudflared default, tailscale).
+// HTTP/SSE server, and tunnel helpers (tailscale default, cloudflared).
 package simpleserve
 
 import (
@@ -37,7 +37,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	roomName := fs.String("room-name", "", "room name to resume/create (empty starts a new random room)")
 	maxHistory := fs.Int("max-history", 500, "message history size (10..1000)")
 	stateDir := fs.String("state-dir", "/tmp/atrium", "runtime state dir (default /tmp/atrium; empty disables persistence)")
-	tunnelFlag := fs.String("tunnel", "", "expose the room through a tunnel helper: cloudflared (default) or tailscale")
+	tunnelFlag := fs.String("tunnel", "", "expose the room through a tunnel helper: tailscale (default) or cloudflared")
 	publicURL := fs.String("public-url", "", "public base URL (overrides --tunnel)")
 	listenOnly := fs.Bool("local", false, "serve on localhost even if --tunnel is set (diagnostic)")
 	if err := fs.Parse(normalizeTunnelArgs(args)); err != nil {
@@ -45,7 +45,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	tunnelName := strings.ToLower(strings.TrimSpace(*tunnelFlag))
 	if tunnelName == "true" {
-		tunnelName = "cloudflared"
+		tunnelName = "tailscale"
 	}
 	if tunnelName == "false" {
 		tunnelName = ""
@@ -180,7 +180,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 }
 
 // normalizeTunnelArgs rewrites the optional-value --tunnel flag so that
-// `--tunnel` alone selects cloudflared, while `--tunnel <helper>` selects that
+// `--tunnel` alone selects tailscale, while `--tunnel <helper>` selects that
 // helper. Go's flag package cannot express an optional string value directly.
 func normalizeTunnelArgs(args []string) []string {
 	out := make([]string, 0, len(args))
@@ -191,7 +191,7 @@ func normalizeTunnelArgs(args []string) []string {
 				out = append(out, "--tunnel="+args[i+1])
 				i++
 			} else {
-				out = append(out, "--tunnel=cloudflared")
+				out = append(out, "--tunnel=tailscale")
 			}
 			continue
 		}
