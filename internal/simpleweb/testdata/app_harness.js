@@ -775,6 +775,52 @@ test("MD-inline: mention highlight outside code, not inside", async (assert) => 
   assert(badge.hidden === false && String(badge.textContent).includes("1 mention"), "mention alert still triggers");
 });
 
+test("MD-mermaid: mixed markdown and mermaid", async (assert) => {
+  const mermaidMock = {
+    initialize() {},
+    render(id, src) { return Promise.resolve({ svg: '<svg data-src="' + src.replace(/"/g, "&quot;") + '"></svg>' }); }
+  };
+  const env = await createApp({
+    mermaid: mermaidMock,
+    historyMessages: [{
+      id: "mm1", seq: 1, from_id: "hum_a", from: "Alice", from_kind: "human",
+      body: "**before**\n\n```mermaid\nflowchart LR\n  A-->B\n```\n\n- after",
+      created_at: "2026-12-18T00:00:01Z"
+    }]
+  });
+  await flush(50);
+  const feed = env.doc.getElementById("feed");
+  const strong = byTag(feed, "STRONG");
+  assert(strong.some((n) => textOf(n) === "before"), "markdown before mermaid renders as STRONG");
+  assert.strictEqual(feed.querySelectorAll(".mermaid-block").length, 1, "mermaid block still renders");
+  assert(byTag(feed, "LI").some((n) => textOf(n) === "after"), "markdown after mermaid renders as LI");
+  assert(findAll(feed, (n) => n.nodeType === 1 && n.classList &&
+    typeof n.classList.contains === "function" && n.classList.contains("msg-mermaid")).length >= 1, "msg-mermaid class kept");
+});
+
+test("MD-mermaid: markdown around mermaid still renders mention", async (assert) => {
+  const mermaidMock = {
+    initialize() {},
+    render(id, src) { return Promise.resolve({ svg: '<svg data-src="' + src.replace(/"/g, "&quot;") + '"></svg>' }); }
+  };
+  const env = await createApp({
+    mermaid: mermaidMock,
+    participants: [{ id: "hum_b", name: "Bob", kind: "human" }],
+    historyMessages: [{
+      id: "mm2", seq: 1, from_id: "hum_a", from: "Alice", from_kind: "human",
+      body: "@Bob **hi**\n\n```mermaid\nflowchart LR\n  A-->B\n```",
+      created_at: "2026-12-18T00:00:01Z"
+    }]
+  });
+  await flush(50);
+  const feed = env.doc.getElementById("feed");
+  const mentions = findAll(feed, (n) => n.nodeType === 1 &&
+    String(n.className || "").split(/\s+/).includes("mention"));
+  assert(mentions.some((n) => textOf(n) === "@Bob"), "mention before mermaid is highlighted");
+  assert(byTag(feed, "STRONG").some((n) => textOf(n) === "hi"), "bold before mermaid renders");
+  assert.strictEqual(feed.querySelectorAll(".mermaid-block").length, 1, "mermaid still renders");
+});
+
 test("MD-inline: escapes", async (assert) => {
   const env = await createApp({ historyMessages: [] });
   env.emit(msg("mi5", 1, "hum_a", "Alice", "ci5", "\\*not italic\\*"));
