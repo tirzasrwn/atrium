@@ -6,6 +6,7 @@
     messages: "/api/v1/messages",
     history: "/api/v1/messages?limit=200",
     events: "/api/v1/ws",
+    wait: "/api/v1/wait",
     leave: "/api/v1/leave",
     participants: "/api/v1/participants",
     heartbeat: "/api/v1/heartbeat",
@@ -54,6 +55,7 @@
     presenceTimer: null,
     heartbeatTimer: null,
     es: null,
+    polling: false,
     reconnectDelay: 750,
     reconnectTimer: null,
     leaving: false,
@@ -1067,12 +1069,14 @@
       ws = new WebSocket(wsURL(API.events));
     } catch (err) {
       void err;
-      scheduleReconnect();
+      startPolling();
       return;
     }
+    var opened = false;
     state.es = ws;
     ws.onopen = function () {
       if (state.es !== ws) return;
+      opened = true;
       state.reconnectDelay = 750;
       connectionStatus("live", "live");
       maybeAck();
@@ -1088,6 +1092,13 @@
     ws.onclose = function () {
       if (state.es !== ws) return;
       state.es = null;
+      // A socket that never opened (e.g. a tunnel relay that rejects
+      // WebSocket upgrades) falls back to HTTP long-polling instead of
+      // retrying forever.
+      if (!opened) {
+        startPolling();
+        return;
+      }
       connectionStatus("offline", "offline");
       scheduleReconnect();
     };
@@ -1097,6 +1108,7 @@
   };
 
   var stopEvents = function () {
+    state.polling = false;
     if (state.es) {
       try { state.es.close(); } catch (err) { void err; }
       state.es = null;
@@ -1104,6 +1116,51 @@
     if (state.reconnectTimer) {
       clearTimeout(state.reconnectTimer);
       state.reconnectTimer = null;
+    }
+  };
+
+  // HTTP long-poll fallback for relays that cannot upgrade to WebSocket.
+  var startPolling = function () {
+    if (state.polling || state.leaving) return;
+    state.polling = true;
+    state.reconnectDelay = 750;
+    connectionStatus("live", "live");
+    maybeAck();
+    void refetchHistory();
+    void refreshSnapshot();
+    void pollLoop();
+  };
+
+  var pollLoop = async function () {
+    while (state.polling && !state.leaving) {
+      try {
+        var data = await api(API.wait + "?timeout=20000&since=" + state.maxSeq);
+        if (!state.polling || state.leaving) break;
+        var list = (data && data.messages) || [];
+        var changed = false;
+        for (var i = 0; i < list.length; i++) {
+          var m = list[i];
+          if (!validMessage(m)) continue;
+          if (addMessage(m)) {
+            var wasHidden = document.visibilityState === "hidden";
+            var atBottom = nearBottom($("feed"));
+            changed = true;
+            if (mentionsMe(m) && (wasHidden || !atBottom)) {
+              bumpMentionAlert(m.id);
+            }
+          }
+        }
+        if (changed) renderFeed();
+      } catch (err) {
+        if (!state.polling || state.leaving) break;
+        if (err && (err.code === "unauthorized" || err.code === "invalid_token")) {
+          void onClosedEvent();
+          break;
+        }
+        connectionStatus("retry", "offline");
+        await new Promise(function (resolve) { setTimeout(resolve, 1500); });
+        if (state.polling && !state.leaving) connectionStatus("live", "live");
+      }
     }
   };
 

@@ -185,6 +185,7 @@ async function createApp(options) {
     doc,
     location: locationObj,
     fetchCalls: [],
+    waitCalls: [],
     historyCalls: [],
     historyPlan: [],
     ws: null,
@@ -211,6 +212,11 @@ async function createApp(options) {
     }
     if (path === "/api/v1/participants") {
       return Promise.resolve(fakeResponse({ members: participants }));
+    }
+    if (path.indexOf("/api/v1/wait") === 0) {
+      env.waitCalls.push({ path, options: fetchOptions });
+      if (opts.waitHandler) return opts.waitHandler(env, path, fetchOptions);
+      return Promise.resolve(fakeResponse({ messages: [] }));
     }
     if (path.indexOf("/api/v1/messages") === 0) {
       env.historyCalls.push({ path, options: fetchOptions });
@@ -302,7 +308,7 @@ async function createApp(options) {
     (docListeners[type] || []).slice().forEach((fn) => fn(ev || {}));
   };
 
-  if (env.ws && env.ws.onopen) {
+  if (opts.autoOpen !== false && env.ws && env.ws.onopen) {
     env.open();
     await flush(30);
   }
@@ -574,6 +580,35 @@ test("theme toggle switches light/dark and persists cookie", async (assert) => {
   doc.themeButtons[0].dispatchEvent("click", {});
   assert.strictEqual(doc.documentElement.getAttribute("data-theme"), "light", "second click should switch back to light");
   assert(doc.cookie.indexOf("atrium_theme=light") >= 0, "light theme should persist in cookie");
+});
+
+test("WebSocket rejected falls back to HTTP long-poll", async (assert) => {
+  let waited = false;
+  const env = await createApp({
+    autoOpen: false,
+    historyMessages: [],
+    waitHandler: (e, path) => {
+      if (!waited) {
+        waited = true;
+        return Promise.resolve(fakeResponse({
+          messages: [{
+            id: "m1", seq: 1, client_id: "c1", from_id: "hum_a", from: "Alice",
+            from_kind: "human", body: "polled hello", created_at: "2026-12-18T00:00:00Z"
+          }]
+        }));
+      }
+      // Keep the second long-poll pending so the loop does not spin.
+      return new Promise(() => {});
+    }
+  });
+  assert(env.ws, "WebSocket should be attempted first");
+  env.ws.onclose({});
+  await flush(60);
+  assert(env.waitCalls.length >= 1, "should call /api/v1/wait after WebSocket fails to open");
+  assert(env.waitCalls[0].path.indexOf("/api/v1/wait") === 0, "long-poll path should be /api/v1/wait");
+  assert(env.waitCalls[0].path.indexOf("since=") > 0, "long-poll should include the since cursor");
+  assert(env.feedText().includes("polled hello"), "message returned by long-poll should render");
+  assert.strictEqual(env.doc.getElementById("conn-status").textContent, "live", "polling mode should show live status");
 });
 
 async function main() {
