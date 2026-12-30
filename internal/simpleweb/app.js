@@ -686,11 +686,134 @@
   var MD_OL = /^\s*\d+[.)]\s+(.*)$/;
   var MD_QUOTE = /^\s*>\s?(.*)$/;
 
-  var renderInline = function (parent, text) {
+  var MD_ESCAPABLE = "\\*_~`[]\\";
+  var isMdWordChar = function (ch) {
+    return /[A-Za-z0-9_]/.test(ch || "");
+  };
+  var findSingleMarker = function (s, marker, start, underscore) {
+    var from = start;
+    while (from < s.length) {
+      var idx = s.indexOf(marker, from);
+      if (idx < 0) return -1;
+      var prev = idx > 0 ? s.charAt(idx - 1) : "";
+      var next = idx + 1 < s.length ? s.charAt(idx + 1) : "";
+      if (prev === marker || next === marker) {
+        from = idx + 1;
+        continue;
+      }
+      if (underscore && isMdWordChar(next)) {
+        from = idx + 1;
+        continue;
+      }
+      return idx;
+    }
+    return -1;
+  };
+
+  var renderInlineLine = function (parent, line, opts) {
+    var options = opts || {};
+    var allowLinks = options.allowLinks !== false;
+    var s = String(line || "");
+    var buf = "";
+    var i = 0;
+    var flush = function () {
+      if (!buf) return;
+      appendTextWithMentions(parent, buf);
+      buf = "";
+    };
+    while (i < s.length) {
+      var ch = s.charAt(i);
+      if (ch === "\\" && i + 1 < s.length && MD_ESCAPABLE.indexOf(s.charAt(i + 1)) >= 0) {
+        flush();
+        parent.appendChild(document.createTextNode(s.charAt(i + 1)));
+        i += 2;
+        continue;
+      }
+      if (ch === "`" && s.charAt(i - 1) !== "`" && s.charAt(i + 1) !== "`") {
+        var codeEnd = s.indexOf("`", i + 1);
+        if (codeEnd > i + 1 && s.charAt(codeEnd + 1) !== "`") {
+          flush();
+          var code = el("code");
+          code.textContent = s.slice(i + 1, codeEnd);
+          parent.appendChild(code);
+          i = codeEnd + 1;
+          continue;
+        }
+      }
+      if (allowLinks && ch === "[") {
+        var lm = /^\[([^\]]+)\]\(([^)]*)\)/.exec(s.slice(i));
+        if (lm) {
+          var url = lm[2].trim();
+          if (/^(https?:|mailto:)/i.test(url)) {
+            flush();
+            var a = document.createElement("a");
+            a.setAttribute("href", url);
+            a.setAttribute("target", "_blank");
+            a.setAttribute("rel", "noopener noreferrer nofollow");
+            renderInlineLine(a, lm[1], { allowLinks: false });
+            parent.appendChild(a);
+            i += lm[0].length;
+            continue;
+          }
+          buf += lm[0];
+          i += lm[0].length;
+          continue;
+        }
+      }
+      var two = s.slice(i, i + 2);
+      if (two === "**" || two === "__" || two === "~~") {
+        var openerBlocked = (ch === "_" && isMdWordChar(s.charAt(i - 1)));
+        if (!openerBlocked && s.charAt(i + 2) !== ch) {
+          var close = -1;
+          var from = i + 2;
+          while (from < s.length) {
+            var idx = s.indexOf(two, from);
+            if (idx < 0) break;
+            if (s.charAt(idx - 1) === ch || s.charAt(idx + 2) === ch) {
+              from = idx + 1;
+              continue;
+            }
+            if (ch === "_" && isMdWordChar(s.charAt(idx + 2))) {
+              from = idx + 1;
+              continue;
+            }
+            close = idx;
+            break;
+          }
+          if (close > i + 2) {
+            flush();
+            var strong = el(two === "~~" ? "del" : "strong");
+            renderInlineLine(strong, s.slice(i + 2, close), { allowLinks: allowLinks });
+            parent.appendChild(strong);
+            i = close + 2;
+            continue;
+          }
+        }
+      }
+      if ((ch === "*" || ch === "_") && s.charAt(i - 1) !== ch && s.charAt(i + 1) !== ch) {
+        if (ch !== "_" || !isMdWordChar(s.charAt(i - 1))) {
+          var singleEnd = findSingleMarker(s, ch, i + 1, ch === "_");
+          if (singleEnd > i + 1) {
+            flush();
+            var em = el("em");
+            renderInlineLine(em, s.slice(i + 1, singleEnd), { allowLinks: allowLinks });
+            parent.appendChild(em);
+            i = singleEnd + 1;
+            continue;
+          }
+        }
+      }
+      buf += ch;
+      i++;
+    }
+    flush();
+  };
+
+  var renderInline = function (parent, text, opts) {
     var parts = String(text || "").split("\n");
     for (var i = 0; i < parts.length; i++) {
       if (i > 0) parent.appendChild(el("br"));
-      appendTextWithMentions(parent, parts[i]);
+      renderInlineLine(parent, parts[i], opts);
     }
   };
 

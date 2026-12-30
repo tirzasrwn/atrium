@@ -694,6 +694,96 @@ test("MD-block: punctuation-only message is literal text", async (assert) => {
   assert.strictEqual(byTag(feed, "BLOCKQUOTE").length, 1, "empty quote renders as blockquote without crashing");
 });
 
+test("MD-inline: emphasis code strike", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  env.emit(msg("mi1", 1, "hum_a", "Alice", "ci1", "**bold** *ital* ~~gone~~ `code`"));
+  await flush();
+  const body = lastMsgBody(env);
+  const strong = byTag(body, "STRONG");
+  assert.strictEqual(strong.length, 1, "should render STRONG");
+  assert.strictEqual(textOf(strong[0]), "bold", "STRONG text");
+  const em = byTag(body, "EM");
+  assert.strictEqual(em.length, 1, "should render EM");
+  assert.strictEqual(textOf(em[0]), "ital", "EM text");
+  const del = byTag(body, "DEL");
+  assert.strictEqual(del.length, 1, "should render DEL");
+  assert.strictEqual(textOf(del[0]), "gone", "DEL text");
+  const code = byTag(body, "CODE");
+  assert.strictEqual(code.length, 1, "should render inline CODE");
+  assert.strictEqual(textOf(code[0]), "code", "CODE text");
+  assert(!textOf(body).includes("**"), "no literal ** left in text");
+  assert(!textOf(body).includes("~~"), "no literal ~~ left in text");
+});
+
+test("MD-inline: raw html is text", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  const body = "<script>alert(1)</script> <img src=x onerror=alert(1)>";
+  env.emit(msg("mi2", 1, "hum_a", "Alice", "ci2", body));
+  await flush();
+  const feed = env.doc.getElementById("feed");
+  assert.strictEqual(byTag(feed, "SCRIPT").length, 0, "must not create SCRIPT elements");
+  assert.strictEqual(byTag(feed, "IMG").length, 0, "must not create IMG elements");
+  assert(textOf(feed).includes(body), "raw html should appear as literal text");
+});
+
+test("MD-inline: safe and unsafe links", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  env.emit(msg("mi3", 1, "hum_a", "Alice", "ci3",
+    "[good](https://example.com/a?b=1) [bad](javascript:alert(1)) [weird](  JaVaScRiPt:x ) [mail](mailto:a@b.c)"));
+  await flush();
+  const body = lastMsgBody(env);
+  const links = byTag(body, "A");
+  assert.strictEqual(links.length, 2, "only two safe links become anchors");
+  const hrefs = links.map((a) => a.getAttribute("href")).sort();
+  assert.strictEqual(hrefs.join("|"), "https://example.com/a?b=1|mailto:a@b.c", "anchor hrefs");
+  links.forEach((a) => {
+    assert.strictEqual(a.getAttribute("target"), "_blank", "target=_blank");
+    assert.strictEqual(a.getAttribute("rel"), "noopener noreferrer nofollow", "rel is safe");
+  });
+  assert(!links.some((a) => String(a.getAttribute("href") || "").toLowerCase().startsWith("javascript:")),
+    "no javascript href");
+  const txt = textOf(body);
+  assert(txt.includes("[bad](javascript:alert(1))"), "unsafe javascript link stays literal");
+  assert(txt.includes("[weird](  JaVaScRiPt:x )"), "whitespace/mixed-case unsafe link stays literal");
+});
+
+test("MD-inline: mention highlight outside code, not inside", async (assert) => {
+  const env = await createApp({
+    historyMessages: [],
+    session: { member: { id: "hum_me", name: "Bob", kind: "human", online: true }, room: { id: "room1", name: "Room One" }, csrf_token: "csrf" },
+    participants: [{ id: "hum_b", name: "Bob", kind: "human" }]
+  });
+  env.doc.visibilityState = "hidden";
+  env.emit(msg("mi4", 1, "hum_a", "Alice", "ci4",
+    "@Bob hi `@Bob` [@Bob](https://example.com/@Bob)\n\n```\n@Bob\n```"));
+  await flush();
+  const body = lastMsgBody(env);
+  const mentions = findAll(body, (n) => n.nodeType === 1 &&
+    String(n.className || "").split(/\s+/).includes("mention"));
+  assert(mentions.length >= 2, "top-level and link-label mentions should highlight");
+  mentions.forEach((sp) => {
+    let p = sp.parentNode;
+    while (p && p !== body) {
+      const tag = String(p.tagName || "").toUpperCase();
+      assert(tag !== "CODE" && tag !== "PRE", "mention span must not be inside code/pre");
+      p = p.parentNode;
+    }
+  });
+  assert.strictEqual(findAll(body, (n) => n.nodeType === 1 && String(n.tagName || "").toUpperCase() === "CODE")
+    .some((c) => byTag(c, "SPAN").length > 0), false, "no span inside inline/fenced code");
+  const badge = env.doc.getElementById("mention-badge");
+  assert(badge.hidden === false && String(badge.textContent).includes("1 mention"), "mention alert still triggers");
+});
+
+test("MD-inline: escapes", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  env.emit(msg("mi5", 1, "hum_a", "Alice", "ci5", "\\*not italic\\*"));
+  await flush();
+  const body = lastMsgBody(env);
+  assert.strictEqual(byTag(body, "EM").length, 0, "escaped markers must not create EM");
+  assert.strictEqual(textOf(body), "*not italic*", "escaped asterisks render literally");
+});
+
 async function main() {
   let failed = 0;
   for (const t of tests) {
