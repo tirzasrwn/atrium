@@ -286,6 +286,51 @@
     return s.slice(0, maxLen - 1).trim() + "…";
   };
 
+  var formatFileSize = function (bytes) {
+    var n = Number(bytes);
+    if (!isFinite(n) || n < 0) n = 0;
+    if (n < 1024) return Math.round(n) + " B";
+    var units = ["KiB", "MiB", "GiB", "TiB"];
+    var value = n;
+    var unit = "B";
+    for (var i = 0; i < units.length; i++) {
+      value = value / 1024;
+      unit = units[i];
+      if (value < 1024) break;
+    }
+    return value.toFixed(1) + " " + unit;
+  };
+
+  var replySnippet = function (rep) {
+    if (!rep) return "";
+    var text = snippet(rep.body, 120);
+    if (text) return text;
+    if (rep.attachment && rep.attachment.name) return "📎 " + rep.attachment.name;
+    return "";
+  };
+
+  var attachmentCard = function (att) {
+    var card = el("div", "attachment");
+    var icon = el("span", "icon attachment-icon", "\uf15b");
+    icon.setAttribute("aria-hidden", "true");
+    card.appendChild(icon);
+    var meta = el("div", "attachment-meta");
+    meta.appendChild(el("span", "attachment-name", att.name || "file"));
+    meta.appendChild(el("span", "attachment-size", formatFileSize(att.size)));
+    card.appendChild(meta);
+    var link = document.createElement("a");
+    link.className = "attachment-download";
+    link.setAttribute("href", "/api/v1/files/" + encodeURIComponent(String(att.id || "")));
+    link.setAttribute("download", att.name || "file");
+    link.setAttribute("aria-label", "Download " + (att.name || "file"));
+    var dlIcon = el("span", "icon", "\uf019");
+    dlIcon.setAttribute("aria-hidden", "true");
+    link.appendChild(dlIcon);
+    link.appendChild(el("span", "sr-only", "Download"));
+    card.appendChild(link);
+    return card;
+  };
+
   var escapeRegExp = function (s) {
     return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   };
@@ -1023,9 +1068,9 @@
   };
 
   var setReplyTo = function (m) {
-    state.replyTo = { id: m.id, from: m.from || "(unknown)", body: m.body || "" };
+    state.replyTo = { id: m.id, from: m.from || "(unknown)", body: m.body || "", attachment: m.attachment || null };
     $("reply-from").textContent = state.replyTo.from;
-    $("reply-snippet").textContent = snippet(state.replyTo.body, 120);
+    $("reply-snippet").textContent = replySnippet(state.replyTo);
     $("reply-bar").hidden = false;
     $("chat-input").focus();
   };
@@ -1054,7 +1099,7 @@
       quote.type = "button";
       quote.setAttribute("aria-label", "Jump to replied message from " + (m.reply_to.from || "unknown"));
       quote.appendChild(el("span", "reply-quote-from", "Reply to " + (m.reply_to.from || "(unknown)")));
-      quote.appendChild(el("span", "reply-quote-body", snippet(m.reply_to.body, 120)));
+      quote.appendChild(el("span", "reply-quote-body", replySnippet(m.reply_to)));
       quote.addEventListener("click", function () { jumpToMessage(m.reply_to.id); });
       wrap.appendChild(quote);
     }
@@ -1063,6 +1108,7 @@
       wrap.classList.add("msg-mermaid");
       body.classList.add("has-mermaid");
     }
+    if (m.attachment) body.appendChild(attachmentCard(m.attachment));
     wrap.appendChild(body);
     var actions = el("div", "msg-actions");
     var replyBtn = el("button", "reply-btn");

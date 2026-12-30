@@ -830,6 +830,58 @@ test("MD-inline: escapes", async (assert) => {
   assert.strictEqual(textOf(body), "*not italic*", "escaped asterisks render literally");
 });
 
+test("file: attachment card renders name, size and download link", async (assert) => {
+  const att = { id: "f_abc", name: "photo.png", size: 1536, mime: "image/png" };
+  const env = await createApp({
+    historyMessages: [{
+      id: "fa1", seq: 1, from_id: "hum_a", from: "Alice", from_kind: "human",
+      body: "", attachment: att, created_at: "2026-12-18T00:00:01Z"
+    }]
+  });
+  await flush(30);
+  const feed = env.doc.getElementById("feed");
+  const cards = findAll(feed, (n) => n.nodeType === 1 &&
+    String(n.className || "").split(/\s+/).includes("attachment"));
+  assert.strictEqual(cards.length, 1, "one attachment card should render");
+  const card = cards[0];
+  const names = findAll(card, (n) => n.nodeType === 1 && String(n.className || "").split(/\s+/).includes("attachment-name"));
+  const sizes = findAll(card, (n) => n.nodeType === 1 && String(n.className || "").split(/\s+/).includes("attachment-size"));
+  assert(names.some((n) => textOf(n) === "photo.png"), "attachment name shown");
+  assert(sizes.some((n) => textOf(n) === "1.5 KiB"), "attachment size formatted");
+  const link = byTag(card, "A")[0];
+  assert(!!link, "download link rendered");
+  assert.strictEqual(link.getAttribute("href"), "/api/v1/files/f_abc", "download href");
+  assert.strictEqual(link.getAttribute("download"), "photo.png", "download attr");
+  assert(String(link.getAttribute("aria-label") || "").toLowerCase().includes("download"), "accessible label");
+});
+
+test("file: caption markdown plus attachment and reply snippet fallback", async (assert) => {
+  const att = { id: "f_cap", name: "report final.pdf", size: 1200, mime: "application/pdf" };
+  const env = await createApp({
+    participants: [],
+    historyMessages: [
+      { id: "fa2", seq: 1, from_id: "hum_a", from: "Alice", from_kind: "human", body: "", attachment: att, created_at: "2026-12-18T00:00:01Z" },
+      { id: "fa3", seq: 2, from_id: "hum_a", from: "Alice", from_kind: "human", body: "**caption**", attachment: att, created_at: "2026-12-18T00:00:02Z" },
+      { id: "fa4", seq: 3, from_id: "hum_b", from: "Bob", from_kind: "human", body: "my reply",
+        reply_to: { id: "fa2", from: "Alice", from_kind: "human", body: "", attachment: att },
+        created_at: "2026-12-18T00:00:03Z" }
+    ]
+  });
+  await flush(30);
+  const feed = env.doc.getElementById("feed");
+  assert(byTag(feed, "STRONG").some((n) => textOf(n) === "caption"), "caption markdown still renders");
+  assert.strictEqual(feed.querySelectorAll(".attachment").length, 2, "file-only and caption messages render attachment cards");
+  const quotes = findAll(feed, (n) => n.nodeType === 1 &&
+    String(n.className || "").split(/\s+/).includes("reply-quote-body"));
+  assert(quotes.some((n) => textOf(n).includes("📎 report final.pdf")), "reply quote falls back to attachment name");
+  // local reply bar also shows attachment snippet for a file-only message
+  const replyBtns = findAll(feed, (n) => n.nodeType === 1 &&
+    String(n.className || "").split(/\s+/).includes("reply-btn"));
+  replyBtns[0].dispatchEvent("click", {});
+  const snippetEl = env.doc.getElementById("reply-snippet");
+  assert(String(snippetEl.textContent).includes("📎 report final.pdf"), "reply bar snippet shows attachment name");
+});
+
 async function main() {
   let failed = 0;
   for (const t of tests) {
