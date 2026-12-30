@@ -2,6 +2,7 @@ package simplehttp
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
@@ -232,6 +233,59 @@ func (a *api) mustJoinAgent(name, linkToken string) (string, map[string]any) {
 
 // --- static pages ------------------------------------------------------------
 
+func TestStaticAssetsGzip(t *testing.T) {
+	a := newHTTP(t, newRoom(t), nil)
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+
+	get := func(ae string) (*http.Response, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, a.base+"/app.js", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ae != "" {
+			req.Header.Set("Accept-Encoding", ae)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("GET /app.js: %v", err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp, raw
+	}
+
+	resp, raw := get("gzip")
+	if resp.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("gzip response Content-Encoding = %q", resp.Header.Get("Content-Encoding"))
+	}
+	if !strings.Contains(resp.Header.Get("Vary"), "Accept-Encoding") {
+		t.Fatalf("gzip response Vary = %q", resp.Header.Get("Vary"))
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("gzip reader: %v", err)
+	}
+	decoded, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("gzip decode: %v", err)
+	}
+	if string(decoded) != string(simpleweb.AppJS()) {
+		t.Fatal("gzip-decoded /app.js does not match embedded asset")
+	}
+
+	resp, raw = get("gzip;q=0")
+	if ce := resp.Header.Get("Content-Encoding"); ce != "" {
+		t.Fatalf("q=0 response Content-Encoding = %q, want empty", ce)
+	}
+	if string(raw) != string(simpleweb.AppJS()) {
+		t.Fatal("q=0 response body does not match embedded asset")
+	}
+}
+
 func TestChatServesEmbeddedShell(t *testing.T) {
 	a := newHTTP(t, newRoom(t), nil)
 	r := a.get("/chat", nil)
@@ -262,12 +316,12 @@ func TestStaticAssetsServe(t *testing.T) {
 	if !strings.Contains(css.header("Content-Type"), "text/css") {
 		t.Fatalf("/app.css content type %q", css.header("Content-Type"))
 	}
-	font := a.get("/app-font.ttf", nil)
+	font := a.get("/app-font.woff2", nil)
 	if font.status != http.StatusOK || string(font.body) != string(simpleweb.AppFont()) {
-		t.Fatalf("GET /app-font.ttf mismatch: status %d", font.status)
+		t.Fatalf("GET /app-font.woff2 mismatch: status %d", font.status)
 	}
-	if !strings.Contains(font.header("Content-Type"), "font/ttf") {
-		t.Fatalf("/app-font.ttf content type %q", font.header("Content-Type"))
+	if !strings.Contains(font.header("Content-Type"), "font/woff2") {
+		t.Fatalf("/app-font.woff2 content type %q", font.header("Content-Type"))
 	}
 	mermaid := a.get("/app-mermaid.js", nil)
 	if mermaid.status != http.StatusOK || string(mermaid.body) != string(simpleweb.AppMermaid()) {

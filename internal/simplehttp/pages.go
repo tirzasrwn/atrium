@@ -2,41 +2,100 @@ package simplehttp
 
 import (
 	"bytes"
+	"compress/gzip"
 	"html/template"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 
 	"atrium/internal/simpleweb"
 )
 
-func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+// asset is one embedded static file. Text assets are gzip-compressed lazily on
+// first request with Accept-Encoding: gzip so slow tunnels do not ship
+// uncompressed JS/CSS.
+type asset struct {
+	raw         []byte
+	contentType string
+	compress    bool
+	gzOnce      sync.Once
+	gz          []byte
+}
+
+func (a *asset) serve(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", a.contentType)
+	if a.compress {
+		w.Header().Add("Vary", "Accept-Encoding")
+		if acceptsGzip(r.Header.Get("Accept-Encoding")) {
+			a.gzOnce.Do(func() { a.gz = gzipBytes(a.raw) })
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Length", strconv.Itoa(len(a.gz)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(a.gz)
+			return
+		}
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(a.raw)))
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(simpleweb.Index())
+	_, _ = w.Write(a.raw)
+}
+
+func gzipBytes(raw []byte) []byte {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	_, _ = zw.Write(raw)
+	_ = zw.Close()
+	return buf.Bytes()
+}
+
+// acceptsGzip reports whether the Accept-Encoding header allows gzip. The
+// WOFF2 font is already compressed and is served without Content-Encoding.
+func acceptsGzip(header string) bool {
+	for _, part := range strings.Split(header, ",") {
+		name, params, _ := strings.Cut(part, ";")
+		if !strings.EqualFold(strings.TrimSpace(name), "gzip") {
+			continue
+		}
+		for _, p := range strings.Split(params, ";") {
+			p = strings.TrimSpace(p)
+			if len(p) >= 2 && (p[0] == 'q' || p[0] == 'Q') && p[1] == '=' {
+				if q, err := strconv.ParseFloat(strings.TrimSpace(p[2:]), 64); err == nil && q <= 0 {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return false
+}
+
+var (
+	chatPageAsset   = &asset{raw: simpleweb.Index(), contentType: "text/html; charset=utf-8", compress: true}
+	appJSAsset      = &asset{raw: simpleweb.AppJS(), contentType: "text/javascript; charset=utf-8", compress: true}
+	appCSSAsset     = &asset{raw: simpleweb.AppCSS(), contentType: "text/css; charset=utf-8", compress: true}
+	appFontAsset    = &asset{raw: simpleweb.AppFont(), contentType: "font/woff2"}
+	appMermaidAsset = &asset{raw: simpleweb.AppMermaid(), contentType: "text/javascript; charset=utf-8", compress: true}
+)
+
+func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
+	chatPageAsset.serve(w, r)
 }
 
 func (s *Server) handleAppJS(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(simpleweb.AppJS())
+	appJSAsset.serve(w, r)
 }
 
 func (s *Server) handleAppCSS(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(simpleweb.AppCSS())
+	appCSSAsset.serve(w, r)
 }
 
 func (s *Server) handleAppFont(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "font/ttf")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(simpleweb.AppFont())
+	appFontAsset.serve(w, r)
 }
 
 func (s *Server) handleAppMermaid(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(simpleweb.AppMermaid())
+	appMermaidAsset.serve(w, r)
 }
 
 // handleAgent serves the agent onboarding page: escaped HTML for browsers,

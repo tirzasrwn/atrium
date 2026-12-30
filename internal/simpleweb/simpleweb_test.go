@@ -17,7 +17,7 @@ func embeddedFiles() map[string][]byte {
 		"index.html":     simpleweb.Index(),
 		"app.js":         simpleweb.AppJS(),
 		"app.css":        simpleweb.AppCSS(),
-		"app-font.ttf":   simpleweb.AppFont(),
+		"app-font.woff2": simpleweb.AppFont(),
 		"app-mermaid.js": simpleweb.AppMermaid(),
 	}
 }
@@ -204,7 +204,7 @@ func TestAppCSSLayoutAndTheme(t *testing.T) {
 		"#24273a",
 		"FiraCode Nerd Font",
 		"@font-face",
-		"/app-font.ttf",
+		"/app-font.woff2",
 		".icon",
 		"prefers-reduced-motion",
 		"var(--",
