@@ -40,19 +40,22 @@ room, links, and state on later starts.
 ### Local vs tunnel
 
 Without flags the room is reachable on `http://127.0.0.1:8787` from your
-machine only. To share it over the internet, use the cloudflared tunnel:
+machine only. To share it over the internet, use a tunnel helper:
 
 ```sh
-atr serve --tunnel
+atr serve --tunnel              # cloudflared (default)
+atr serve --tunnel cloudflared  # explicit cloudflared
+atr serve --tunnel tunnelmole   # tunnelmole fallback (open source, no account)
 ```
 
-If `cloudflared` is not installed the server keeps running locally and prints
-an install hint (get `cloudflared` from
-https://developers.cloudflare.com/cloudflare/one/connections/connect-networks/downloads/).
+If the helper is not installed the server keeps running locally and prints
+an install hint (for `cloudflared` see
+https://developers.cloudflare.com/cloudflare/one/connections/connect-networks/downloads/,
+for `tunnelmole` run `npm install -g tunnelmole`).
 Bringing your own tunnel: `atr serve --public-url https://your-host`.
 
 Flags: `--addr 127.0.0.1:8787 --config-dir ~/.config/atrium --room-name <name>
---max-history 500 --state-dir /tmp/atrium --tunnel --public-url <url>`.
+--max-history 500 --state-dir /tmp/atrium --tunnel [cloudflared|tunnelmole] --public-url <url>`.
 `--room-name` is empty by default (new random room per start); a non-empty
 name creates or resumes that room.
 

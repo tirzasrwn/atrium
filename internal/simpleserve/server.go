@@ -1,6 +1,6 @@
 // Package simpleserve wires the v1-simple chat room: stable link tokens from
 // room.json, runtime state persisted under --state-dir (default /tmp/atrium),
-// HTTP/SSE server, and cloudflared tunnel.
+// HTTP/SSE server, and tunnel helpers (cloudflared default, tunnelmole).
 package simpleserve
 
 import (
@@ -37,14 +37,21 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	roomName := fs.String("room-name", "", "room name to resume/create (empty starts a new random room)")
 	maxHistory := fs.Int("max-history", 500, "message history size (10..1000)")
 	stateDir := fs.String("state-dir", "/tmp/atrium", "runtime state dir (default /tmp/atrium; empty disables persistence)")
-	tunnelFlag := fs.Bool("tunnel", false, "expose the room through cloudflared")
+	tunnelFlag := fs.String("tunnel", "", "expose the room through a tunnel helper: cloudflared (default) or tunnelmole")
 	publicURL := fs.String("public-url", "", "public base URL (overrides --tunnel)")
 	listenOnly := fs.Bool("local", false, "serve on localhost even if --tunnel is set (diagnostic)")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(normalizeTunnelArgs(args)); err != nil {
 		return 2
 	}
+	tunnelName := strings.ToLower(strings.TrimSpace(*tunnelFlag))
+	if tunnelName == "true" {
+		tunnelName = "cloudflared"
+	}
+	if tunnelName == "false" {
+		tunnelName = ""
+	}
 	if *listenOnly {
-		*tunnelFlag = false
+		tunnelName = ""
 		*publicURL = ""
 	}
 	if *maxHistory < 10 {
@@ -125,19 +132,15 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}()
 
 	var tunnelStop func()
-	if *tunnelFlag && *publicURL == "" {
-		name, ok := tunnel.Detect()
-		if !ok || name != "cloudflared" {
-			fmt.Fprintln(stderr, "atr serve: cloudflared not found. Install cloudflared from https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/ or pass --public-url https://<host> to bring your own tunnel")
+	if tunnelName != "" && *publicURL == "" {
+		pub, stopFn, err := tunnel.Start(ctx, tunnelName, localURL)
+		if err != nil {
+			fmt.Fprintf(stderr, "atr serve: tunnel %s failed: %v\n", tunnelName, err)
+			fmt.Fprintln(stderr, "atr serve: continuing locally; fix the helper or pass --public-url https://<host> to bring your own tunnel")
 		} else {
-			pub, stopFn, err := tunnel.Start(ctx, name, localURL)
-			if err != nil {
-				fmt.Fprintf(stderr, "atr serve: tunnel %s failed: %v\n", name, err)
-			} else {
-				tunnelStop = stopFn
-				baseURL.set(pub)
-				fmt.Fprintf(stdout, "Tunnel: %s (%s)\n", pub, name)
-			}
+			tunnelStop = stopFn
+			baseURL.set(pub)
+			fmt.Fprintf(stdout, "Tunnel: %s (%s)\n", pub, tunnelName)
 		}
 	}
 
@@ -174,6 +177,35 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		tunnelStop()
 	}
 	return exitCode
+}
+
+// normalizeTunnelArgs rewrites the optional-value --tunnel flag so that
+// `--tunnel` alone selects cloudflared, while `--tunnel <helper>` selects that
+// helper. Go's flag package cannot express an optional string value directly.
+func normalizeTunnelArgs(args []string) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--tunnel" || a == "-tunnel" {
+			if i+1 < len(args) && isTunnelProvider(args[i+1]) {
+				out = append(out, "--tunnel="+args[i+1])
+				i++
+			} else {
+				out = append(out, "--tunnel=cloudflared")
+			}
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func isTunnelProvider(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "cloudflared", "tunnelmole", "tailscale", "ngrok":
+		return true
+	}
+	return false
 }
 
 // Skill prints the embedded agent skill document; `atr skill`.

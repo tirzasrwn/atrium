@@ -9,7 +9,7 @@ import (
 
 const usage = `Usage:
   atr serve [--addr 127.0.0.1:8787] [--config-dir <dir>] [--room-name <name>]
-            [--max-history 500] [--tunnel] [--public-url https://<host>]
+            [--max-history 500] [--tunnel [cloudflared|tunnelmole]] [--public-url https://<host>]
   atr skill
 `
 

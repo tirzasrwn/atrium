@@ -18,17 +18,35 @@ const (
 	maxLogBytes  = 8 << 10
 )
 
-var candidates = []string{"cloudflared", "tailscale", "ngrok"}
+var candidates = []string{"cloudflared", "tailscale", "ngrok", "tunnelmole"}
 
 // Detect returns the first available tunnel helper in preference order:
-// cloudflared, tailscale, ngrok.
+// cloudflared, tailscale, ngrok, tunnelmole.
 func Detect() (string, bool) {
 	for _, name := range candidates {
-		if _, err := exec.LookPath(name); err == nil {
+		if _, err := helperBinary(name); err == nil {
 			return name, true
 		}
 	}
 	return "", false
+}
+
+// helperBinary resolves the executable for a tunnel helper name. tunnelmole
+// ships two CLI names (tmole and tunnelmole); prefer the short one.
+func helperBinary(name string) (string, error) {
+	if name == "tunnelmole" {
+		for _, bin := range []string{"tmole", "tunnelmole"} {
+			if p, err := exec.LookPath(bin); err == nil {
+				return p, nil
+			}
+		}
+		return "", fmt.Errorf("%s not found in PATH; %s", name, installHint(name))
+	}
+	p, err := exec.LookPath(name)
+	if err != nil {
+		return "", fmt.Errorf("%s not found in PATH; %s: %w", name, installHint(name), err)
+	}
+	return p, nil
 }
 
 func installHint(name string) string {
@@ -39,8 +57,10 @@ func installHint(name string) string {
 		return "install tailscale from https://tailscale.com/download (or pass --public-url if you run a tunnel yourself)"
 	case "ngrok":
 		return "install ngrok from https://ngrok.com/download (or pass --public-url if you run a tunnel yourself)"
+	case "tunnelmole":
+		return "install tunnelmole with \"npm install -g tunnelmole\" (or run \"npx tunnelmole <port>\" and pass --public-url https://<host>)"
 	default:
-		return "install cloudflared, tailscale, or ngrok (or pass --public-url if you run a tunnel yourself)"
+		return "install cloudflared, tunnelmole, tailscale, or ngrok (or pass --public-url if you run a tunnel yourself)"
 	}
 }
 
@@ -52,22 +72,36 @@ func argsFor(name, localURL string) ([]string, error) {
 		return []string{"http", localURL}, nil
 	case "tailscale":
 		return []string{"funnel", localURL}, nil
+	case "tunnelmole":
+		u, err := url.Parse(localURL)
+		if err != nil {
+			return nil, fmt.Errorf("parse local URL %q: %w", localURL, err)
+		}
+		port := u.Port()
+		if port == "" {
+			if u.Scheme == "https" {
+				port = "443"
+			} else {
+				port = "80"
+			}
+		}
+		return []string{port}, nil
 	default:
-		return nil, fmt.Errorf("unsupported tunnel helper %q; supported helpers: cloudflared, tailscale, ngrok; %s", name, installHint(""))
+		return nil, fmt.Errorf("unsupported tunnel helper %q; supported helpers: cloudflared, tunnelmole, tailscale, ngrok; %s", name, installHint(""))
 	}
 }
 
-// Start launches the named tunnel helper (cloudflared, tailscale, or ngrok)
-// and waits for it to report a public https:// URL on stdout or stderr.
-// On success, stop terminates the process and waits for it to exit.
+// Start launches the named tunnel helper (cloudflared, tunnelmole, tailscale,
+// or ngrok) and waits for it to report a public https:// URL on stdout or
+// stderr. On success, stop terminates the process and waits for it to exit.
 func Start(ctx context.Context, name, localURL string) (publicURL string, stop func(), err error) {
 	args, err := argsFor(name, localURL)
 	if err != nil {
 		return "", nil, err
 	}
-	bin, err := exec.LookPath(name)
+	bin, err := helperBinary(name)
 	if err != nil {
-		return "", nil, fmt.Errorf("%s not found in PATH; %s: %w", name, installHint(name), err)
+		return "", nil, err
 	}
 
 	cmd := exec.CommandContext(ctx, bin, args...)
@@ -230,6 +264,8 @@ var tunnelHostSuffixes = []string{
 	".ngrok.io",
 	".ngrok.app",
 	".ts.net",
+	".tunnelmole.net",
+	".tunnelmole.com",
 }
 
 var ignoredTunnelHosts = []string{
@@ -237,6 +273,7 @@ var ignoredTunnelHosts = []string{
 	"github.com",
 	"tailscale.com",
 	"ngrok.com",
+	"dashboard.tunnelmole.com",
 }
 
 func isTunnelHost(host string) bool {

@@ -10,6 +10,27 @@ import (
 	"atrium/internal/roomstate"
 )
 
+func TestNormalizeTunnelArgs(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []string
+		want []string
+	}{
+		{"bare tunnel defaults to cloudflared", []string{"--tunnel"}, []string{"--tunnel=cloudflared"}},
+		{"explicit cloudflared", []string{"--tunnel", "cloudflared"}, []string{"--tunnel=cloudflared"}},
+		{"tunnelmole", []string{"--tunnel", "tunnelmole"}, []string{"--tunnel=tunnelmole"}},
+		{"tunnel before another flag", []string{"--tunnel", "--addr", "127.0.0.1:9000"}, []string{"--tunnel=cloudflared", "--addr", "127.0.0.1:9000"}},
+		{"already assigned", []string{"--tunnel=tunnelmole"}, []string{"--tunnel=tunnelmole"}},
+		{"no tunnel", []string{"--addr", "127.0.0.1:9000"}, []string{"--addr", "127.0.0.1:9000"}},
+	}
+	for _, tc := range cases {
+		got := normalizeTunnelArgs(tc.in)
+		if strings.Join(got, " ") != strings.Join(tc.want, " ") {
+			t.Fatalf("%s: normalizeTunnelArgs(%v) = %v, want %v", tc.name, tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestStateFilePath(t *testing.T) {
 	if got := stateFilePath("/tmp/atrium", "room_abc"); got != "/tmp/atrium/room_abc.json" {
 		t.Fatalf("stateFilePath = %q", got)

@@ -66,7 +66,7 @@ func TestStartMissingBinary(t *testing.T) {
 	}
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
-	for _, name := range []string{"cloudflared", "tailscale", "ngrok"} {
+	for _, name := range []string{"cloudflared", "tailscale", "ngrok", "tunnelmole"} {
 		url, stop, err := Start(context.Background(), name, "http://127.0.0.1:8787")
 		if err == nil {
 			if stop != nil {
@@ -197,6 +197,33 @@ func TestStartFakeNgrokStdout(t *testing.T) {
 	}
 	if args := waitForFile(t, argsFile); args != "http\nhttp://127.0.0.1:9999" {
 		t.Fatalf("ngrok args = %q", args)
+	}
+}
+
+func TestStartFakeTunnelmole(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script based test")
+	}
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "args")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$@\" > " + argsFile + "\n" +
+		"echo 'https://fake-tmole.tunnelmole.net ⟶   http://localhost:8787'\n" +
+		"echo 'Share to Reddit: https://dashboard.tunnelmole.com/share/reddit/abc'\n" +
+		"/bin/sleep 30\n"
+	makeBin(t, dir, "tmole", script)
+	t.Setenv("PATH", dir)
+
+	url, stop, err := Start(context.Background(), "tunnelmole", "http://127.0.0.1:8787")
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer stop()
+	if url != "https://fake-tmole.tunnelmole.net" {
+		t.Fatalf("publicURL = %q, want tunnelmole URL", url)
+	}
+	if args := waitForFile(t, argsFile); args != "8787" {
+		t.Fatalf("tunnelmole args = %q, want port 8787", args)
 	}
 }
 
