@@ -89,23 +89,25 @@ type Member struct {
 
 // ReplyRef snapshots the parent message quoted by a reply.
 type ReplyRef struct {
-	ID       string `json:"id"`
-	From     string `json:"from"`
-	FromKind string `json:"from_kind"`
-	Body     string `json:"body"`
+	ID         string      `json:"id"`
+	From       string      `json:"from"`
+	FromKind   string      `json:"from_kind"`
+	Body       string      `json:"body"`
+	Attachment *Attachment `json:"attachment,omitempty"`
 }
 
 // Message is a chat message.
 type Message struct {
-	Seq       int64     `json:"seq"`
-	ID        string    `json:"id"`
-	ClientID  string    `json:"client_id,omitempty"`
-	FromID    string    `json:"from_id"`
-	From      string    `json:"from"`
-	FromKind  string    `json:"from_kind"`
-	Body      string    `json:"body"`
-	ReplyTo   *ReplyRef `json:"reply_to,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	Seq        int64       `json:"seq"`
+	ID         string      `json:"id"`
+	ClientID   string      `json:"client_id,omitempty"`
+	FromID     string      `json:"from_id"`
+	From       string      `json:"from"`
+	FromKind   string      `json:"from_kind"`
+	Body       string      `json:"body"`
+	Attachment *Attachment `json:"attachment,omitempty"`
+	ReplyTo    *ReplyRef   `json:"reply_to,omitempty"`
+	CreatedAt  time.Time   `json:"created_at"`
 }
 
 // Room identifies the single room the service hosts.
@@ -140,7 +142,10 @@ type Config struct {
 	HumanTokenHash string
 	AgentTokenHash string
 	MaxHistory     int
-	Now            func() time.Time
+	// MaxRoomFileBytes caps total attachment bytes in the room history.
+	// Zero means DefaultMaxRoomFileBytes.
+	MaxRoomFileBytes int
+	Now              func() time.Time
 	// StatePath, when non-empty, persists the room runtime state to this file
 	// and restores it in New.
 	StatePath string
@@ -178,11 +183,13 @@ func (st *memberState) memberView(now time.Time, sse bool) Member {
 
 // Service is the room core. All exported methods are safe for concurrent use.
 type Service struct {
-	humanHash  string
-	agentHash  string
-	maxHistory int
-	now        func() time.Time
-	statePath  string
+	humanHash        string
+	agentHash        string
+	maxHistory       int
+	maxRoomFileBytes int
+	blobDir          string
+	now              func() time.Time
+	statePath        string
 
 	mu sync.Mutex
 	// Guards everything below.
@@ -220,6 +227,12 @@ func New(cfg Config) (*Service, error) {
 	if cfg.MaxHistory == 0 {
 		cfg.MaxHistory = defaultMaxHistory
 	}
+	if cfg.MaxRoomFileBytes < 0 {
+		return nil, model.E(model.CodeBadRequest, "max room file bytes must not be negative")
+	}
+	if cfg.MaxRoomFileBytes == 0 {
+		cfg.MaxRoomFileBytes = DefaultMaxRoomFileBytes
+	}
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
@@ -229,16 +242,18 @@ func New(cfg Config) (*Service, error) {
 		room.CreatedAt = now()
 	}
 	s := &Service{
-		humanHash:   cfg.HumanTokenHash,
-		agentHash:   cfg.AgentTokenHash,
-		maxHistory:  cfg.MaxHistory,
-		now:         now,
-		statePath:   cfg.StatePath,
-		room:        room,
-		members:     map[string]*memberState{},
-		names:       map[string]string{},
-		tokens:      map[string]string{},
-		idempotency: map[string]map[string]Message{},
+		humanHash:        cfg.HumanTokenHash,
+		agentHash:        cfg.AgentTokenHash,
+		maxHistory:       cfg.MaxHistory,
+		maxRoomFileBytes: cfg.MaxRoomFileBytes,
+		blobDir:          blobDirFor(room.ID, cfg.StatePath),
+		now:              now,
+		statePath:        cfg.StatePath,
+		room:             room,
+		members:          map[string]*memberState{},
+		names:            map[string]string{},
+		tokens:           map[string]string{},
+		idempotency:      map[string]map[string]Message{},
 	}
 	s.hub = newHub()
 	go s.hub.run()
@@ -248,6 +263,7 @@ func New(cfg Config) (*Service, error) {
 			return nil, err
 		}
 	}
+	s.cleanupOrphanBlobsLocked()
 	return s, nil
 }
 
@@ -487,24 +503,9 @@ func (s *Service) PostMessageReply(member Member, body, clientID, replyTo string
 			return prev, nil
 		}
 	}
-	var replyRef *ReplyRef
-	if replyTo != "" {
-		var parent *Message
-		for i := range s.history {
-			if s.history[i].ID == replyTo {
-				parent = &s.history[i]
-				break
-			}
-		}
-		if parent == nil {
-			return Message{}, model.E(model.CodeNotFound, "reply_to message not found")
-		}
-		replyRef = &ReplyRef{
-			ID:       parent.ID,
-			From:     parent.From,
-			FromKind: parent.FromKind,
-			Body:     parent.Body,
-		}
+	replyRef, err := s.replySnapshotLocked(replyTo)
+	if err != nil {
+		return Message{}, err
 	}
 	s.seq++
 	nowT := s.now()
@@ -1025,6 +1026,9 @@ func (s *Service) trimHistoryLocked() {
 	}
 	drop := len(s.history) - s.maxHistory
 	for _, old := range s.history[:drop] {
+		if old.Attachment != nil {
+			s.removeBlob(old.Attachment.ID)
+		}
 		if old.ClientID == "" {
 			continue
 		}
