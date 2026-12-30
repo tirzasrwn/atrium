@@ -108,6 +108,28 @@ function textOf(node) {
   return String(node.textContent || "");
 }
 
+function findAll(root, predicate) {
+  const out = [];
+  (function walk(n) {
+    if (!n) return;
+    if (predicate(n)) out.push(n);
+    (n.children || []).forEach(walk);
+  })(root);
+  return out;
+}
+
+function byTag(root, tag) {
+  const want = String(tag || "").toUpperCase();
+  return findAll(root, (n) => n.nodeType === 1 && String(n.tagName || "").toUpperCase() === want);
+}
+
+function lastMsgBody(env) {
+  const feed = env.doc.getElementById("feed");
+  const bodies = findAll(feed, (n) =>
+    n.nodeType === 1 && String(n.className || "").split(/\s+/).includes("msg-body"));
+  return bodies[bodies.length - 1];
+}
+
 function fakeResponse(data, status) {
   const code = status || 200;
   return {
@@ -610,6 +632,66 @@ test("WebSocket rejected falls back to HTTP long-poll", async (assert) => {
   assert(env.waitCalls[0].path.indexOf("since=") > 0, "long-poll should include the since cursor");
   assert(env.feedText().includes("polled hello"), "message returned by long-poll should render");
   assert.strictEqual(env.doc.getElementById("conn-status").textContent, "live", "polling mode should show live status");
+});
+
+test("MD-block: paragraphs and line breaks", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  env.emit(msg("mb1", 1, "hum_a", "Alice", "cb1", "line one\nline two\n\npara two"));
+  await flush();
+  const body = lastMsgBody(env);
+  const ps = byTag(body, "P");
+  assert.strictEqual(ps.length, 2, "should render two paragraphs");
+  assert.strictEqual(textOf(ps[0]), "line oneline two", "first paragraph text");
+  assert.strictEqual(byTag(ps[0], "BR").length, 1, "line break inside paragraph should render BR");
+  assert.strictEqual(textOf(ps[1]), "para two", "second paragraph text");
+});
+
+test("MD-block: headings lists blockquote hr", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  env.emit(msg("mb2", 1, "hum_a", "Alice", "cb2", "# Title\n\n- a\n- b\n\n1. one\n2. two\n\n> quoted\n\n---"));
+  await flush();
+  const body = lastMsgBody(env);
+  const h1 = byTag(body, "H1");
+  assert.strictEqual(h1.length, 1, "should render H1");
+  assert.strictEqual(textOf(h1[0]), "Title", "H1 text");
+  const ul = byTag(body, "UL");
+  assert.strictEqual(ul.length, 1, "should render UL");
+  const uls = byTag(ul[0], "LI").map(textOf);
+  assert.strictEqual(uls.join("|"), "a|b", "unordered list items");
+  const ol = byTag(body, "OL");
+  assert.strictEqual(ol.length, 1, "should render OL");
+  const ols = byTag(ol[0], "LI").map(textOf);
+  assert.strictEqual(ols.join("|"), "one|two", "ordered list items");
+  const bq = byTag(body, "BLOCKQUOTE");
+  assert.strictEqual(bq.length, 1, "should render BLOCKQUOTE");
+  assert.strictEqual(textOf(bq[0]), "quoted", "blockquote text");
+  assert.strictEqual(byTag(body, "HR").length, 1, "should render HR");
+});
+
+test("MD-block: fenced code block and unclosed fence", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  env.emit(msg("mb3", 1, "hum_a", "Alice", "cb3", "```js\nconst x = 1;\n```\n\n```\nunclosed"));
+  await flush();
+  const body = lastMsgBody(env);
+  const pres = byTag(body, "PRE");
+  assert.strictEqual(pres.length, 1, "exactly the closed fence becomes PRE");
+  assert(textOf(pres[0]).includes("const x = 1;"), "code block content preserved");
+  assert(textOf(body).includes("unclosed"), "unclosed fence text is kept");
+  assert(textOf(body).includes("```"), "unclosed fence marker is literal text");
+});
+
+test("MD-block: punctuation-only message is literal text", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  env.emit(msg("mb4", 1, "hum_a", "Alice", "cb4", "**"));
+  env.emit(msg("mb5", 2, "hum_a", "Alice", "cb5", "#"));
+  env.emit(msg("mb6", 3, "hum_a", "Alice", "cb6", "~~"));
+  env.emit(msg("mb7", 4, "hum_a", "Alice", "cb7", "> "));
+  await flush();
+  const feed = env.doc.getElementById("feed");
+  assert(textOf(feed).includes("**"), "literal ** kept");
+  assert(textOf(feed).includes("#"), "literal # kept");
+  assert(textOf(feed).includes("~~"), "literal ~~ kept");
+  assert.strictEqual(byTag(feed, "BLOCKQUOTE").length, 1, "empty quote renders as blockquote without crashing");
 });
 
 async function main() {

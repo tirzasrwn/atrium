@@ -290,29 +290,33 @@
     return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   };
 
-  var appendBodyWithMentions = function (container, body) {
-    var text = String(body || "");
+  var appendTextWithMentions = function (parent, text) {
+    var value = String(text || "");
     var names = Array.from(state.members.values())
       .map(function (m) { return m.name; })
       .filter(function (n) { return typeof n === "string" && n.length > 0; })
       .sort(function (a, b) { return b.length - a.length; });
     if (!names.length) {
-      container.textContent = text;
+      parent.appendChild(document.createTextNode(value));
       return;
     }
     var re = new RegExp("@(?:" + names.map(escapeRegExp).join("|") + ")(?=$|\\s|[.,!?;:])", "gi");
     var last = 0;
     var match;
-    while ((match = re.exec(text)) !== null) {
-      if (match.index > 0 && !/\s/.test(text.charAt(match.index - 1))) {
+    while ((match = re.exec(value)) !== null) {
+      if (match.index > 0 && !/\s/.test(value.charAt(match.index - 1))) {
         re.lastIndex = match.index + 1;
         continue;
       }
-      if (match.index > last) container.appendChild(document.createTextNode(text.slice(last, match.index)));
-      container.appendChild(el("span", "mention", match[0]));
+      if (match.index > last) parent.appendChild(document.createTextNode(value.slice(last, match.index)));
+      parent.appendChild(el("span", "mention", match[0]));
       last = match.index + match[0].length;
     }
-    if (last < text.length) container.appendChild(document.createTextNode(text.slice(last)));
+    if (last < value.length) parent.appendChild(document.createTextNode(value.slice(last)));
+  };
+
+  var appendBodyWithMentions = function (container, body) {
+    appendTextWithMentions(container, body);
   };
 
   // --- Mermaid diagrams ----------------------------------------------------
@@ -672,6 +676,117 @@
     return figure;
   };
 
+  // --- Markdown rendering --------------------------------------------------
+
+  var MD_FENCE_OPEN = /^```\s*([A-Za-z0-9_+-]*)\s*$/;
+  var MD_FENCE_CLOSE = /^```\s*$/;
+  var MD_HEADING = /^(#{1,6})\s+(.*)$/;
+  var MD_HR = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
+  var MD_UL = /^\s*[-*+]\s+(.*)$/;
+  var MD_OL = /^\s*\d+[.)]\s+(.*)$/;
+  var MD_QUOTE = /^\s*>\s?(.*)$/;
+
+  var renderInline = function (parent, text) {
+    var parts = String(text || "").split("\n");
+    for (var i = 0; i < parts.length; i++) {
+      if (i > 0) parent.appendChild(el("br"));
+      appendTextWithMentions(parent, parts[i]);
+    }
+  };
+
+  var isMarkdownBlockStart = function (line) {
+    return MD_FENCE_OPEN.test(line) || MD_HEADING.test(line) || MD_HR.test(line) ||
+      MD_UL.test(line) || MD_OL.test(line) || MD_QUOTE.test(line);
+  };
+
+  var renderMarkdown = function (container, body) {
+    var lines = String(body || "").replace(/\r\n?/g, "\n").split("\n");
+    var i = 0;
+    while (i < lines.length) {
+      var line = lines[i];
+      if (!line.trim()) {
+        i++;
+        continue;
+      }
+      var fence = line.match(MD_FENCE_OPEN);
+      if (fence) {
+        var j = i + 1;
+        while (j < lines.length && !MD_FENCE_CLOSE.test(lines[j])) j++;
+        if (j < lines.length) {
+          var pre = el("pre");
+          var code = el("code");
+          if (fence[1]) code.className = "language-" + fence[1].toLowerCase();
+          code.textContent = lines.slice(i + 1, j).join("\n");
+          pre.appendChild(code);
+          container.appendChild(pre);
+          i = j + 1;
+          continue;
+        }
+      }
+      var heading = line.match(MD_HEADING);
+      if (heading) {
+        var h = el("h" + heading[1].length);
+        renderInline(h, heading[2]);
+        container.appendChild(h);
+        i++;
+        continue;
+      }
+      if (MD_HR.test(line)) {
+        container.appendChild(el("hr"));
+        i++;
+        continue;
+      }
+      if (MD_UL.test(line)) {
+        var ul = el("ul");
+        while (i < lines.length) {
+          var um = lines[i].match(MD_UL);
+          if (!um) break;
+          var li = el("li");
+          renderInline(li, um[1]);
+          ul.appendChild(li);
+          i++;
+        }
+        container.appendChild(ul);
+        continue;
+      }
+      if (MD_OL.test(line)) {
+        var ol = el("ol");
+        while (i < lines.length) {
+          var om = lines[i].match(MD_OL);
+          if (!om) break;
+          var oli = el("li");
+          renderInline(oli, om[1]);
+          ol.appendChild(oli);
+          i++;
+        }
+        container.appendChild(ol);
+        continue;
+      }
+      if (MD_QUOTE.test(line)) {
+        var quoteLines = [];
+        while (i < lines.length) {
+          var qm = lines[i].match(MD_QUOTE);
+          if (!qm) break;
+          quoteLines.push(qm[1]);
+          i++;
+        }
+        var bq = el("blockquote");
+        renderInline(bq, quoteLines.join("\n"));
+        container.appendChild(bq);
+        continue;
+      }
+      var para = [line];
+      i++;
+      while (i < lines.length && lines[i].trim() && !isMarkdownBlockStart(lines[i])) {
+        para.push(lines[i]);
+        i++;
+      }
+      var p = el("p");
+      renderInline(p, para.join("\n"));
+      container.appendChild(p);
+    }
+  };
+
   var renderMessageBody = function (container, body) {
     var segments = parseMermaidSegments(body);
     var hasMermaid = false;
@@ -679,7 +794,7 @@
       if (segments[i].kind === "mermaid") hasMermaid = true;
     }
     if (!hasMermaid) {
-      appendBodyWithMentions(container, body);
+      renderMarkdown(container, body);
       return false;
     }
     for (var j = 0; j < segments.length; j++) {
@@ -690,7 +805,7 @@
       }
       if (!seg.text) continue;
       var textDiv = el("div", "msg-text");
-      appendBodyWithMentions(textDiv, seg.text);
+      renderMarkdown(textDiv, seg.text);
       container.appendChild(textDiv);
     }
     return true;
