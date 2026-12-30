@@ -71,7 +71,7 @@ func TestIndexHTMLShell(t *testing.T) {
 		"role=\"status\"",
 		"id=\"diagram-modal\"",
 		"id=\"diagram-zoom\"",
-		"Type @ to mention · click Reply to quote · Enter to send · max 16384 bytes · plain text only",
+		"Type @ to mention · click Reply to quote · Enter to send · max 16384 bytes · Markdown supported",
 		"maxlength=\"16384\"",
 	} {
 		if !strings.Contains(html, sub) {

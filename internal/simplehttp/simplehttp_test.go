@@ -378,6 +378,7 @@ func TestAgentPageMarkdown(t *testing.T) {
 		"/api/v1/events",
 		"/api/v1/wait",
 		"tunnel relay",
+		"renders messages as Markdown",
 		"long-poll",
 		"suggestions",
 		"waiting for tool approval",
