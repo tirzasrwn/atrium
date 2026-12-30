@@ -233,13 +233,16 @@ func TestStartFakePinggy(t *testing.T) {
 	}
 	dir := t.TempDir()
 	argsFile := filepath.Join(dir, "args")
+	termFile := filepath.Join(dir, "term")
 	script := "#!/bin/sh\n" +
 		"printf '%s\\n' \"$@\" > " + argsFile + "\n" +
+		"printf '%s\\n' \"$TERM\" > " + termFile + "\n" +
 		"echo 'Pinggy Pro: https://dashboard.pinggy.io'\n" +
 		"echo 'https://fake-123-231-172-66.run.pinggy-free.link'\n" +
 		"/bin/sleep 30\n"
 	makeBin(t, dir, "ssh", script)
 	t.Setenv("PATH", dir)
+	t.Setenv("TERM", "xterm-256color")
 
 	url, stop, err := Start(context.Background(), "pinggy", "http://127.0.0.1:8787")
 	if err != nil {
@@ -254,6 +257,18 @@ func TestStartFakePinggy(t *testing.T) {
 		if !strings.Contains(args, want) {
 			t.Fatalf("pinggy args missing %q: %q", want, args)
 		}
+	}
+	if term := waitForFile(t, termFile); term != "dumb" {
+		t.Fatalf("pinggy TERM = %q, want dumb", term)
+	}
+}
+
+func TestLineCollectorStripsANSI(t *testing.T) {
+	c := &lineCollector{urlCh: make(chan string, 1)}
+	c.write(1, []byte("\x1b[5;4Hhttps://ansi-drawn.tunnelmole.net\x1b[0m\n"))
+	u, ok := c.firstURL()
+	if !ok || u != "https://ansi-drawn.tunnelmole.net" {
+		t.Fatalf("firstURL = %q, %v; want URL without ANSI escapes", u, ok)
 	}
 }
 

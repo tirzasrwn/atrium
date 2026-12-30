@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -124,6 +125,25 @@ func argsFor(name, localURL string) ([]string, error) {
 	}
 }
 
+// commandEnv returns overrides for helpers that misbehave in a real terminal.
+// Pinggy draws a full-screen TUI (cursor-positioning escapes, no newlines)
+// when TERM is a capable terminal, which hides the URL from the line parser;
+// TERM=dumb makes it print plain URL lines instead.
+func commandEnv(name string) []string {
+	if name != "pinggy" {
+		return nil
+	}
+	env := os.Environ()
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "TERM=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "TERM=dumb")
+}
+
 // Start launches the named tunnel helper (cloudflared, tunnelmole, pinggy,
 // tailscale, or ngrok) and waits for it to report a public https:// URL on
 // stdout or stderr. On success, stop terminates the process and waits for it
@@ -139,6 +159,9 @@ func Start(ctx context.Context, name, localURL string) (publicURL string, stop f
 	}
 
 	cmd := exec.CommandContext(ctx, bin, args...)
+	if env := commandEnv(name); env != nil {
+		cmd.Env = env
+	}
 	configureProcessGroup(cmd)
 
 	lines := &lineCollector{urlCh: make(chan string, 1)}
@@ -259,7 +282,7 @@ func (c *lineCollector) scanLocked(line string) {
 	if c.hasURL {
 		return
 	}
-	if u, ok := extractURL(line); ok {
+	if u, ok := extractURL(stripANSI(line)); ok {
 		c.url = u
 		c.hasURL = true
 		select {
@@ -288,7 +311,18 @@ func (c *lineCollector) firstURL() (string, bool) {
 	return c.url, c.hasURL
 }
 
-var urlPattern = regexp.MustCompile(`https://[^\s"'<>|]+`)
+var urlPattern = regexp.MustCompile(`https://[^\s"'<>|\x00-\x1f]+`)
+
+var ansiPattern = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+
+// stripANSI removes ANSI CSI sequences so terminal-drawn output cannot glue
+// escapes onto a URL (url.Parse rejects control characters).
+func stripANSI(s string) string {
+	if !strings.ContainsRune(s, 0x1b) {
+		return s
+	}
+	return ansiPattern.ReplaceAllString(s, " ")
+}
 
 var tunnelHostSuffixes = []string{
 	".trycloudflare.com",
