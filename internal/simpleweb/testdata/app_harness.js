@@ -78,6 +78,7 @@ function makeElement(tag, id, doc) {
     },
     focus() { doc.activeElement = node; },
     blur() {},
+    click() { node.dispatchEvent("click", {}); },
     scrollIntoView() {},
     setSelectionRange(start, end) {
       node.selectionStart = start;
@@ -209,6 +210,7 @@ async function createApp(options) {
     fetchCalls: [],
     waitCalls: [],
     historyCalls: [],
+    messageCalls: [],
     historyPlan: [],
     ws: null,
     timers: new Map(),
@@ -241,6 +243,14 @@ async function createApp(options) {
       return Promise.resolve(fakeResponse({ messages: [] }));
     }
     if (path.indexOf("/api/v1/messages") === 0) {
+      if (fetchOptions && fetchOptions.method === "POST") {
+        env.messageCalls.push({ path, options: fetchOptions });
+        if (opts.messageHandler) return opts.messageHandler(env, path, fetchOptions);
+        return Promise.resolve(fakeResponse({
+          id: "m_sent", seq: 900, client_id: "c", from_id: "hum_me", from: "Me",
+          from_kind: "human", body: "sent", created_at: "2026-12-18T00:00:00Z"
+        }));
+      }
       env.historyCalls.push({ path, options: fetchOptions });
       if (opts.historyHandler) return opts.historyHandler(env, path, fetchOptions);
       if (env.historyPlan.length) {
@@ -274,6 +284,13 @@ async function createApp(options) {
     mermaid: opts.mermaid || null
   };
 
+  function FakeFormData() {
+    this.entries = [];
+  }
+  FakeFormData.prototype.append = function (name, value) {
+    this.entries.push([String(name), value]);
+  };
+
   function FakeDOMParser() {
     this.parseFromString = function (svg) {
       const el = makeElement("svg", "", doc);
@@ -290,6 +307,8 @@ async function createApp(options) {
     history: { replaceState(_state, _title, url) { locationObj.hash = ""; locationObj.pathname = String(url || locationObj.pathname); } },
     fetch: fakeFetch,
     WebSocket: FakeWebSocket,
+    crypto: windowObj.crypto,
+    FormData: FakeFormData,
     DOMParser: FakeDOMParser,
     setTimeout(fn, delay) {
       const id = env.nextTimer++;
@@ -880,6 +899,108 @@ test("file: caption markdown plus attachment and reply snippet fallback", async 
   replyBtns[0].dispatchEvent("click", {});
   const snippetEl = env.doc.getElementById("reply-snippet");
   assert(String(snippetEl.textContent).includes("📎 report final.pdf"), "reply bar snippet shows attachment name");
+});
+
+test("file-composer: valid file chip, clear, and oversize/empty rejection", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  const fi = env.doc.getElementById("file-input");
+  const chip = env.doc.getElementById("file-chip");
+  fi.files = [{ name: "small.txt", size: 512, type: "text/plain" }];
+  fi.dispatchEvent("change", {});
+  await flush();
+  assert(chip.hidden === false, "chip visible after valid file selection");
+  assert.strictEqual(env.doc.getElementById("file-name").textContent, "small.txt", "file name shown");
+  assert.strictEqual(env.doc.getElementById("file-size").textContent, "512 B", "file size shown");
+  env.doc.getElementById("file-clear").dispatchEvent("click", {});
+  await flush();
+  assert(chip.hidden === true, "chip hidden after clear");
+
+  fi.files = [{ name: "big.bin", size: 5 * 1024 * 1024 + 1, type: "application/octet-stream" }];
+  fi.dispatchEvent("change", {});
+  await flush();
+  assert(chip.hidden === true, "oversize file not attached");
+  assert(env.feedText().includes("5 MiB"), "oversize rejection notice shown");
+
+  fi.files = [{ name: "empty.bin", size: 0, type: "application/octet-stream" }];
+  fi.dispatchEvent("change", {});
+  await flush();
+  assert(chip.hidden === true, "empty file not attached");
+  assert(env.feedText().includes("File is empty"), "empty rejection notice shown");
+});
+
+test("file-composer: send with file uses multipart FormData and clears state", async (assert) => {
+  const env = await createApp({
+    historyMessages: [{
+      id: "m_bob", seq: 1, client_id: "b1", from_id: "hum_b", from: "Bob", from_kind: "human",
+      body: "hello", created_at: "2026-12-18T00:00:01Z"
+    }],
+    messageHandler: () => Promise.resolve(fakeResponse({
+      id: "m_file_sent", seq: 2, client_id: "x", from_id: "hum_me", from: "Me", from_kind: "human",
+      body: "caption **hi**", attachment: { id: "f_1", name: "small.txt", size: 512, mime: "text/plain" },
+      created_at: "2026-12-18T00:00:02Z"
+    }))
+  });
+  const feed = env.doc.getElementById("feed");
+  const replyBtns = findAll(feed, (n) => n.nodeType === 1 &&
+    String(n.className || "").split(/\s+/).includes("reply-btn"));
+  replyBtns[0].dispatchEvent("click", {});
+  assert(env.doc.getElementById("reply-bar").hidden === false, "reply bar set");
+
+  const fi = env.doc.getElementById("file-input");
+  const file = { name: "small.txt", size: 512, type: "text/plain" };
+  fi.files = [file];
+  fi.dispatchEvent("change", {});
+  env.doc.getElementById("chat-input").value = "caption **hi**";
+  env.doc.getElementById("chat-form").dispatchEvent("submit", { preventDefault() {} });
+  await flush(30);
+
+  assert.strictEqual(env.messageCalls.length, 1, "one send call");
+  const opts = env.messageCalls[0].options;
+  assert.strictEqual(opts.method, "POST", "POST method");
+  assert(!opts.headers || !opts.headers["Content-Type"], "must not set Content-Type for FormData");
+  assert.strictEqual(opts.headers["X-CSRF-Token"], "csrf-test", "CSRF header present");
+  assert(opts.body && Array.isArray(opts.body.entries), "body is FormData");
+  const map = {};
+  opts.body.entries.forEach(([k, v]) => { map[k] = v; });
+  assert.strictEqual(map.file, file, "file entry present");
+  assert.strictEqual(map.body, "caption **hi**", "caption body entry");
+  assert.strictEqual(map.reply_to, "m_bob", "reply_to entry");
+  assert(typeof map.client_id === "string" && map.client_id.length > 0, "client_id entry");
+  assert.strictEqual(env.doc.getElementById("file-chip").hidden, true, "chip cleared after send");
+  assert.strictEqual(env.doc.getElementById("chat-input").value, "", "input cleared after send");
+  assert.strictEqual(env.doc.getElementById("reply-bar").hidden, true, "reply cleared after send");
+  assert.strictEqual(env.doc.getElementById("feed").querySelectorAll(".attachment").length, 1, "sent attachment card rendered");
+});
+
+test("file-composer: failed file send restores caption and selected file", async (assert) => {
+  const env = await createApp({
+    historyMessages: [],
+    messageHandler: () => Promise.resolve({
+      ok: false, status: 413, json: async () => ({ code: "payload_too_large", message: "nope" })
+    })
+  });
+  const fi = env.doc.getElementById("file-input");
+  fi.files = [{ name: "small.txt", size: 512, type: "text/plain" }];
+  fi.dispatchEvent("change", {});
+  env.doc.getElementById("chat-input").value = "keep me";
+  env.doc.getElementById("chat-form").dispatchEvent("submit", { preventDefault() {} });
+  await flush(30);
+  assert.strictEqual(env.doc.getElementById("chat-input").value, "keep me", "caption restored");
+  assert.strictEqual(env.doc.getElementById("file-chip").hidden, false, "file chip restored");
+  assert.strictEqual(env.doc.getElementById("file-name").textContent, "small.txt", "same file kept");
+  assert(env.feedText().includes("Send failed: nope"), "failure notice shown");
+});
+
+test("file-composer: text-only send still uses JSON", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  env.doc.getElementById("chat-input").value = "hello";
+  env.doc.getElementById("chat-form").dispatchEvent("submit", { preventDefault() {} });
+  await flush(30);
+  assert.strictEqual(env.messageCalls.length, 1, "one send call");
+  const opts = env.messageCalls[0].options;
+  assert.strictEqual(opts.headers["Content-Type"], "application/json", "JSON content-type for text send");
+  const parsed = JSON.parse(String(opts.body));
+  assert.strictEqual(parsed.body, "hello", "JSON body sent");
 });
 
 async function main() {

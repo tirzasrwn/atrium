@@ -57,12 +57,19 @@
             <button id="reply-cancel" class="ghost icon-btn" type="button" aria-label="Cancel reply" title="Cancel reply"><span class="icon" aria-hidden="true">&#xf00d;</span></button>
           </div>
           <ul id="mention-menu" class="mention-menu" role="listbox" aria-label="Mention suggestions" hidden></ul>
+          <input id="file-input" type="file" hidden>
+          <div id="file-chip" class="file-chip" hidden>
+            <span id="file-name" class="file-chip-name"></span>
+            <span id="file-size" class="file-chip-size muted"></span>
+            <button id="file-clear" class="ghost icon-btn" type="button" aria-label="Remove attached file" title="Remove file"><span class="icon" aria-hidden="true">&#xf00d;</span></button>
+          </div>
           <label class="composer-label" for="chat-input">Message the room</label>
           <form id="chat-form">
+            <button id="attach-btn" class="ghost icon-btn" type="button" aria-label="Attach file" title="Attach file (max 5 MiB)"><span class="icon" aria-hidden="true">&#xf0c6;</span></button>
             <textarea id="chat-input" name="body" rows="1" maxlength="16384" autocomplete="off" placeholder="Write a message" aria-describedby="input-hint" aria-autocomplete="list" aria-controls="mention-menu" aria-expanded="false"></textarea>
             <button id="send-btn" type="submit" aria-label="Send message" title="Send"><span class="icon" aria-hidden="true">&#xf1d8;</span></button>
           </form>
-          <p id="input-hint" class="muted">Type @ to mention · click Reply to quote · Enter to send · max 16384 bytes · Markdown supported</p>
+          <p id="input-hint" class="muted">Type @ to mention · click Reply to quote · Enter to send · max 16384 bytes · Markdown supported · files ≤ 5 MiB</p>
         </div>
       </section>
       <aside id="members-panel" aria-label="Members">

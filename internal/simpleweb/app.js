@@ -22,6 +22,7 @@
   var TYPING_IDLE_MS = 2000;
   var TYPING_DEFAULT_TTL_MS = 4000;
   var TYPING_CUSTOM_TTL_MS = 30000;
+  var MAX_FILE_BYTES = 5 * 1024 * 1024;
 
   var state = {
     member: null,
@@ -44,6 +45,7 @@
     modalSource: null,
     modalTrigger: null,
     replyTo: null,
+    pendingFile: null,
     mentionItems: [],
     mentionIndex: 0,
     unreadMentions: 0,
@@ -1898,6 +1900,11 @@
   };
 
   var wireRoom = function () {
+    $("attach-btn").addEventListener("click", function () {
+      $("file-input").click();
+    });
+    $("file-input").addEventListener("change", handleFileSelection);
+    $("file-clear").addEventListener("click", clearPendingFile);
     $("chat-form").addEventListener("submit", function (ev) {
       ev.preventDefault();
       sendMessage();
@@ -1957,27 +1964,93 @@
     });
   };
 
+  var showLocalNotice = function (text) {
+    var feed = $("feed");
+    var wrap = el("div", "notice-wrap");
+    wrap.appendChild(el("span", "notice", text));
+    feed.appendChild(wrap);
+    feed.scrollTop = feed.scrollHeight;
+  };
+
+  var renderFileChip = function () {
+    var chip = $("file-chip");
+    var nameEl = $("file-name");
+    var sizeEl = $("file-size");
+    var file = state.pendingFile;
+    if (!file) {
+      chip.hidden = true;
+      nameEl.textContent = "";
+      sizeEl.textContent = "";
+      return;
+    }
+    chip.hidden = false;
+    nameEl.textContent = file.name || "file";
+    sizeEl.textContent = formatFileSize(file.size);
+  };
+
+  var clearPendingFile = function () {
+    state.pendingFile = null;
+    var input = $("file-input");
+    if (input) input.value = "";
+    renderFileChip();
+  };
+
+  var setPendingFile = function (file) {
+    state.pendingFile = file || null;
+    renderFileChip();
+  };
+
+  var handleFileSelection = function () {
+    var input = $("file-input");
+    var file = input && input.files && input.files[0];
+    if (!file) return;
+    if (!file.size) {
+      clearPendingFile();
+      showLocalNotice("File is empty.");
+      return;
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      clearPendingFile();
+      showLocalNotice("File is too large (max 5 MiB).");
+      return;
+    }
+    setPendingFile(file);
+  };
+
   var sendMessage = async function () {
     var input = $("chat-input");
     var body = input.value.trim();
-    if (!body || !state.member || state.member.kind === "agent") return;
+    var file = state.pendingFile;
+    if (!state.member || state.member.kind === "agent") return;
+    if (!body && !file) return;
     var payload = { body: body, client_id: newClientID() };
     if (state.replyTo && state.replyTo.id) payload.reply_to = state.replyTo.id;
+    var options;
+    if (file) {
+      var form = new FormData();
+      form.append("file", file);
+      form.append("body", body);
+      form.append("client_id", payload.client_id);
+      if (payload.reply_to) form.append("reply_to", payload.reply_to);
+      var headers = {};
+      if (state.csrf) headers["X-CSRF-Token"] = state.csrf;
+      options = { method: "POST", headers: headers, body: form };
+    } else {
+      options = jsonInit(payload);
+    }
     input.value = "";
     hideMentionMenu();
     clearTyping();
+    clearPendingFile();
     try {
-      var m = await api(API.messages, jsonInit(payload));
+      var m = await api(API.messages, options);
       addMessage(m);
       clearReplyTo();
       renderFeed();
     } catch (err) {
       input.value = body;
-      var feed = $("feed");
-      var wrap = el("div", "notice-wrap");
-      wrap.appendChild(el("span", "notice", "Send failed: " + err.message));
-      feed.appendChild(wrap);
-      feed.scrollTop = feed.scrollHeight;
+      if (file) setPendingFile(file);
+      showLocalNotice("Send failed: " + err.message);
     }
   };
 

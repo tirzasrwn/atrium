@@ -362,6 +362,30 @@ textarea::placeholder { color: var(--muted); opacity: 1; }
   border-radius: 8px;
 }
 
+#attach-btn {
+  flex: none;
+  min-width: 40px;
+  padding: 10px;
+  border-radius: 8px;
+}
+
+.file-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 7px 14px;
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+}
+.file-chip-name {
+  font-size: 0.8rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.file-chip-size { font-size: 0.7rem; flex-shrink: 0; }
+.file-chip button { flex-shrink: 0; min-width: 28px; min-height: 28px; padding: 3px; }
+
 #input-hint { margin: 0; padding: 0 14px 8px; font-size: 0.68rem; background: var(--panel); }
 
 .reply-bar {
