@@ -211,6 +211,8 @@ func (s *Server) routes() {
 	s.route("GET /api/v1/auth/session", s.handleSession)
 	s.route("GET /api/v1/messages", s.handleListMessages)
 	s.route("POST /api/v1/messages", s.handlePostMessage)
+	s.route("PATCH /api/v1/messages/{id}", s.handleEditMessage)
+	s.route("DELETE /api/v1/messages/{id}", s.handleDeleteMessage)
 	s.route("GET /api/v1/files/{id}", s.handleGetFile)
 	s.route("GET /api/v1/ws", s.handleWS)
 	s.route("GET /api/v1/events", s.handleEvents)

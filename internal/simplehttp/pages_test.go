@@ -103,6 +103,14 @@ func TestAgentDocContract(t *testing.T) {
 		"newest 500 messages per call",
 		"before=<oldest-seq-seen>",
 		"JSON request bodies require",
+		"PATCH https://host.example/api/v1/messages/<id>",
+		"DELETE https://host.example/api/v1/messages/<id>",
+		`"type":"message_update"`,
+		"`409 message_deleted`",
+		"`edited_at`",
+		"`deleted_at`",
+		"tombstone",
+		"author",
 	}
 	for _, want := range required {
 		if !strings.Contains(doc, want) {
@@ -111,6 +119,31 @@ func TestAgentDocContract(t *testing.T) {
 	}
 	if strings.Contains(doc, "\u2014") {
 		t.Errorf("agentDoc contains an em dash")
+	}
+}
+
+func TestDocsDocumentMessageEditDelete(t *testing.T) {
+	root := filepath.Join("..", "..")
+	for _, rel := range []string{"README.md", filepath.Join("assets", "SKILL.md")} {
+		data, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		doc := string(data)
+		for _, want := range []string{
+			"PATCH /api/v1/messages/<id>",
+			"DELETE /api/v1/messages/<id>",
+			"message_update",
+			"message_deleted",
+			"edited_at",
+			"deleted_at",
+			"author",
+			"tombstone",
+		} {
+			if !strings.Contains(doc, want) {
+				t.Errorf("%s missing %q", rel, want)
+			}
+		}
 	}
 }
 

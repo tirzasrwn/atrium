@@ -503,8 +503,9 @@ textarea::placeholder { color: var(--muted); opacity: 1; }
 .reply-quote-from { font-size: 0.72rem; font-weight: 650; }
 .reply-quote-body { font-size: 0.72rem; color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-.msg-actions { display: flex; align-items: center; margin-top: 2px; }
-.reply-btn {
+.msg-actions { display: flex; align-items: center; gap: 2px; margin-top: 2px; }
+.reply-btn,
+.msg-action {
   border: 0;
   background: transparent;
   color: var(--muted);
@@ -514,9 +515,48 @@ textarea::placeholder { color: var(--muted); opacity: 1; }
   font-size: 0.68rem;
   border-radius: 6px;
 }
-.reply-btn .icon { font-size: 0.92rem; }
-.reply-btn:hover { color: var(--text); background: var(--hover); filter: none; }
+.msg-action { opacity: 0; }
+.msg:hover .msg-action,
+.msg:focus-within .msg-action,
+.msg-action:focus-visible { opacity: 1; }
+@media (hover: none) {
+  .msg-action { opacity: 1; }
+}
+.reply-btn .icon,
+.msg-action .icon { font-size: 0.92rem; }
+.reply-btn:hover,
+.msg-action:hover { color: var(--text); background: var(--hover); filter: none; }
+.delete-btn:hover { color: var(--danger); }
 .read-by { font-size: 0.66rem; color: var(--muted); margin-left: 6px; }
+.msg-head-meta { margin-bottom: 2px; }
+.msg-edited { font-size: 0.7rem; color: var(--muted); }
+
+.msg-body-deleted,
+.msg-own .msg-body-deleted {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  background: var(--bg);
+}
+.msg-tombstone { color: var(--muted); font-style: italic; }
+.msg-deleted { color: var(--muted); font-size: 0.7rem; }
+
+.edit-form {
+  display: grid;
+  gap: 8px;
+  width: 100%;
+  max-width: 100%;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+}
+.edit-label { font-size: 0.78rem; color: var(--muted); }
+.edit-input { width: 100%; max-width: 100%; min-height: 72px; }
+.edit-error { margin: 0; font-size: 0.78rem; line-height: 1.4; color: var(--danger); }
+.edit-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.edit-actions button { min-height: 36px; }
 
 .mention {
   color: var(--text);
@@ -943,14 +983,18 @@ button.danger {
   .theme-toggle,
   .mention-badge,
   .reply-btn,
+  .msg-action,
   .reply-quote,
   .file-chip button,
   .mermaid-actions button,
   .attachment-download,
-  .member-actions button {
+  .member-actions button,
+  .edit-actions button {
     min-width: 44px;
     min-height: 44px;
   }
+  .msg-action { opacity: 1; }
+  .msg-actions { gap: 4px; }
   .file-chip button, .mermaid-actions button, .member-actions button { padding: 8px; }
   .theme-toggle { min-height: 44px; }
   .mention-badge { min-height: 44px; }

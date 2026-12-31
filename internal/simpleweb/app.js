@@ -26,6 +26,7 @@
   var MAX_FILE_BYTES = 5 * 1024 * 1024;
   var MAX_BODY_BYTES = 16384;
   var MAX_CLIENT_IDS = 500;
+  var POLL_HISTORY_MS = 5000;
 
   var state = {
     member: null,
@@ -48,6 +49,11 @@
     modalSource: null,
     modalTrigger: null,
     replyTo: null,
+    editingId: null,
+    editDraft: "",
+    editBusy: false,
+    confirmDelete: null,
+    deleteBusy: false,
     pendingFile: null,
     mentionItems: [],
     mentionIndex: 0,
@@ -61,6 +67,7 @@
     heartbeatTimer: null,
     es: null,
     polling: false,
+    pollHistoryTimer: null,
     reconnectDelay: 750,
     reconnectTimer: null,
     leaving: false,
@@ -291,14 +298,53 @@
     state.items.push({ kind: "notice", text: String(text) });
   };
 
+  var storeMessage = function (m) {
+    state.messages.set(m.id, m);
+    for (var i = 0; i < state.items.length; i++) {
+      var item = state.items[i];
+      if (item.kind === "message" && item.message && item.message.id === m.id) {
+        item.message = m;
+        return true;
+      }
+    }
+    return false;
+  };
+
   var mergeHistory = function (list) {
     var ordered = Array.prototype.slice.call(Array.isArray(list) ? list : [])
       .sort(function (a, b) { return (a.seq || 0) - (b.seq || 0); });
-    for (var i = 0; i < ordered.length; i++) addMessage(ordered[i]);
-    state.items = Array.from(state.messages.values())
-      .sort(function (a, b) { return (a.seq || 0) - (b.seq || 0); })
-      .map(function (message) { return { kind: "message", message: message }; });
-    render();
+    var added = false;
+    var changed = Object.create(null);
+    for (var i = 0; i < ordered.length; i++) {
+      var incoming = ordered[i];
+      if (!validMessage(incoming)) continue;
+      if (!state.messages.has(incoming.id)) {
+        if (addMessage(incoming)) added = true;
+        continue;
+      }
+      var prev = state.messages.get(incoming.id);
+      if (JSON.stringify(prev) === JSON.stringify(incoming)) continue;
+      storeMessage(incoming);
+      closeEditorIfDeleted(incoming);
+      updateReplyBarFor(incoming);
+      changed[incoming.id] = true;
+    }
+    var refreshIds = Object.create(null);
+    Object.keys(changed).forEach(function (id) { refreshIds[id] = true; });
+    Object.keys(changed).forEach(function (id) {
+      var parent = state.messages.get(id);
+      if (!parent) return;
+      var quoteIds = propagateReplySnapshots(parent);
+      for (var q = 0; q < quoteIds.length; q++) refreshIds[quoteIds[q]] = true;
+    });
+    if (added) {
+      state.items = Array.from(state.messages.values())
+        .sort(function (a, b) { return (a.seq || 0) - (b.seq || 0); })
+        .map(function (message) { return { kind: "message", message: message }; });
+      render();
+      return;
+    }
+    Object.keys(refreshIds).forEach(function (id) { refreshMessageDom(id); });
   };
 
   // --- Rendering -----------------------------------------------------------
@@ -318,6 +364,21 @@
     var d = new Date(iso);
     if (isNaN(d.getTime())) return "";
     return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  };
+
+  var fullTimeLabel = function (iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return "";
+    try {
+      return d.toLocaleString([], {
+        year: "numeric", month: "2-digit", day: "2-digit",
+        hour: "2-digit", minute: "2-digit", second: "2-digit",
+        timeZoneName: "short"
+      });
+    } catch (err) {
+      void err;
+      return d.toString();
+    }
   };
 
   var avatar = function (seed, label, kind) {
@@ -358,6 +419,7 @@
 
   var replySnippet = function (rep) {
     if (!rep) return "";
+    if (rep.deleted) return "This message was deleted";
     var text = snippet(rep.body, 120);
     if (text) return text;
     if (rep.attachment && rep.attachment.name) return "Attachment: " + rep.attachment.name;
@@ -1331,7 +1393,8 @@
   };
 
   var setReplyTo = function (m) {
-    state.replyTo = { id: m.id, from: m.from || "(unknown)", body: m.body || "", attachment: m.attachment || null };
+    if (!m || m.deleted_at) return;
+    state.replyTo = { id: m.id, from: m.from || "(unknown)", body: m.body || "", attachment: m.attachment || null, deleted: false };
     $("reply-from").textContent = state.replyTo.from;
     $("reply-snippet").textContent = replySnippet(state.replyTo);
     $("reply-bar").hidden = false;
@@ -1345,26 +1408,174 @@
     $("reply-snippet").textContent = "";
   };
 
+  var messageURL = function (id) {
+    return API.messages + "/" + encodeURIComponent(String(id || ""));
+  };
+
+  var isOwnMessage = function (m) {
+    return !!(m && state.member && state.member.kind !== "agent" && m.from_id === state.member.id);
+  };
+
+  var findMessageNode = function (id) {
+    var feed = $("feed");
+    if (!feed || typeof feed.querySelectorAll !== "function" || !id) return null;
+    var nodes = feed.querySelectorAll(".msg");
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].getAttribute("data-mid") === id) return nodes[i];
+    }
+    return null;
+  };
+
+  var focusNode = function (node) {
+    if (!node || typeof node.focus !== "function") return false;
+    try {
+      node.focus({ preventScroll: true });
+    } catch (err) {
+      void err;
+      node.focus();
+    }
+    return true;
+  };
+
+  var groupStartFor = function (id) {
+    var prev = null;
+    for (var i = 0; i < state.items.length; i++) {
+      var item = state.items[i];
+      if (item.kind !== "message") {
+        prev = null;
+        continue;
+      }
+      var m = item.message;
+      if (m.id === id) {
+        return !prev || prev.from_id !== m.from_id ||
+          (Date.parse(m.created_at) - Date.parse(prev.created_at)) > GROUP_WINDOW_MS;
+      }
+      prev = m;
+    }
+    return true;
+  };
+
+  var editedLabel = function (m) {
+    var span = el("span", "msg-edited", "edited");
+    var title = fullTimeLabel(m.edited_at);
+    if (title) span.setAttribute("title", title);
+    return span;
+  };
+
+  var actionButton = function (cls, label, glyph) {
+    var btn = el("button", "msg-action " + cls);
+    btn.type = "button";
+    btn.setAttribute("aria-label", label);
+    btn.setAttribute("title", label);
+    var icon = el("span", "icon", glyph);
+    icon.setAttribute("aria-hidden", "true");
+    btn.appendChild(icon);
+    return btn;
+  };
+
+  var replyQuoteElement = function (m) {
+    if (!m || !m.reply_to || !m.reply_to.id) return null;
+    var quote = el("button", "reply-quote");
+    quote.type = "button";
+    quote.setAttribute("aria-label", "Jump to replied message from " + (m.reply_to.from || "unknown"));
+    quote.appendChild(el("span", "reply-quote-from", "Reply to " + (m.reply_to.from || "(unknown)")));
+    quote.appendChild(el("span", "reply-quote-body", replySnippet(m.reply_to)));
+    quote.addEventListener("click", function () { jumpToMessage(m.reply_to.id); });
+    return quote;
+  };
+
   var messageBubble = function (m, groupStart) {
     var wrap = el("div", "msg" + (m.from_id === meID() ? " msg-own" : "") +
-      (groupStart ? " grp-start" : "") + (mentionsMe(m) ? " mention-me" : ""));
+      (groupStart ? " grp-start" : "") + (mentionsMe(m) ? " mention-me" : "") +
+      (m.deleted_at ? " msg-deleted-wrap" : ""));
     wrap.setAttribute("data-mid", m.id || "");
+    wrap.setAttribute("tabindex", "-1");
     if (groupStart) {
       var head = el("div", "msg-head");
       head.appendChild(avatar(m.from_id || m.from, (m.from || "?").slice(0, 1).toUpperCase(), m.from_kind));
       head.appendChild(el("span", "msg-from", m.from || "(unknown)"));
       head.appendChild(kindBadge(m.from_kind));
       head.appendChild(el("span", "msg-at", timeLabel(m.created_at)));
+      if (m.edited_at && !m.deleted_at) head.appendChild(editedLabel(m));
       wrap.appendChild(head);
+    } else if (m.edited_at && !m.deleted_at) {
+      var meta = el("div", "msg-head msg-head-meta");
+      meta.appendChild(editedLabel(m));
+      wrap.appendChild(meta);
     }
-    if (m.reply_to && m.reply_to.id) {
-      var quote = el("button", "reply-quote");
-      quote.type = "button";
-      quote.setAttribute("aria-label", "Jump to replied message from " + (m.reply_to.from || "unknown"));
-      quote.appendChild(el("span", "reply-quote-from", "Reply to " + (m.reply_to.from || "(unknown)")));
-      quote.appendChild(el("span", "reply-quote-body", replySnippet(m.reply_to)));
-      quote.addEventListener("click", function () { jumpToMessage(m.reply_to.id); });
-      wrap.appendChild(quote);
+    if (m.deleted_at) {
+      var tomb = el("div", "msg-body msg-body-deleted");
+      tomb.appendChild(el("span", "msg-tombstone", "This message was deleted"));
+      tomb.appendChild(el("span", "msg-deleted", "deleted"));
+      wrap.appendChild(tomb);
+      return wrap;
+    }
+    var quote = replyQuoteElement(m);
+    if (quote) wrap.appendChild(quote);
+    if (state.editingId === m.id) {
+      var form = el("form", "edit-form");
+      form.addEventListener("submit", function (ev) {
+        if (ev.preventDefault) ev.preventDefault();
+        void submitEdit(m.id);
+      });
+      var inputId = "edit-input-" + String(m.id || "").replace(/[^A-Za-z0-9_-]/g, "_");
+      var errId = "edit-error-" + String(m.id || "").replace(/[^A-Za-z0-9_-]/g, "_");
+      var label = el("label", "edit-label", "Edit message");
+      label.setAttribute("for", inputId);
+      form.appendChild(label);
+      var textarea = el("textarea", "edit-input");
+      textarea.id = inputId;
+      textarea.rows = 3;
+      textarea.setAttribute("maxlength", String(MAX_BODY_BYTES));
+      textarea.setAttribute("aria-describedby", errId);
+      textarea.value = typeof state.editDraft === "string" ? state.editDraft : (m.body || "");
+      var error = el("p", "edit-error");
+      error.id = errId;
+      error.setAttribute("role", "alert");
+      error.hidden = true;
+      textarea.addEventListener("input", function () {
+        state.editDraft = textarea.value;
+        error.hidden = true;
+        error.textContent = "";
+      });
+      textarea.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape") {
+          if (ev.preventDefault) ev.preventDefault();
+          if (!state.editBusy) cancelEdit(m.id, true);
+        }
+      });
+      form.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape") {
+          if (ev.preventDefault) ev.preventDefault();
+          if (!state.editBusy) cancelEdit(m.id, true);
+        }
+      });
+      var editPointerDown = false;
+      form.addEventListener("mousedown", function () { editPointerDown = true; });
+      form.addEventListener("pointerdown", function () { editPointerDown = true; });
+      form.addEventListener("mouseup", function () {
+        setTimeout(function () { editPointerDown = false; }, 0);
+      });
+      form.addEventListener("focusout", function (ev) {
+        if (state.editBusy || state.editingId !== m.id || editPointerDown) return;
+        var next = ev && ev.relatedTarget;
+        if (next && form.contains && form.contains(next)) return;
+        cancelEdit(m.id, true);
+      });
+      form.appendChild(textarea);
+      form.appendChild(error);
+      var editActions = el("div", "edit-actions");
+      var cancelBtn = el("button", "ghost cancel-btn", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.addEventListener("click", function () { cancelEdit(m.id, true); });
+      var saveBtn = el("button", "save-btn", "Save");
+      saveBtn.type = "button";
+      saveBtn.addEventListener("click", function () { void submitEdit(m.id); });
+      editActions.appendChild(cancelBtn);
+      editActions.appendChild(saveBtn);
+      form.appendChild(editActions);
+      wrap.appendChild(form);
+      return wrap;
     }
     var body = el("div", "msg-body");
     if (renderMessageBody(body, m.body || "", m.id || "")) {
@@ -1383,10 +1594,254 @@
     replyBtn.appendChild(replyIcon);
     replyBtn.addEventListener("click", function () { setReplyTo(m); });
     actions.appendChild(replyBtn);
+    if (isOwnMessage(m)) {
+      var editBtn = actionButton("edit-btn", "Edit message", "\uf040");
+      editBtn.addEventListener("click", function () {
+        var cur = state.messages.get(m.id);
+        if (cur) startEdit(cur);
+      });
+      var deleteBtn = actionButton("delete-btn", "Delete message", "\uf1f8");
+      deleteBtn.addEventListener("click", function () {
+        var cur = state.messages.get(m.id);
+        if (cur) openDeleteModal(cur);
+      });
+      actions.appendChild(editBtn);
+      actions.appendChild(deleteBtn);
+    }
     var receipt = readReceipt(m);
     if (receipt) actions.appendChild(el("span", "read-by", receipt));
     wrap.appendChild(actions);
     return wrap;
+  };
+
+  var sameAttachment = function (a, b) {
+    if (!a && !b) return true;
+    if (!a || !b) return false;
+    return a.id === b.id && a.name === b.name && a.size === b.size && a.mime === b.mime;
+  };
+
+  var propagateReplySnapshots = function (parent) {
+    var changed = [];
+    var deleted = !!parent.deleted_at;
+    var body = deleted ? "" : (parent.body || "");
+    var attachment = deleted ? null : (parent.attachment || null);
+    var entries = Array.from(state.messages.entries());
+    for (var i = 0; i < entries.length; i++) {
+      var id = entries[i][0];
+      var msg = entries[i][1];
+      if (!msg || id === parent.id || !msg.reply_to || msg.reply_to.id !== parent.id) continue;
+      var rep = msg.reply_to;
+      if (rep.body === body && !!rep.deleted === deleted && sameAttachment(rep.attachment, attachment)) continue;
+      var nextReply = Object.assign({}, rep, { body: body, deleted: deleted });
+      if (attachment) nextReply.attachment = Object.assign({}, attachment);
+      else delete nextReply.attachment;
+      var nextMsg = Object.assign({}, msg, { reply_to: nextReply });
+      storeMessage(nextMsg);
+      changed.push(id);
+    }
+    return changed;
+  };
+
+  var refreshBubble = function (id) {
+    var feed = $("feed");
+    var old = findMessageNode(id);
+    var m = state.messages.get(id);
+    if (!feed || !old || !m || !old.parentNode || typeof old.parentNode.replaceChild !== "function") return null;
+    var scrollTop = feed.scrollTop;
+    var atBottom = nearBottom(feed) && feed.scrollHeight > feed.clientHeight;
+    var active = document.activeElement;
+    var hadFocus = !!(active && (active === old || (old.contains && old.contains(active))));
+    var next = messageBubble(m, groupStartFor(id));
+    old.parentNode.replaceChild(next, old);
+    if (atBottom) feed.scrollTop = feed.scrollHeight;
+    else feed.scrollTop = scrollTop;
+    if (hadFocus && !nodeWithin(document.activeElement, next)) focusNode(next);
+    return next;
+  };
+
+  var refreshMessageDom = function (id) {
+    var node = findMessageNode(id);
+    if (!node) return null;
+    if (state.editingId === id) {
+      var m = state.messages.get(id);
+      var oldQuote = node.querySelectorAll(".reply-quote")[0];
+      var nextQuote = replyQuoteElement(m);
+      if (!oldQuote || !nextQuote || !oldQuote.parentNode || typeof oldQuote.parentNode.replaceChild !== "function") return null;
+      var active = document.activeElement;
+      var hadFocus = !!(active && (active === oldQuote || (oldQuote.contains && oldQuote.contains(active))));
+      oldQuote.parentNode.replaceChild(nextQuote, oldQuote);
+      if (hadFocus) focusNode(nextQuote);
+      return nextQuote;
+    }
+    return refreshBubble(id);
+  };
+
+  var focusMessage = function (id) {
+    var node = findMessageNode(id);
+    if (node && focusNode(node)) return true;
+    var composer = $("chat-input");
+    return composer ? focusNode(composer) : false;
+  };
+
+  var focusEditInput = function (id) {
+    var node = findMessageNode(id);
+    if (!node) return false;
+    var inputs = node.querySelectorAll(".edit-input");
+    if (!inputs.length) return false;
+    var input = inputs[0];
+    focusNode(input);
+    var len = String(input.value || "").length;
+    if (typeof input.setSelectionRange === "function") input.setSelectionRange(len, len);
+    return true;
+  };
+
+  var startEdit = function (m) {
+    if (!isOwnMessage(m) || m.deleted_at) return;
+    if (state.editingId && state.editingId !== m.id) cancelEdit(state.editingId, false);
+    state.editingId = m.id;
+    state.editDraft = m.body || "";
+    state.editBusy = false;
+    refreshBubble(m.id);
+    focusEditInput(m.id);
+  };
+
+  var cancelEdit = function (id, restoreFocus) {
+    if (state.editingId !== id) return;
+    state.editingId = null;
+    state.editDraft = "";
+    state.editBusy = false;
+    var node = refreshBubble(id);
+    if (restoreFocus && node) {
+      var buttons = node.querySelectorAll(".edit-btn");
+      if (buttons.length && focusNode(buttons[0])) return;
+      focusNode(node);
+    }
+  };
+
+  var submitEdit = async function (id) {
+    if (state.editBusy || state.editingId !== id) return;
+    var m = state.messages.get(id);
+    if (!m || m.deleted_at) {
+      cancelEdit(id, true);
+      return;
+    }
+    var node = findMessageNode(id);
+    var input = node ? node.querySelectorAll(".edit-input")[0] : null;
+    var errorNode = node ? node.querySelectorAll(".edit-error")[0] : null;
+    var body = String(input ? input.value : state.editDraft).trim();
+    var showError = function (text) {
+      if (!errorNode) {
+        node = findMessageNode(id);
+        errorNode = node ? node.querySelectorAll(".edit-error")[0] : null;
+      }
+      if (errorNode) {
+        errorNode.textContent = text;
+        errorNode.hidden = false;
+      }
+    };
+    if (!body) {
+      showError("Message body is required.");
+      if (input) focusNode(input);
+      return;
+    }
+    var bytes = body.length;
+    if (typeof TextEncoder === "function") bytes = new TextEncoder().encode(body).length;
+    if (bytes > MAX_BODY_BYTES) {
+      showError("Message is too large (max " + MAX_BODY_BYTES + " bytes).");
+      if (input) focusNode(input);
+      return;
+    }
+    state.editBusy = true;
+    if (errorNode) {
+      errorNode.hidden = true;
+      errorNode.textContent = "";
+    }
+    var setEditDisabled = function (disabled) {
+      var live = findMessageNode(id);
+      if (!live) return;
+      var saveBtn = live.querySelectorAll(".save-btn")[0];
+      var cancelBtn = live.querySelectorAll(".cancel-btn")[0];
+      if (saveBtn) saveBtn.disabled = disabled;
+      if (cancelBtn) cancelBtn.disabled = disabled;
+    };
+    setEditDisabled(true);
+    var headers = { "Content-Type": "application/json" };
+    if (state.csrf) headers["X-CSRF-Token"] = state.csrf;
+    try {
+      var data = await api(messageURL(id), {
+        method: "PATCH",
+        headers: headers,
+        body: JSON.stringify({ body: body })
+      });
+      if (!validMessage(data)) throw new Error("Invalid edit response.");
+      var wasEditing = state.editingId === id;
+      if (wasEditing) {
+        state.editingId = null;
+        state.editDraft = "";
+        state.editBusy = false;
+      }
+      applyMessageUpdate(data);
+      if (wasEditing) focusMessage(id);
+    } catch (err) {
+      if (state.editingId !== id) return;
+      state.editBusy = false;
+      node = findMessageNode(id);
+      if (!node) return;
+      errorNode = node.querySelectorAll(".edit-error")[0];
+      if (errorNode) {
+        errorNode.textContent = err && err.message ? err.message : "Could not save edit.";
+        errorNode.hidden = false;
+      }
+      setEditDisabled(false);
+    }
+  };
+
+  var closeEditorIfDeleted = function (m) {
+    if (state.editingId === m.id && m.deleted_at) {
+      state.editingId = null;
+      state.editDraft = "";
+      state.editBusy = false;
+    }
+  };
+
+  var updateReplyBarFor = function (m) {
+    if (!state.replyTo || state.replyTo.id !== m.id) return;
+    if (m.deleted_at) {
+      clearReplyTo();
+      return;
+    }
+    state.replyTo.body = m.body || "";
+    state.replyTo.attachment = m.attachment || null;
+    state.replyTo.deleted = false;
+    $("reply-snippet").textContent = replySnippet(state.replyTo);
+  };
+
+  var applyMessageUpdate = function (m) {
+    if (!validMessage(m) || !state.messages.has(m.id)) return null;
+    var keepEditor = state.editingId === m.id && !m.deleted_at;
+    storeMessage(m);
+    closeEditorIfDeleted(m);
+    updateReplyBarFor(m);
+    var quoteIds = propagateReplySnapshots(m);
+    var parentNode = keepEditor ? findMessageNode(m.id) : refreshMessageDom(m.id);
+    for (var i = 0; i < quoteIds.length; i++) {
+      if (quoteIds[i] !== m.id) refreshMessageDom(quoteIds[i]);
+    }
+    return parentNode;
+  };
+
+  var upsertMessage = function (m) {
+    return applyMessageUpdate(m);
+  };
+
+  var replaceMessage = function (m) {
+    return applyMessageUpdate(m);
+  };
+
+  var handleMessageUpdate = function (message) {
+    if (!validMessage(message)) return;
+    if (!state.messages.has(message.id)) return;
+    applyMessageUpdate(message);
   };
 
   var noticeBubble = function (item) {
@@ -1541,6 +1996,7 @@
 
   var renderFeed = function () {
     var feed = $("feed");
+    var scrollTop = feed.scrollTop;
     var atBottom = nearBottom(feed);
     var focusIdentity = captureFeedFocus(feed);
     feed.replaceChildren();
@@ -1578,6 +2034,7 @@
       prev = m;
     }
     if (atBottom) feed.scrollTop = feed.scrollHeight;
+    else feed.scrollTop = scrollTop;
     restoreFeedFocus(focusIdentity);
     maybeAck();
   };
@@ -1844,6 +2301,121 @@
     });
   };
 
+  var deleteDialogControls = function () {
+    return ["delete-cancel", "delete-confirm"].map(function (id) { return $(id); }).filter(function (node) {
+      return !!node && !node.disabled && !node.hidden;
+    });
+  };
+
+  var restoreDeleteFocus = function (id) {
+    var node = id ? findMessageNode(id) : null;
+    if (node) {
+      var triggers = node.querySelectorAll(".delete-btn");
+      if (triggers.length && focusNode(triggers[0])) return;
+      if (focusNode(node)) return;
+    }
+    var composer = $("chat-input");
+    if (composer && focusNode(composer)) return;
+    focusNode($("members-toggle"));
+  };
+
+  var openDeleteModal = function (m) {
+    if (!m || !isOwnMessage(m) || m.deleted_at || state.confirmDelete) return;
+    state.confirmDelete = { id: m.id };
+    state.deleteBusy = false;
+    setKeepError("delete-error", "");
+    var modal = $("delete-modal");
+    if (modal) modal.hidden = false;
+    setInert($("app"), true);
+    focusNode($("delete-cancel"));
+  };
+
+  var closeDeleteModal = function (force) {
+    if (!state.confirmDelete) return;
+    if (state.deleteBusy && !force) return;
+    var id = state.confirmDelete.id;
+    state.confirmDelete = null;
+    state.deleteBusy = false;
+    var modal = $("delete-modal");
+    if (modal) modal.hidden = true;
+    setKeepError("delete-error", "");
+    var confirm = $("delete-confirm");
+    if (confirm) confirm.disabled = false;
+    var cancel = $("delete-cancel");
+    if (cancel) cancel.disabled = false;
+    setInert($("app"), false);
+    restoreDeleteFocus(id);
+  };
+
+  var submitDelete = async function () {
+    if (!state.confirmDelete || state.deleteBusy) return;
+    var id = state.confirmDelete.id;
+    state.deleteBusy = true;
+    var confirm = $("delete-confirm");
+    var cancel = $("delete-cancel");
+    if (confirm) confirm.disabled = true;
+    if (cancel) cancel.disabled = true;
+    setKeepError("delete-error", "");
+    var headers = {};
+    if (state.csrf) headers["X-CSRF-Token"] = state.csrf;
+    try {
+      var data = await api(messageURL(id), { method: "DELETE", headers: headers });
+      if (!state.confirmDelete || state.confirmDelete.id !== id) return;
+      if (!validMessage(data)) throw new Error("Invalid delete response.");
+      if (state.editingId === id) {
+        state.editingId = null;
+        state.editDraft = "";
+        state.editBusy = false;
+      }
+      applyMessageUpdate(data);
+      closeDeleteModal(true);
+    } catch (err) {
+      if (!state.confirmDelete || state.confirmDelete.id !== id) return;
+      state.deleteBusy = false;
+      if (confirm) confirm.disabled = false;
+      if (cancel) cancel.disabled = false;
+      setKeepError("delete-error", err && err.message ? err.message : "Could not delete message.");
+      if (confirm) focusNode(confirm);
+    }
+  };
+
+  var wireDeleteModal = function () {
+    var modal = $("delete-modal");
+    if (!modal) return;
+    var cancel = $("delete-cancel");
+    if (cancel) cancel.addEventListener("click", function () { closeDeleteModal(false); });
+    var confirm = $("delete-confirm");
+    if (confirm) confirm.addEventListener("click", function () { void submitDelete(); });
+    document.addEventListener("keydown", function (ev) {
+      if (!state.confirmDelete) return;
+      if (ev.key === "Escape") {
+        if (ev.preventDefault) ev.preventDefault();
+        if (!state.deleteBusy) closeDeleteModal(false);
+        return;
+      }
+      if (ev.key !== "Tab") return;
+      var controls = deleteDialogControls();
+      if (!controls.length) {
+        if (ev.preventDefault) ev.preventDefault();
+        return;
+      }
+      var idx = controls.indexOf(document.activeElement);
+      var next;
+      if (ev.shiftKey) next = idx <= 0 ? controls.length - 1 : idx - 1;
+      else next = idx < 0 || idx === controls.length - 1 ? 0 : idx + 1;
+      if (ev.preventDefault) ev.preventDefault();
+      focusNode(controls[next]);
+    });
+  };
+
+  var wireEditShortcuts = function () {
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Escape" || !state.editingId || state.editBusy) return;
+      if (ev.preventDefault) ev.preventDefault();
+      cancelEdit(state.editingId, true);
+    });
+  };
+
   var render = function () {
     renderFeed();
     renderMembers();
@@ -1942,11 +2514,17 @@
     state.historyInFlight = false;
     state.historyPending = false;
     state.historyError = false;
+    state.pollHistoryTimer = null;
     state.mermaidCache.clear();
     state.mermaidLoad = null;
     state.mermaidSeq = 0;
     state.modalSource = null;
     state.modalTrigger = null;
+    state.editingId = null;
+    state.editDraft = "";
+    state.editBusy = false;
+    state.confirmDelete = null;
+    state.deleteBusy = false;
     state.keptAs = "";
     state.keepDialog = null;
     state.keepBusy = false;
@@ -1981,8 +2559,15 @@
     if (keepModal) keepModal.hidden = true;
     var unkeepModal = $("unkeep-modal");
     if (unkeepModal) unkeepModal.hidden = true;
+    var deleteModal = $("delete-modal");
+    if (deleteModal) deleteModal.hidden = true;
     setKeepError("keep-error", "");
     setKeepError("unkeep-error", "");
+    setKeepError("delete-error", "");
+    var deleteConfirm = $("delete-confirm");
+    if (deleteConfirm) deleteConfirm.disabled = false;
+    var deleteCancel = $("delete-cancel");
+    if (deleteCancel) deleteCancel.disabled = false;
     var keepSubmit = $("keep-submit");
     if (keepSubmit) keepSubmit.disabled = false;
     var unkeepConfirm = $("unkeep-confirm");
@@ -2052,6 +2637,10 @@
 
   var stopEvents = function () {
     state.polling = false;
+    if (state.pollHistoryTimer) {
+      clearInterval(state.pollHistoryTimer);
+      state.pollHistoryTimer = null;
+    }
     if (state.es) {
       try { state.es.close(); } catch (err) { void err; }
       state.es = null;
@@ -2069,6 +2658,10 @@
     state.reconnectDelay = 750;
     connectionStatus("live", "live");
     maybeAck();
+    if (state.pollHistoryTimer) clearInterval(state.pollHistoryTimer);
+    state.pollHistoryTimer = setInterval(function () {
+      if (state.polling && !state.leaving) void refetchHistory();
+    }, POLL_HISTORY_MS);
     void refetchHistory();
     void refreshSnapshot();
     void pollLoop();
@@ -2094,6 +2687,7 @@
           }
         }
         if (changed) renderFeed();
+        if (state.polling && !state.leaving) await refetchHistory();
       } catch (err) {
         if (!state.polling || state.leaving) break;
         if (err && (err.code === "unauthorized" || err.code === "invalid_token")) {
@@ -2197,6 +2791,8 @@
     } else if (ev.type === "ack") {
       upsertMember(ev.member);
       updateReadReceipts();
+    } else if (ev.type === "message_update") {
+      handleMessageUpdate(ev.message);
     } else if (ev.type === "typing") {
       handleTypingEvent(ev);
     } else if (ev.type === "keep") {
@@ -2849,6 +3445,8 @@
   wireJoin();
   wireRoom();
   wireKeep();
+  wireDeleteModal();
+  wireEditShortcuts();
   wireDiagramModal();
   wireMentions();
   sessionProbe().then(function (ok) {

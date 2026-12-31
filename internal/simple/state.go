@@ -96,6 +96,20 @@ func validateMessage(path string, m Message, prevSeq int64) error {
 	if err := validateAttachment(path, m.Attachment); err != nil {
 		return err
 	}
+	if m.DeletedAt != nil {
+		if m.Body != "" {
+			return fmt.Errorf("state: deleted message has body in %s", path)
+		}
+		if m.Attachment != nil {
+			return fmt.Errorf("state: deleted message has attachment in %s", path)
+		}
+		if m.DeletedAt.Before(m.CreatedAt) {
+			return fmt.Errorf("state: deleted_at precedes created_at in %s", path)
+		}
+	}
+	if m.EditedAt != nil && m.EditedAt.Before(m.CreatedAt) {
+		return fmt.Errorf("state: edited_at precedes created_at in %s", path)
+	}
 	if m.ReplyTo != nil {
 		r := m.ReplyTo
 		if r.ID == "" || len(r.ID) > maxReplyIDBytes || r.From == "" {
@@ -109,6 +123,9 @@ func validateMessage(path string, m Message, prevSeq int64) error {
 		}
 		if err := validateAttachment(path, r.Attachment); err != nil {
 			return err
+		}
+		if r.Deleted && (r.Body != "" || r.Attachment != nil) {
+			return fmt.Errorf("state: deleted reply_to snapshot has content in %s", path)
 		}
 	}
 	return nil
@@ -298,7 +315,7 @@ func (s *Service) loadStateLocked(path string) error {
 			byMember = map[string]Message{}
 			s.idempotency[m.FromID] = byMember
 		}
-		byMember[m.ClientID] = m
+		byMember[m.ClientID] = copyMessage(m)
 	}
 	return nil
 }
@@ -311,8 +328,18 @@ func copyAttachment(a *Attachment) *Attachment {
 	return &c
 }
 
+func copyTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	c := *t
+	return &c
+}
+
 func copyMessage(m Message) Message {
 	m.Attachment = copyAttachment(m.Attachment)
+	m.EditedAt = copyTimePtr(m.EditedAt)
+	m.DeletedAt = copyTimePtr(m.DeletedAt)
 	if m.ReplyTo != nil {
 		r := *m.ReplyTo
 		r.Attachment = copyAttachment(m.ReplyTo.Attachment)

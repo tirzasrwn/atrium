@@ -204,7 +204,7 @@ func messagesSince(history []Message, threshold int64) []Message {
 	out := make([]Message, 0, len(history))
 	for _, m := range history {
 		if m.Seq > threshold {
-			out = append(out, m)
+			out = append(out, copyMessage(m))
 		}
 	}
 	return out

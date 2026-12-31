@@ -38,6 +38,7 @@ const (
 	CodeInvalidStatus        = "invalid_status"
 	CodeInvalidType          = "invalid_type"
 	CodeStatusForbidden      = "status_forbidden"
+	CodeMessageDeleted       = "message_deleted"
 	CodeInternal             = "internal"
 )
 
@@ -76,7 +77,7 @@ func StatusForCode(code string) int {
 		return http.StatusForbidden
 	case CodeNotFound:
 		return http.StatusNotFound
-	case CodeNameTaken, CodeAlreadyKept, CodeNotKept, CodeOwnerNotClaimed, CodeConflict:
+	case CodeNameTaken, CodeAlreadyKept, CodeNotKept, CodeOwnerNotClaimed, CodeConflict, CodeMessageDeleted:
 		return http.StatusConflict
 	case CodePayloadTooLarge:
 		return http.StatusRequestEntityTooLarge
