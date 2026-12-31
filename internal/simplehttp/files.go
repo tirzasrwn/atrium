@@ -16,8 +16,11 @@ import (
 const maxMultipartRequestBytes = simple.MaxFileBytes + (1 << 20)
 
 func isMultipartContentType(r *http.Request) bool {
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	return err == nil && strings.EqualFold(mediaType, "multipart/form-data")
+	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || !strings.EqualFold(mediaType, "multipart/form-data") {
+		return false
+	}
+	return strings.TrimSpace(params["boundary"]) != ""
 }
 
 func (s *Server) handlePostMultipartMessage(w http.ResponseWriter, r *http.Request, q requestor) {
