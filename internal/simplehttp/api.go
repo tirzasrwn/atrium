@@ -3,7 +3,6 @@ package simplehttp
 import (
 	"net/http"
 	"strconv"
-	"strings"
 
 	"atrium/internal/model"
 	"atrium/internal/simple"
@@ -43,8 +42,16 @@ type sessionResponse struct {
 }
 
 func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
-	req, err := decodeJSON[joinRequest](w, r)
+	if err := s.checkJoinOrigin(r); err != nil {
+		writeError(w, err)
+		return
+	}
+	req, err := s.decodeJSON[joinRequest](w, r)
 	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.limits.allowErr("join", clientIP(r)); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -155,11 +162,20 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
+	multipart := isMultipartContentType(r)
+	op := "message"
+	if multipart {
+		op = "upload"
+	}
+	if err := s.limits.allowErr(op, q.member.ID); err != nil {
+		writeError(w, err)
+		return
+	}
+	if multipart {
 		s.handlePostMultipartMessage(w, r, q)
 		return
 	}
-	req, err := decodeJSON[messageRequest](w, r)
+	req, err := s.decodeJSON[messageRequest](w, r)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -182,6 +198,10 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	if err := s.limits.allowErr("heartbeat", q.member.ID); err != nil {
+		writeError(w, err)
+		return
+	}
 	member, err := s.svc.Heartbeat(q.member)
 	if err != nil {
 		writeError(w, err)
@@ -200,7 +220,11 @@ func (s *Server) handleTyping(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	req, err := decodeJSON[typingRequest](w, r)
+	if err := s.limits.allowErr("typing", q.member.ID); err != nil {
+		writeError(w, err)
+		return
+	}
+	req, err := s.decodeJSON[typingRequest](w, r)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -222,7 +246,11 @@ func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	req, err := decodeJSON[ackRequest](w, r)
+	if err := s.limits.allowErr("ack", q.member.ID); err != nil {
+		writeError(w, err)
+		return
+	}
+	req, err := s.decodeJSON[ackRequest](w, r)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -259,6 +287,10 @@ func (s *Server) handleKick(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	if err := s.limits.allowErr("kick", q.member.ID); err != nil {
+		writeError(w, err)
+		return
+	}
 	if _, err := s.svc.Kick(q.member, r.PathValue("id")); err != nil {
 		writeError(w, err)
 		return
@@ -273,6 +305,10 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.checkUIWrite(r, q); err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.limits.allowErr("claim", q.member.ID); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -291,6 +327,10 @@ func (s *Server) handleLeave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.checkUIWrite(r, q); err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.limits.allowErr("leave", q.member.ID); err != nil {
 		writeError(w, err)
 		return
 	}

@@ -88,6 +88,20 @@ func (s *Server) checkUIWrite(r *http.Request, q requestor) error {
 	return nil
 }
 
+// checkJoinOrigin rejects cross-site browser joins while leaving non-browser
+// clients (which omit Origin/Sec-Fetch-Site) usable.
+func (s *Server) checkJoinOrigin(r *http.Request) error {
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if err := s.checkOrigin(r); err != nil {
+			return err
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return model.E(model.CodeOriginNotAllow, "origin not allowed")
+	}
+	return nil
+}
+
 // checkOrigin allows the public base URL and the loopback listener ports.
 func (s *Server) checkOrigin(r *http.Request) error {
 	origin := r.Header.Get("Origin")
