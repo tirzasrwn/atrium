@@ -75,6 +75,8 @@
     keptAs: "",
     keepDialog: null,
     keepBusy: false,
+    notifyMode: "off",
+    activeNotifications: new Map(),
     keepRequest: 0
   };
 
@@ -2109,6 +2111,98 @@
       (state.members.size === 1 ? " member" : " members");
   };
 
+  var NOTIFY_STORAGE_KEY = "atrium_notify_mode";
+  var NOTIFY_MODES = ["off", "mentions", "all"];
+
+  var notifySupported = function () {
+    return typeof window !== "undefined" &&
+      typeof window.Notification === "function";
+  };
+
+  var notifyPermission = function () {
+    if (!notifySupported()) return "unsupported";
+    return typeof window.Notification.permission === "string" ? window.Notification.permission : "default";
+  };
+
+  var readNotifyMode = function () {
+    if (typeof document.cookie !== "string") return "off";
+    var parts = document.cookie.split(";");
+    for (var i = 0; i < parts.length; i++) {
+      var part = parts[i].trim();
+      if (part.indexOf(NOTIFY_STORAGE_KEY + "=") !== 0) continue;
+      var value = part.slice(NOTIFY_STORAGE_KEY.length + 1);
+      if (NOTIFY_MODES.indexOf(value) >= 0) return value;
+    }
+    return "off";
+  };
+
+  var writeNotifyMode = function (mode) {
+    if (typeof document.cookie !== "string") return;
+    document.cookie = NOTIFY_STORAGE_KEY + "=" + mode + "; Path=/; Max-Age=31536000; SameSite=Lax";
+  };
+
+  var notifyModeLabel = function () {
+    var mode = state.notifyMode || "off";
+    var permission = notifyPermission();
+    if (permission === "denied" || (mode !== "off" && permission !== "granted")) return "Blocked";
+    if (mode === "mentions") return "Mentions";
+    if (mode === "all") return "All";
+    return "Off";
+  };
+
+  var renderNotify = function () {
+    var btn = $("notify-btn");
+    if (!btn) return;
+    var supported = notifySupported();
+    btn.hidden = !supported;
+    if (!supported) return;
+    var label = notifyModeLabel();
+    var text = $("notify-label");
+    if (text) text.textContent = label;
+    btn.classList.toggle("notify-off", label === "Off");
+    btn.classList.toggle("notify-mentions", label === "Mentions");
+    btn.classList.toggle("notify-all", label === "All");
+    btn.classList.toggle("notify-blocked", label === "Blocked");
+    if (label === "Blocked") {
+      btn.setAttribute("aria-label", "Notifications blocked. Allow notifications in browser settings");
+      btn.setAttribute("title", "Notifications blocked. Allow notifications in browser settings");
+    } else {
+      btn.setAttribute("aria-label", "Notifications " + label + ". Change notification mode");
+      btn.setAttribute("title", "Notifications: " + label + " (click to change)");
+    }
+  };
+
+  var wireNotify = function () {
+    var btn = $("notify-btn");
+    if (!btn) return;
+    btn.addEventListener("click", function () {
+      if (!notifySupported()) return;
+      var permission = notifyPermission();
+      if (permission === "denied") {
+        renderNotify();
+        return;
+      }
+      if (permission === "default") {
+        var request = window.Notification.requestPermission();
+        Promise.resolve(request).then(function (result) {
+          if (result === "granted") {
+            state.notifyMode = "mentions";
+            writeNotifyMode(state.notifyMode);
+          }
+          renderNotify();
+        }, function () {
+          renderNotify();
+        });
+        return;
+      }
+      if (permission !== "granted") return;
+      var idx = NOTIFY_MODES.indexOf(state.notifyMode || "off");
+      state.notifyMode = NOTIFY_MODES[(idx + 1) % NOTIFY_MODES.length];
+      writeNotifyMode(state.notifyMode);
+      renderNotify();
+    });
+  };
+
   var KEEP_NAME_RE = /^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?$/;
 
   var setKeepError = function (id, text) {
@@ -2421,6 +2515,7 @@
     renderFeed();
     renderMembers();
     renderKeep();
+    renderNotify();
   };
 
   // --- Actions -------------------------------------------------------------
@@ -2578,6 +2673,7 @@
     var unkeepCancel = $("unkeep-cancel");
     if (unkeepCancel) unkeepCancel.disabled = false;
     renderKeep();
+    renderNotify();
     setInert($("app"), false);
     state.leaving = false;
   };
@@ -3442,10 +3538,12 @@
 
   // --- Boot ----------------------------------------------------------------
 
+  state.notifyMode = readNotifyMode();
   wireTheme();
   wireJoin();
   wireRoom();
   wireKeep();
+  wireNotify();
   wireDeleteModal();
   wireEditShortcuts();
   wireDiagramModal();

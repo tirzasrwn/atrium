@@ -272,6 +272,25 @@ textarea::placeholder { color: var(--muted); opacity: 1; }
 }
 .keep-btn.kept .icon { color: var(--accent); }
 
+.notify-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 6px 10px;
+  font-size: 0.74rem;
+  white-space: nowrap;
+}
+.notify-btn.notify-mentions,
+.notify-btn.notify-all {
+  background: var(--hover);
+  color: var(--text);
+  border-color: var(--accent);
+}
+.notify-btn.notify-mentions .icon,
+.notify-btn.notify-all .icon { color: var(--accent); }
+.notify-btn.notify-blocked { color: var(--danger); border-color: var(--danger); }
+
 .conn {
   display: inline-flex;
   align-items: center;
@@ -1004,7 +1023,7 @@ button.danger {
   #chat-input { min-height: 44px; }
   #members-close { min-height: 44px; }
   #reply-cancel { min-height: 44px; }
-  .keep-btn { min-height: 44px; }
+  .keep-btn, .notify-btn { min-height: 44px; }
   .mention-item { min-height: 44px; }
   .hint-desktop { display: none; }
   .hint-mobile { display: inline; }
@@ -1048,6 +1067,7 @@ button.danger {
 
 @media (max-width: 520px) {
   .keep-btn .keep-label { display: none; }
+  .notify-btn .notify-label { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {

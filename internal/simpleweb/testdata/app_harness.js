@@ -202,6 +202,7 @@ async function createApp(options) {
     activeElement: null,
     body: null,
     elements: new Map(),
+    hasFocus() { return opts.hasFocus !== undefined ? !!opts.hasFocus : true; },
     addEventListener(type, fn) { (docListeners[type] || (docListeners[type] = [])).push(fn); },
     createElement(tag) { return makeElement(tag, "", doc); },
     createTextNode(text) { return { nodeType: 3, textContent: String(text), children: [], parentNode: null }; },
@@ -227,7 +228,7 @@ async function createApp(options) {
   doc.body = makeElement("body", "body", doc);
   doc.head = makeElement("head", "head", doc);
   doc.documentElement = makeElement("html", "html", doc);
-  doc.cookie = "";
+  doc.cookie = opts.cookie || "";
   doc.themeButtons = [
     makeElement("button", "theme-1", doc),
     makeElement("button", "theme-2", doc)
@@ -369,12 +370,48 @@ async function createApp(options) {
     }
     return mediaQueries[query];
   }
+  env.notifications = [];
+  env.notificationRequests = 0;
+  env.focusCalls = 0;
   const windowObj = {
     crypto: {},
     addEventListener(type, fn) { (winListeners[type] || (winListeners[type] = [])).push(fn); },
     confirm() { return true; },
+    focus() { env.focusCalls++; },
     matchMedia(query) { return getMediaQuery(query); },
     mermaid: opts.mermaid || null
+  };
+  if (opts.notifications !== false) {
+    const NotificationCtor = function (title, options) {
+      this.title = title;
+      this.options = options || {};
+      this.tag = (options && options.tag) || "";
+      this.closed = false;
+      this.onclick = null;
+      this.close = () => { this.closed = true; };
+      env.notifications.push(this);
+    };
+    NotificationCtor.permission = opts.notificationPermission || "default";
+    NotificationCtor.requestPermission = function () {
+      env.notificationRequests++;
+      const result = opts.requestPermissionResult || "granted";
+      NotificationCtor.permission = result;
+      return Promise.resolve(result);
+    };
+    windowObj.Notification = NotificationCtor;
+    env.Notification = NotificationCtor;
+  }
+  env.setVisibility = (state) => {
+    doc.visibilityState = state;
+    opts.hasFocus = state === "visible" ? (opts.hasFocus !== undefined ? opts.hasFocus : true) : false;
+    (docListeners.visibilitychange || []).slice().forEach((fn) => fn({}));
+  };
+  env.winEvent = (type, ev) => {
+    (winListeners[type] || []).slice().forEach((fn) => fn(ev || {}));
+  };
+  env.clickNotification = (index) => {
+    const n = env.notifications[index || 0];
+    if (n && typeof n.onclick === "function") n.onclick({});
   };
   env.setMobile = function (value) {
     opts.mobile = !!value;
@@ -477,6 +514,58 @@ function msg(id, seq, fromID, from, clientID, body) {
 
 const tests = [];
 function test(name, fn) { tests.push({ name, fn }); }
+
+test("Notify UI: bell button hidden when unsupported and defaults to Off", async (assert) => {
+  const noNotif = await createApp({ historyMessages: [], notifications: false });
+  assert.strictEqual(noNotif.doc.getElementById("notify-btn").hidden, true, "notify button hidden without Notification API");
+  const env = await createApp({ historyMessages: [] });
+  const btn = env.doc.getElementById("notify-btn");
+  assert.strictEqual(btn.hidden, false, "notify button visible with Notification API");
+  assert.strictEqual(String(env.doc.getElementById("notify-label").textContent), "Off", "default label Off");
+  assert(String(btn.getAttribute("aria-label") || "").includes("Off"), "accessible name includes mode");
+});
+
+test("Notify UI: stored mode restores and click cycles modes with persistence", async (assert) => {
+  const env = await createApp({
+    historyMessages: [],
+    cookie: "atrium_notify_mode=mentions",
+    notificationPermission: "granted"
+  });
+  const btn = env.doc.getElementById("notify-btn");
+  assert.strictEqual(String(env.doc.getElementById("notify-label").textContent), "Mentions", "stored Mentions restored");
+  btn.dispatchEvent("click", {});
+  assert.strictEqual(String(env.doc.getElementById("notify-label").textContent), "All", "cycles to All");
+  assert(env.doc.cookie.includes("atrium_notify_mode=all"), "All persisted in cookie");
+  btn.dispatchEvent("click", {});
+  assert.strictEqual(String(env.doc.getElementById("notify-label").textContent), "Off", "cycles to Off");
+  assert(env.doc.cookie.includes("atrium_notify_mode=off"), "Off persisted in cookie");
+});
+
+test("Notify UI: default permission requests once on enable; denied shows Blocked", async (assert) => {
+  const env = await createApp({
+    historyMessages: [],
+    notificationPermission: "default",
+    requestPermissionResult: "granted"
+  });
+  const btn = env.doc.getElementById("notify-btn");
+  btn.dispatchEvent("click", {});
+  await flush();
+  assert.strictEqual(env.notificationRequests, 1, "requests permission once");
+  assert.strictEqual(String(env.doc.getElementById("notify-label").textContent), "Mentions", "starts Mentions on grant");
+  assert(env.doc.cookie.includes("atrium_notify_mode=mentions"), "Mentions persisted in cookie");
+  const denied = await createApp({
+    historyMessages: [],
+    notificationPermission: "default",
+    requestPermissionResult: "denied"
+  });
+  denied.doc.getElementById("notify-btn").dispatchEvent("click", {});
+  await flush();
+  assert.strictEqual(String(denied.doc.getElementById("notify-label").textContent), "Blocked", "denied shows Blocked");
+  const before = denied.notificationRequests;
+  denied.doc.getElementById("notify-btn").dispatchEvent("click", {});
+  await flush();
+  assert.strictEqual(denied.notificationRequests, before, "denied does not spam permission requests");
+});
 
 test("UI-1: same client_id from different members is kept (history and live)", async (assert) => {
   const env = await createApp({
