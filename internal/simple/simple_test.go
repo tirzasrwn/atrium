@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,11 +33,13 @@ const (
 
 func hashForTest(raw string) string { return security.HashToken(raw) }
 
+var testRoomSeq atomic.Uint64
+
 func testService(t *testing.T, mutate func(*Config)) (*Service, *fakeClock) {
 	t.Helper()
 	clock := newFakeClock()
 	cfg := Config{
-		Room:           Room{ID: "room_test0001", Name: "atrium-room-test", CreatedAt: clock.t},
+		Room:           Room{ID: fmt.Sprintf("room_test_%d", testRoomSeq.Add(1)), Name: "atrium-room-test", CreatedAt: clock.t},
 		HumanTokenHash: hashForTest(humanLinkToken),
 		AgentTokenHash: hashForTest(agentLinkToken),
 		MaxHistory:     500,

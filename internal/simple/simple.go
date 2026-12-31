@@ -9,7 +9,10 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -40,6 +43,9 @@ const (
 	maxOfflineMembers = 256
 	maxMembers        = 512
 	cleanupSweepEvery = 30 * time.Second
+	// maxConcurrentLongPollsPerMember bounds simultaneous cursor-following
+	// long-poll requests for one member.
+	maxConcurrentLongPollsPerMember = 1
 )
 
 // Event types carried on subscription channels.
@@ -80,7 +86,7 @@ type Member struct {
 	ID          string     `json:"id"`
 	Name        string     `json:"name"`
 	Kind        Kind       `json:"kind"`
-	Owner       *Owner     `json:"owner,omitempty"`
+	Owner       *Owner     `json:"owner"`
 	Online      bool       `json:"online"`
 	LastSeenAt  *time.Time `json:"last_seen_at,omitempty"`
 	JoinedAt    time.Time  `json:"joined_at"`
@@ -136,6 +142,15 @@ type ListFilter struct {
 	Limit  int
 }
 
+// WaitResult is the result of WaitContext. HighestSeq is the highest room
+// message sequence observed while waiting (including the member's own skipped
+// agent messages); callers that follow the shared delivery cursor must advance
+// it with MarkDelivered only after successfully delivering Messages.
+type WaitResult struct {
+	Messages   []Message
+	HighestSeq int64
+}
+
 // Config configures a room service.
 type Config struct {
 	Room           Room
@@ -149,6 +164,9 @@ type Config struct {
 	// StatePath, when non-empty, persists the room runtime state to this file
 	// and restores it in New.
 	StatePath string
+	// OnPersistenceError, when set, is called on every state persistence
+	// failure. Nil falls back to logging via the standard logger.
+	OnPersistenceError func(error)
 }
 
 // memberState is the live server-side record of one participant.
@@ -183,27 +201,43 @@ func (st *memberState) memberView(now time.Time, sse bool) Member {
 
 // Service is the room core. All exported methods are safe for concurrent use.
 type Service struct {
-	humanHash        string
-	agentHash        string
-	maxHistory       int
-	maxRoomFileBytes int
-	blobDir          string
-	now              func() time.Time
-	statePath        string
+	humanHash          string
+	agentHash          string
+	maxHistory         int
+	maxRoomFileBytes   int
+	blobDir            string
+	now                func() time.Time
+	statePath          string
+	onPersistenceError func(error)
+	stateLock          *stateLock
+
+	// persistMu serializes state file I/O so snapshots are written in order.
+	// It is a leaf lock: never acquire s.mu for I/O while holding it, except
+	// brief snapshot/state checks.
+	persistMu sync.Mutex
 
 	mu sync.Mutex
 	// Guards everything below.
-	room        Room
-	members     map[string]*memberState       // by member ID
-	names       map[string]string             // lower(name) -> member ID
-	tokens      map[string]string             // token hash -> member ID
-	idempotency map[string]map[string]Message // member ID -> clientID -> Message
-	seq         int64
-	pubOrder    int64
-	history     []Message
-	lastSweep   time.Time
-	closed      bool
-	hub         *hub
+	room              Room
+	members           map[string]*memberState       // by member ID
+	names             map[string]string             // lower(name) -> member ID
+	tokens            map[string]string             // token hash -> member ID
+	idempotency       map[string]map[string]Message // member ID -> clientID -> Message
+	seq               int64
+	pubOrder          int64
+	history           []Message
+	lastSweep         time.Time
+	closed            bool
+	activeWaits       map[string]int
+	dirty             bool
+	dirtyRev          uint64
+	persistedRev      uint64
+	persistErr        error
+	pendingDeletes    []string
+	reservedFileBytes int64
+	closeDone         chan struct{}
+	closeErr          error
+	hub               *hub
 }
 
 // publishLocked stamps the event with room-order and queues it for the hub;
@@ -241,29 +275,58 @@ func New(cfg Config) (*Service, error) {
 	if room.CreatedAt.IsZero() {
 		room.CreatedAt = now()
 	}
-	s := &Service{
-		humanHash:        cfg.HumanTokenHash,
-		agentHash:        cfg.AgentTokenHash,
-		maxHistory:       cfg.MaxHistory,
-		maxRoomFileBytes: cfg.MaxRoomFileBytes,
-		blobDir:          blobDirFor(room.ID, cfg.StatePath),
-		now:              now,
-		statePath:        cfg.StatePath,
-		room:             room,
-		members:          map[string]*memberState{},
-		names:            map[string]string{},
-		tokens:           map[string]string{},
-		idempotency:      map[string]map[string]Message{},
+	blobDir := blobDirFor(room.ID, cfg.StatePath)
+	if cfg.StatePath == "" {
+		// Each no-persistence instance gets its own directory so concurrent
+		// instances cannot delete or read each other's blobs.
+		blobDir = filepath.Join(blobDir, newID("inst_"))
 	}
-	s.hub = newHub()
-	go s.hub.run()
+	s := &Service{
+		humanHash:          cfg.HumanTokenHash,
+		agentHash:          cfg.AgentTokenHash,
+		maxHistory:         cfg.MaxHistory,
+		maxRoomFileBytes:   cfg.MaxRoomFileBytes,
+		blobDir:            blobDir,
+		now:                now,
+		statePath:          cfg.StatePath,
+		onPersistenceError: cfg.OnPersistenceError,
+		room:               room,
+		members:            map[string]*memberState{},
+		names:              map[string]string{},
+		tokens:             map[string]string{},
+		idempotency:        map[string]map[string]Message{},
+		activeWaits:        map[string]int{},
+	}
 	if cfg.StatePath != "" {
+		dir := filepath.Dir(cfg.StatePath)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("state: create dir %s: %w", dir, err)
+		}
+		if dir != "." && dir != string(os.PathSeparator) {
+			if err := os.Chmod(dir, 0o700); err != nil {
+				return nil, fmt.Errorf("state: chmod dir %s: %w", dir, err)
+			}
+		}
+		lock, err := acquireStateLock(cfg.StatePath + ".lock")
+		if err != nil {
+			return nil, err
+		}
+		s.stateLock = lock
 		if err := s.loadStateLocked(cfg.StatePath); err != nil {
-			s.hub.close()
+			_ = lock.release()
+			s.stateLock = nil
 			return nil, err
 		}
 	}
-	s.cleanupOrphanBlobsLocked()
+	if err := s.cleanupOrphanBlobsLocked(); err != nil {
+		if s.stateLock != nil {
+			_ = s.stateLock.release()
+			s.stateLock = nil
+		}
+		return nil, fmt.Errorf("state: cleanup blob dir: %w", err)
+	}
+	s.hub = newHub()
+	go s.hub.run()
 	return s, nil
 }
 
@@ -297,12 +360,20 @@ func (s *Service) checkLinkToken(linkToken, wantHash string) error {
 
 func (s *Service) join(kind Kind, name string) (string, Member, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	dirty := false
+	defer func() {
+		s.mu.Unlock()
+		if dirty {
+			_ = s.flushState(false)
+		}
+	}()
 	if s.closed {
 		return "", Member{}, errRoomClosed()
 	}
 	nowT := s.now()
-	s.sweepLocked(nowT, true)
+	if s.sweepLocked(nowT, true) {
+		dirty = true
+	}
 	if name == "" && kind == KindHuman {
 		return "", Member{}, model.E(model.CodeBadRequest, "name is required")
 	}
@@ -329,6 +400,8 @@ func (s *Service) join(kind Kind, name string) (string, Member, error) {
 		if err := s.evictOfflineForHardCapLocked(nowT); err != nil {
 			return "", Member{}, err
 		}
+		s.markStateDirtyLocked()
+		dirty = true
 	}
 	rawToken, err := security.RandomToken(24)
 	if err != nil {
@@ -350,7 +423,8 @@ func (s *Service) join(kind Kind, name string) (string, Member, error) {
 	view := st.memberView(nowT, false)
 	s.publishLocked(Event{Type: EventMember, Member: &view})
 	s.publishLocked(Event{Type: EventNotice, Notice: name + " joined"})
-	_ = s.saveStateLocked()
+	s.markStateDirtyLocked()
+	dirty = true
 	return rawToken, view, nil
 }
 
@@ -368,12 +442,20 @@ func (s *Service) AuthorizeAgent(participantToken string) (Member, error) {
 
 func (s *Service) authorize(rawToken string, want Kind) (Member, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	dirty := false
+	defer func() {
+		s.mu.Unlock()
+		if dirty {
+			_ = s.flushState(false)
+		}
+	}()
 	if s.closed {
 		return Member{}, errRoomClosed()
 	}
 	nowT := s.now()
-	s.sweepLocked(nowT, false)
+	if s.sweepLocked(nowT, false) {
+		dirty = true
+	}
 	id, ok := s.tokens[security.HashToken(rawToken)]
 	if !ok {
 		return Member{}, model.E(model.CodeInvalidToken, "invalid or expired token")
@@ -442,7 +524,13 @@ func (s *Service) Typing(member Member, text string) error {
 // clamped to the current room sequence, and only advances monotonically.
 func (s *Service) Ack(member Member, seq int64) (Member, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	dirty := false
+	defer func() {
+		s.mu.Unlock()
+		if dirty {
+			_ = s.flushState(false)
+		}
+	}()
 	if s.closed {
 		return Member{}, errRoomClosed()
 	}
@@ -461,7 +549,8 @@ func (s *Service) Ack(member Member, seq int64) (Member, error) {
 		st.lastReadSeq = seq
 		view := st.memberView(nowT, false)
 		s.publishLocked(Event{Type: EventAck, Member: &view})
-		_ = s.saveStateLocked()
+		s.markStateDirtyLocked()
+		dirty = true
 	}
 	return st.memberView(nowT, false), nil
 }
@@ -486,11 +575,17 @@ func (s *Service) PostMessageReply(member Member, body, clientID, replyTo string
 	if len(clientID) > maxClientIDBytes {
 		return Message{}, model.E(model.CodeBadRequest, "client_id is too long (max %d bytes)", maxClientIDBytes)
 	}
-	if len(replyTo) > 128 {
+	if len(replyTo) > maxReplyIDBytes {
 		return Message{}, model.E(model.CodeBadRequest, "reply_to is too long")
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	dirty := false
+	defer func() {
+		s.mu.Unlock()
+		if dirty {
+			_ = s.flushState(false)
+		}
+	}()
 	if s.closed {
 		return Message{}, errRoomClosed()
 	}
@@ -534,7 +629,8 @@ func (s *Service) PostMessageReply(member Member, body, clientID, replyTo string
 	msgCopy := msg
 	s.publishLocked(Event{Type: EventMessage, Seq: msg.Seq, Message: &msgCopy})
 	s.bumpWaitersLocked()
-	_ = s.saveStateLocked()
+	s.markStateDirtyLocked()
+	dirty = true
 	return msg, nil
 }
 
@@ -601,12 +697,22 @@ func (s *Service) MarkDelivered(memberID string, seq int64) {
 // It returns ascending messages, []Message{} plus nil on timeout. Membership is
 // re-checked on every wake; the timeout is wall-clock time.
 func (s *Service) Wait(member Member, timeout time.Duration, sinceOverride *int64) ([]Message, error) {
-	return s.WaitContext(context.Background(), member, timeout, sinceOverride)
+	res, err := s.WaitContext(context.Background(), member, timeout, sinceOverride)
+	if err != nil {
+		return nil, err
+	}
+	if sinceOverride == nil && res.HighestSeq > 0 {
+		s.MarkDelivered(member.ID, res.HighestSeq)
+	}
+	return res.Messages, nil
 }
 
-// WaitContext is Wait with cancellation support. Cancellation returns ctx.Err()
-// without consuming messages or advancing the member's delivery cursor.
-func (s *Service) WaitContext(ctx context.Context, member Member, timeout time.Duration, sinceOverride *int64) ([]Message, error) {
+// WaitContext is Wait with cancellation support and without advancing the
+// member's delivery cursor. Cancellation returns ctx.Err() without consuming
+// messages. Callers following the shared cursor must call MarkDelivered with
+// HighestSeq only after successfully delivering the response. A per-member
+// concurrent waiter cap returns a rate_limited error with Retry-After.
+func (s *Service) WaitContext(ctx context.Context, member Member, timeout time.Duration, sinceOverride *int64) (WaitResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -614,25 +720,55 @@ func (s *Service) WaitContext(ctx context.Context, member Member, timeout time.D
 		timeout = 0
 	}
 	deadline := time.Now().Add(timeout)
+	entered := false
+	highest := int64(0)
+	defer func() {
+		if !entered {
+			return
+		}
+		s.mu.Lock()
+		if n := s.activeWaits[member.ID] - 1; n > 0 {
+			s.activeWaits[member.ID] = n
+		} else {
+			delete(s.activeWaits, member.ID)
+		}
+		s.mu.Unlock()
+	}()
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return WaitResult{}, err
 		}
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
-			return nil, errRoomClosed()
+			return WaitResult{}, errRoomClosed()
 		}
 		if err := ctx.Err(); err != nil {
 			s.mu.Unlock()
-			return nil, err
+			return WaitResult{}, err
+		}
+		if !entered {
+			if _, ok := s.members[member.ID]; !ok {
+				s.mu.Unlock()
+				return WaitResult{}, errNotMember()
+			}
+			if s.activeWaits[member.ID] >= maxConcurrentLongPollsPerMember {
+				s.mu.Unlock()
+				return WaitResult{}, model.RateLimit(model.CodeRateLimited, 1,
+					"too many concurrent long-poll requests for this member (max %d)", maxConcurrentLongPollsPerMember)
+			}
+			s.activeWaits[member.ID]++
+			entered = true
 		}
 		nowT := s.now()
-		s.sweepLocked(nowT, false)
+		sweepDirty := s.sweepLocked(nowT, false)
 		st, ok := s.members[member.ID]
 		if !ok {
 			s.mu.Unlock()
-			return nil, errNotMember()
+			if sweepDirty {
+				_ = s.flushState(false)
+			}
+			return WaitResult{}, errNotMember()
 		}
 		threshold := st.deliveryCursor
 		if sinceOverride != nil {
@@ -652,37 +788,42 @@ func (s *Service) WaitContext(ctx context.Context, member Member, timeout time.D
 			}
 			out = append(out, m)
 		}
+		if maxSeq > highest {
+			highest = maxSeq
+		}
 		st.touch(nowT)
 		notifyCh := st.notify
 		if len(out) > 0 {
-			if sinceOverride == nil && maxSeq > st.deliveryCursor {
-				st.deliveryCursor = maxSeq
+			if out == nil {
+				out = []Message{}
 			}
 			s.mu.Unlock()
-			return out, nil
-		}
-		if sinceOverride == nil && maxSeq > st.deliveryCursor {
-			// Consumed only the member's own messages; advance past them and wait.
-			st.deliveryCursor = maxSeq
+			if sweepDirty {
+				_ = s.flushState(false)
+			}
+			return WaitResult{Messages: out, HighestSeq: highest}, nil
 		}
 		s.mu.Unlock()
+		if sweepDirty {
+			_ = s.flushState(false)
+		}
 
 		remain := time.Until(deadline)
 		if remain <= 0 {
-			return []Message{}, nil
+			return WaitResult{Messages: []Message{}, HighestSeq: highest}, nil
 		}
 		timer := time.NewTimer(remain)
 		select {
 		case <-ctx.Done():
 			stopTimer(timer)
-			return nil, ctx.Err()
+			return WaitResult{}, ctx.Err()
 		case _, open := <-notifyCh:
 			stopTimer(timer)
 			if !open {
-				return nil, errRoomClosed()
+				return WaitResult{}, errRoomClosed()
 			}
 		case <-timer.C:
-			return []Message{}, nil
+			return WaitResult{Messages: []Message{}, HighestSeq: highest}, nil
 		}
 	}
 }
@@ -704,10 +845,13 @@ func (s *Service) Members(actor Member) ([]Member, error) {
 		return nil, errRoomClosed()
 	}
 	nowT := s.now()
-	s.sweepLocked(nowT, false)
+	sweepDirty := s.sweepLocked(nowT, false)
 	st, ok := s.members[actor.ID]
 	if !ok {
 		s.mu.Unlock()
+		if sweepDirty {
+			_ = s.flushState(false)
+		}
 		return nil, errNotMember()
 	}
 	st.touch(nowT)
@@ -716,6 +860,9 @@ func (s *Service) Members(actor Member) ([]Member, error) {
 		out = append(out, ms.memberView(nowT, false))
 	}
 	s.mu.Unlock()
+	if sweepDirty {
+		_ = s.flushState(false)
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].JoinedAt.Equal(out[j].JoinedAt) {
 			return out[i].ID < out[j].ID
@@ -739,7 +886,13 @@ func (s *Service) Members(actor Member) ([]Member, error) {
 // is 403; an unknown target is 404.
 func (s *Service) Kick(actor Member, targetID string) (Member, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	dirty := false
+	defer func() {
+		s.mu.Unlock()
+		if dirty {
+			_ = s.flushState(false)
+		}
+	}()
 	if s.closed {
 		return Member{}, errRoomClosed()
 	}
@@ -775,7 +928,8 @@ func (s *Service) Kick(actor Member, targetID string) (Member, error) {
 	s.publishLocked(Event{Type: EventMember, Member: &kicked})
 	s.publishLocked(Event{Type: EventNotice, Notice: fmt.Sprintf("%s kicked %s", actorSt.member.Name, targetSt.member.Name)})
 	s.hub.closeMember(targetID)
-	_ = s.saveStateLocked()
+	s.markStateDirtyLocked()
+	dirty = true
 	return removed, nil
 }
 
@@ -785,7 +939,13 @@ func (s *Service) Kick(actor Member, targetID string) (Member, error) {
 // and all UIs learn the new owner immediately.
 func (s *Service) Claim(actor Member, targetID string) (Member, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	dirty := false
+	defer func() {
+		s.mu.Unlock()
+		if dirty {
+			_ = s.flushState(false)
+		}
+	}()
 	if s.closed {
 		return Member{}, errRoomClosed()
 	}
@@ -815,7 +975,8 @@ func (s *Service) Claim(actor Member, targetID string) (Member, error) {
 	claimed.Owner = &Owner{ID: owner.ID, Name: owner.Name}
 	s.publishLocked(Event{Type: EventOwner, Member: &claimed})
 	s.publishLocked(Event{Type: EventNotice, Notice: fmt.Sprintf("%s claimed %s", name, targetSt.member.Name)})
-	_ = s.saveStateLocked()
+	s.markStateDirtyLocked()
+	dirty = true
 	return claimed, nil
 }
 
@@ -823,7 +984,13 @@ func (s *Service) Claim(actor Member, targetID string) (Member, error) {
 // member + notice events broadcast, and the name freed for reuse.
 func (s *Service) Leave(actor Member) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	dirty := false
+	defer func() {
+		s.mu.Unlock()
+		if dirty {
+			_ = s.flushState(false)
+		}
+	}()
 	if s.closed {
 		return errRoomClosed()
 	}
@@ -847,7 +1014,8 @@ func (s *Service) Leave(actor Member) error {
 	s.publishLocked(Event{Type: EventMember, Member: &leftMember})
 	s.publishLocked(Event{Type: EventNotice, Notice: fmt.Sprintf("%s left", st.member.Name)})
 	s.hub.closeMember(actor.ID)
-	_ = s.saveStateLocked()
+	s.markStateDirtyLocked()
+	dirty = true
 	return nil
 }
 
@@ -877,8 +1045,11 @@ func (s *Service) Subscribe(ctx context.Context, member Member) (<-chan Event, e
 	}
 	nowT := s.now()
 	st.touch(nowT)
-	s.sweepLocked(nowT, false)
+	sweepDirty := s.sweepLocked(nowT, false)
 	s.mu.Unlock()
+	if sweepDirty {
+		_ = s.flushState(false)
+	}
 	if ctx != nil {
 		if done := ctx.Done(); done != nil {
 			go func() {
@@ -893,20 +1064,74 @@ func (s *Service) Subscribe(ctx context.Context, member Member) (<-chan Event, e
 	return sub.ch, nil
 }
 
-// Close shuts the room down: all waiters are woken, all subscriber channels
-// are closed and the hub exits. Close is idempotent.
+// Close shuts the room down. See CloseWithError for the error-returning form;
+// Close keeps the func() signature for existing defer/t.Cleanup callers.
 func (s *Service) Close() {
+	_ = s.CloseWithError()
+}
+
+// CloseError waits for Close to finish and returns the final error.
+func (s *Service) CloseError() error {
+	s.mu.Lock()
+	done := s.closeDone
+	s.mu.Unlock()
+	if done != nil {
+		<-done
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.closeErr
+}
+
+// CloseWithError shuts the room down: all waiters are woken, all subscriber
+// channels are closed and the hub exits. It flushes state persistence outside
+// s.mu, surfaces any final persistence error, releases the room's
+// cross-process lock, and removes ephemeral blob storage when persistence is
+// disabled. Close is idempotent and returns the same result to concurrent
+// callers.
+func (s *Service) CloseWithError() error {
+	s.mu.Lock()
 	if s.closed {
-		return
+		done := s.closeDone
+		s.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+		s.mu.Lock()
+		err := s.closeErr
+		s.mu.Unlock()
+		return err
 	}
-	_ = s.saveStateLocked()
 	s.closed = true
+	s.closeDone = make(chan struct{})
 	for _, st := range s.members {
 		close(st.notify)
 	}
 	s.hub.close()
+	s.mu.Unlock()
+
+	var errs []error
+	if err := s.flushState(true); err != nil {
+		errs = append(errs, err)
+	}
+	if s.statePath == "" {
+		if err := os.RemoveAll(s.blobDir); err != nil {
+			errs = append(errs, fmt.Errorf("remove ephemeral blob dir: %w", err))
+		}
+		_ = os.Remove(filepath.Dir(s.blobDir))
+	}
+	if s.stateLock != nil {
+		if err := s.stateLock.release(); err != nil {
+			errs = append(errs, fmt.Errorf("release state lock: %w", err))
+		}
+		s.stateLock = nil
+	}
+	err := errors.Join(errs...)
+	s.mu.Lock()
+	s.closeErr = err
+	close(s.closeDone)
+	s.mu.Unlock()
+	return err
 }
 
 // Room returns the configured room snapshot.
@@ -925,12 +1150,13 @@ func (s *Service) IsSubscribed(memberID string) bool {
 
 // sweepLocked reclaims offline members and their tokens/names/idempotency
 // entries. force bypasses the sweep interval (used on join to enforce the cap).
-func (s *Service) sweepLocked(nowT time.Time, force bool) {
+// It reports whether room state changed and must be persisted after unlocking.
+func (s *Service) sweepLocked(nowT time.Time, force bool) bool {
 	if s.closed {
-		return
+		return false
 	}
 	if !force && !s.lastSweep.IsZero() && nowT.Sub(s.lastSweep) < cleanupSweepEvery {
-		return
+		return false
 	}
 	s.lastSweep = nowT
 	evicted := false
@@ -967,8 +1193,9 @@ func (s *Service) sweepLocked(nowT time.Time, force bool) {
 		}
 	}
 	if evicted {
-		_ = s.saveStateLocked()
+		s.markStateDirtyLocked()
 	}
+	return evicted
 }
 
 // evictOfflineForHardCapLocked frees one slot at the global member cap by
@@ -1006,10 +1233,17 @@ func (s *Service) evictMemberLocked(id string, st *memberState) {
 	delete(s.tokens, st.tokenHash)
 	delete(s.idempotency, id)
 	if st.member.Kind == KindHuman {
+		now := s.now()
+		var cleared []*memberState
 		for _, other := range s.members {
 			if other.owner != nil && other.owner.ID == id {
 				other.owner = nil
+				cleared = append(cleared, other)
 			}
+		}
+		for _, other := range cleared {
+			view := other.memberView(now, false)
+			s.publishLocked(Event{Type: EventOwner, Member: &view})
 		}
 	}
 	select {
@@ -1027,7 +1261,7 @@ func (s *Service) trimHistoryLocked() {
 	drop := len(s.history) - s.maxHistory
 	for _, old := range s.history[:drop] {
 		if old.Attachment != nil {
-			s.removeBlob(old.Attachment.ID)
+			s.pendingDeletes = append(s.pendingDeletes, old.Attachment.ID)
 		}
 		if old.ClientID == "" {
 			continue

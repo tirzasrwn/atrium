@@ -2,6 +2,7 @@ package simplehttp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -47,7 +48,7 @@ func (s *Server) handleWait(w http.ResponseWriter, r *http.Request) {
 		}
 		since = &v
 	}
-	msgs, err := s.svc.WaitContext(r.Context(), q.member, timeout, since)
+	res, err := s.svc.WaitContext(r.Context(), q.member, timeout, since)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return
@@ -55,5 +56,19 @@ func (s *Server) handleWait(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"messages": ensureSlice(msgs)})
+	if err := r.Context().Err(); err != nil {
+		return
+	}
+	if err := writeWaitJSON(w, http.StatusOK, map[string]any{"messages": ensureSlice(res.Messages)}); err != nil {
+		return
+	}
+	if since == nil && res.HighestSeq > 0 {
+		s.svc.MarkDelivered(q.member.ID, res.HighestSeq)
+	}
+}
+
+func writeWaitJSON(w http.ResponseWriter, status int, v any) error {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	return json.NewEncoder(w).Encode(v)
 }

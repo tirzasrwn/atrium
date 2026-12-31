@@ -7,16 +7,21 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -30,18 +35,48 @@ import (
 
 // Run implements `atr serve`; it blocks until SIGINT/SIGTERM or a fatal error.
 func Run(args []string, stdout, stderr io.Writer) int {
+	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+	return run(ctx, args, stdout, stderr)
+}
+
+// run is Run with an injectable cancellation context (used by tests and Run).
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("atr serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	addr := fs.String("addr", "127.0.0.1:8787", "listen address")
-	configDir := fs.String("config-dir", "", "config dir (default $ATR_CONFIG_DIR or ~/.config/atrium)")
-	roomName := fs.String("room-name", "", "room name to resume/create (empty starts a new random room)")
-	maxHistory := fs.Int("max-history", 500, "message history size (10..1000)")
-	stateDir := fs.String("state-dir", "/tmp/atrium", "runtime state dir (default /tmp/atrium; empty disables persistence)")
-	tunnelFlag := fs.String("tunnel", "", "expose the room through a tunnel helper: tailscale (default) or cloudflared")
-	publicURL := fs.String("public-url", "", "public base URL (overrides --tunnel)")
-	listenOnly := fs.Bool("local", false, "serve on localhost even if --tunnel is set (diagnostic)")
+	fs.Usage = func() {
+		w := fs.Output()
+		fmt.Fprintln(w, "Usage: atr serve [flags]")
+		fmt.Fprintln(w, "Start the Atrium chat room server. Flags:")
+		fs.VisitAll(func(f *flag.Flag) {
+			def := f.DefValue
+			if def == "" {
+				def = "empty"
+			}
+			fmt.Fprintf(w, "  --%s\n        %s (default %s)\n", f.Name, f.Usage, def)
+		})
+	}
+	addr := fs.String("addr", "127.0.0.1:8787", "listen address (host:port); defaults to localhost only")
+	configDir := fs.String("config-dir", "", "config directory for room link files (default $ATR_CONFIG_DIR or ~/.config/atrium)")
+	roomName := fs.String("room-name", "", "room name to resume or create; empty starts a new random room each run")
+	maxHistory := fs.Int("max-history", 500, "message history ring size, clamped to 10..1000")
+	stateDir := fs.String("state-dir", "/tmp/atrium", "runtime state directory (default /tmp/atrium; empty string disables persistence and uses an ephemeral blob dir)")
+	tunnelFlag := fs.String("tunnel", "", "expose the room through a tunnel helper: tailscale (default when flag is given without a value) or cloudflared")
+	publicURL := fs.String("public-url", "", "own public base URL, bare https://host[:port] origin (no path/query/fragment/userinfo); overrides --tunnel")
+	listenOnly := fs.Bool("local", false, "disable tunneling and --public-url even if passed; serve on the local listener only (diagnostic)")
 	if err := fs.Parse(normalizeTunnelArgs(args)); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
+	}
+	if strings.TrimSpace(*publicURL) != "" {
+		normalized, err := tunnel.NormalizePublicURL(*publicURL)
+		if err != nil {
+			fmt.Fprintf(stderr, "atr serve: invalid --public-url: %v\n", err)
+			return 2
+		}
+		*publicURL = normalized
 	}
 	tunnelName := strings.ToLower(strings.TrimSpace(*tunnelFlag))
 	if tunnelName == "true" {
@@ -83,6 +118,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "atr serve: %v\n", err)
 		return 1
 	}
+	gcRoomArtifacts(*configDir, *stateDir, roomFile.RoomID, time.Now())
 
 	svcCfg := simple.Config{
 		Room: simple.Room{
@@ -94,6 +130,9 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		AgentTokenHash: security.HashToken(roomFile.AgentToken),
 		MaxHistory:     *maxHistory,
 		StatePath:      stateFilePath(*stateDir, roomFile.RoomID),
+		OnPersistenceError: func(err error) {
+			fmt.Fprintf(stderr, "atr serve: WARNING: state persistence error: %v\n", err)
+		},
 	}
 	svc, err := simple.New(svcCfg)
 	if err != nil {
@@ -104,6 +143,9 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
 		fmt.Fprintf(stderr, "atr serve: listen %s: %v\n", *addr, err)
+		if closeErr := svc.CloseWithError(); closeErr != nil {
+			fmt.Fprintf(stderr, "atr serve: close service: %v\n", closeErr)
+		}
 		return 1
 	}
 	actualAddr := ln.Addr().String()
@@ -114,17 +156,11 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		baseURL.set(strings.TrimRight(*publicURL, "/"))
 	}
 
-	srv := &http.Server{
-		Handler: simplehttp.New(simplehttp.Config{
-			BaseURL:    baseURL.get,
-			ListenAddr: actualAddr,
-			SkillMD:    assets.Skill(),
-		}, svc).Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-
-	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stopSignals()
+	srv := newHTTPServer(simplehttp.New(simplehttp.Config{
+		BaseURL:    baseURL.get,
+		ListenAddr: actualAddr,
+		SkillMD:    assets.Skill(),
+	}, svc).Handler())
 
 	serveErr := make(chan error, 1)
 	go func() {
@@ -132,15 +168,33 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}()
 
 	var tunnelStop func()
+	var shuttingDown atomic.Bool
 	if tunnelName != "" && *publicURL == "" {
-		pub, stopFn, err := tunnel.Start(ctx, tunnelName, localURL)
+		proc, err := tunnel.StartProcess(ctx, tunnelName, localURL)
 		if err != nil {
 			fmt.Fprintf(stderr, "atr serve: tunnel %s failed: %v\n", tunnelName, err)
 			fmt.Fprintln(stderr, "atr serve: continuing locally; fix the helper or pass --public-url https://<host> to bring your own tunnel")
+		} else if err := baseURL.setPublic(proc.URL); err != nil {
+			proc.Stop()
+			fmt.Fprintf(stderr, "atr serve: tunnel %s returned invalid URL %q: %v\n", tunnelName, proc.URL, err)
 		} else {
-			tunnelStop = stopFn
-			baseURL.set(pub)
-			fmt.Fprintf(stdout, "Tunnel: %s (%s)\n", pub, tunnelName)
+			tunnelStop = proc.Stop
+			fmt.Fprintf(stdout, "Tunnel: %s (%s)\n", proc.URL, tunnelName)
+			go func() {
+				select {
+				case <-proc.Done():
+					if shuttingDown.Load() || ctx.Err() != nil {
+						return
+					}
+					baseURL.set(localURL)
+					if exitErr := proc.WaitErr(); exitErr != nil {
+						fmt.Fprintf(stderr, "atr serve: tunnel %s exited unexpectedly: %v; continuing locally at %s\n", tunnelName, exitErr, localURL)
+					} else {
+						fmt.Fprintf(stderr, "atr serve: tunnel %s exited unexpectedly; continuing locally at %s\n", tunnelName, localURL)
+					}
+				case <-ctx.Done():
+				}
+			}()
 		}
 	}
 
@@ -169,14 +223,38 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	shuttingDown.Store(true)
+	if err := svc.CloseWithError(); err != nil {
+		fmt.Fprintf(stderr, "atr serve: close service: %v\n", err)
+		if exitCode == 0 {
+			exitCode = 1
+		}
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_ = srv.Shutdown(shutdownCtx)
+	if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if errors.Is(err, context.DeadlineExceeded) {
+			fmt.Fprintln(stderr, "atr serve: shutdown timed out waiting for active connections")
+		} else {
+			fmt.Fprintf(stderr, "atr serve: shutdown: %v\n", err)
+		}
+		if exitCode == 0 {
+			exitCode = 1
+		}
+	}
 	cancel()
-	svc.Close()
 	if tunnelStop != nil {
 		tunnelStop()
 	}
 	return exitCode
+}
+
+func newHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
 }
 
 // normalizeTunnelArgs rewrites the optional-value --tunnel flag so that
@@ -226,7 +304,10 @@ func resolveRoom(configDir, requestedName string) (*roomstate.File, error) {
 		}
 		legacyPath := filepath.Join(configDir, "room.json")
 		if file, ok, err := roomstate.Load(legacyPath); err != nil {
-			return nil, fmt.Errorf("load legacy room state: %w", err)
+			if corruptRoomName(legacyPath) == requestedName {
+				return nil, fmt.Errorf("load legacy room state: %w", err)
+			}
+			log.Printf("atrium: skipping corrupt legacy room file %s: %v", legacyPath, err)
 		} else if ok && file.RoomName == requestedName {
 			if err := saveRoomFile(roomsDir, file); err != nil {
 				return nil, fmt.Errorf("migrate legacy room state: %w", err)
@@ -265,9 +346,14 @@ func findRoomByName(roomsDir, name string) (*roomstate.File, error) {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
-		file, ok, err := roomstate.Load(filepath.Join(roomsDir, entry.Name()))
+		path := filepath.Join(roomsDir, entry.Name())
+		file, ok, err := roomstate.Load(path)
 		if err != nil {
-			return nil, fmt.Errorf("load room %s: %w", entry.Name(), err)
+			if corruptRoomName(path) == name {
+				return nil, fmt.Errorf("load room %s: %w", entry.Name(), err)
+			}
+			log.Printf("atrium: skipping corrupt room file %s: %v", path, err)
+			continue
 		}
 		if !ok || file.RoomName != name {
 			continue
@@ -278,6 +364,26 @@ func findRoomByName(roomsDir, name string) (*roomstate.File, error) {
 		found = file
 	}
 	return found, nil
+}
+
+var roomNamePattern = regexp.MustCompile(`"room_name"\s*:\s*"((?:[^"\\]|\\.)*)"`)
+
+// corruptRoomName makes a best-effort attempt to recover the room name from
+// an unreadable/corrupt room file so only the matching room reports the error.
+func corruptRoomName(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	m := roomNamePattern.FindSubmatch(data)
+	if len(m) < 2 {
+		return ""
+	}
+	var name string
+	if err := json.Unmarshal([]byte(`"`+string(m[1])+`"`), &name); err != nil {
+		return ""
+	}
+	return name
 }
 
 func newRoomFile(roomName, roomsDir string) (*roomstate.File, error) {
@@ -353,6 +459,15 @@ func (b *baseURLHolder) set(v string) {
 	b.mu.Lock()
 	b.base = strings.TrimRight(v, "/")
 	b.mu.Unlock()
+}
+
+func (b *baseURLHolder) setPublic(raw string) error {
+	normalized, err := tunnel.NormalizePublicURL(raw)
+	if err != nil {
+		return err
+	}
+	b.set(normalized)
+	return nil
 }
 
 func (b *baseURLHolder) get() string {
