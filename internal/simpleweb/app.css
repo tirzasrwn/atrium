@@ -542,6 +542,8 @@ textarea::placeholder { color: var(--muted); opacity: 1; }
 .msg-tombstone { color: var(--muted); font-style: italic; }
 .msg-deleted { color: var(--muted); font-size: 0.7rem; }
 
+.msg.msg-editing { width: min(50vw, 660px); max-width: min(74%, 660px); }
+
 .edit-form {
   display: grid;
   gap: 8px;
@@ -1035,6 +1037,7 @@ button.danger {
   }
 
   .msg { max-width: 88%; }
+  .msg.msg-editing { width: 100%; max-width: 88%; }
   .msg.msg-mermaid { width: 88vw; max-width: 100%; }
   .msg-body { padding: 8px 10px; }
   #feed { padding: 12px; }

@@ -1487,7 +1487,8 @@
   var messageBubble = function (m, groupStart) {
     var wrap = el("div", "msg" + (m.from_id === meID() ? " msg-own" : "") +
       (groupStart ? " grp-start" : "") + (mentionsMe(m) ? " mention-me" : "") +
-      (m.deleted_at ? " msg-deleted-wrap" : ""));
+      (m.deleted_at ? " msg-deleted-wrap" : "") +
+      (state.editingId === m.id ? " msg-editing" : ""));
     wrap.setAttribute("data-mid", m.id || "");
     wrap.setAttribute("tabindex", "-1");
     if (groupStart) {
