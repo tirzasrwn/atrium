@@ -58,6 +58,12 @@ function makeElement(tag, id, doc) {
       this.children = [];
       nodes.forEach((n) => this.appendChild(n));
     },
+    removeChild(child) {
+      const i = this.children.indexOf(child);
+      if (i >= 0) this.children.splice(i, 1);
+      if (child) child.parentNode = null;
+      return child;
+    },
     setAttribute(name, value) { attrs[name] = String(value); },
     getAttribute(name) {
       return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null;
@@ -1296,6 +1302,74 @@ test("UI-03: modal focus restores to live diagram trigger after feed re-render",
   feed.replaceChildren();
   env.doc.getElementById("diagram-close").dispatchEvent("click", {});
   assert.strictEqual(env.doc.activeElement, env.doc.getElementById("chat-input"), "fallback focuses visible composer when no diagram remains");
+});
+
+test("UI-focus: snapshot and ack updates keep focus on live diagram", async (assert) => {
+  const mermaidMock = {
+    initialize() {},
+    render(id, src) { return Promise.resolve({ svg: '<svg data-src="' + src + '"></svg>' }); }
+  };
+  const participants = [
+    { id: "hum_me", name: "Me", kind: "human", online: true },
+    { id: "hum_a", name: "Alice", kind: "human", online: true, last_read_seq: 0 }
+  ];
+  const env = await createApp({
+    mermaid: mermaidMock,
+    participants,
+    historyMessages: [{
+      id: "m1", seq: 1, from_id: "hum_a", from: "Alice", from_kind: "human",
+      body: "```mermaid\nflowchart LR\n A-->B\n```", created_at: "2026-12-18T00:00:01Z"
+    }]
+  });
+  await flush(50);
+  const feed = env.doc.getElementById("feed");
+  const trigger = feed.querySelectorAll(".mermaid-diagram")[0];
+  trigger.dispatchEvent("click", {});
+  await flush(20);
+  env.doc.getElementById("diagram-close").dispatchEvent("click", {});
+  assert(env.doc.activeElement === trigger, "modal close focuses live diagram");
+  const firstMsg = feed.querySelectorAll(".msg")[0];
+
+  env.emit({ type: "ack", member: { id: "hum_a", name: "Alice", kind: "human", online: true, last_read_seq: 1 } });
+  await flush();
+  const liveAfterAck = feed.querySelectorAll(".mermaid-diagram")[0];
+  assert(env.doc.activeElement === liveAfterAck, "ack keeps focus on live diagram");
+  assert(env.doc.activeElement !== env.doc.body, "ack does not drop focus to BODY");
+  assert(feed.querySelectorAll(".msg")[0] === firstMsg, "ack updates in place without rebuilding feed");
+
+  env.docEvent("visibilitychange", {});
+  await flush(40);
+  const liveAfterSnapshot = feed.querySelectorAll(".mermaid-diagram")[0];
+  assert(env.doc.activeElement === liveAfterSnapshot, "snapshot refresh keeps focus on live diagram");
+  assert(feed.contains(env.doc.activeElement), "focused diagram remains connected after snapshot");
+  assert(feed.querySelectorAll(".msg")[0] === firstMsg, "snapshot refresh updates in place without rebuilding feed");
+});
+
+test("UI-focus: feed rebuild preserves focus on equivalent non-modal feed control", async (assert) => {
+  const env = await createApp({
+    historyMessages: [{
+      id: "m1", seq: 1, from_id: "hum_a", from: "Alice", from_kind: "human",
+      body: "hello", created_at: "2026-12-18T00:00:01Z"
+    }]
+  });
+  await flush(30);
+  const feed = env.doc.getElementById("feed");
+  const oldReply = feed.querySelectorAll(".reply-btn")[0];
+  oldReply.focus();
+  assert(env.doc.activeElement === oldReply, "reply button starts focused");
+
+  env.emit({ type: "ack", member: { id: "hum_a", name: "Alice", kind: "human", online: true, last_read_seq: 1 } });
+  await flush();
+  assert(env.doc.activeElement === oldReply, "ack keeps the same focused feed control attached");
+  assert(oldReply.parentNode !== null, "focused feed control is still connected after ack");
+
+  env.emit(msg("m2", 2, "hum_b", "Bob", "c2", "new message"));
+  await flush();
+  const liveReply = feed.querySelectorAll(".msg")[0].querySelectorAll(".reply-btn")[0];
+  assert(!!liveReply && liveReply !== oldReply, "feed rebuild creates a replacement reply button");
+  assert(env.doc.activeElement === liveReply, "focus moves to equivalent replacement after rebuild");
+  assert(env.doc.activeElement !== env.doc.body, "feed rebuild does not drop focus to BODY");
+  assert(feed.contains(env.doc.activeElement), "focused replacement is inside the live feed");
 });
 
 test("UI-08/UI-14: mobile members sheet traps focus, inerts background, and resizes resync ARIA", async (assert) => {
