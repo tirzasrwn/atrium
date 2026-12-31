@@ -3,11 +3,86 @@ package simplehttp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
+
+type failingResponseWriter struct {
+	header http.Header
+	code   int
+}
+
+func (w *failingResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *failingResponseWriter) WriteHeader(code int) { w.code = code }
+
+func (w *failingResponseWriter) Write([]byte) (int, error) {
+	return 0, errors.New("simulated write failure")
+}
+
+func TestWaitFailedWriteDoesNotAdvanceCursor(t *testing.T) {
+	f := newRoom(t)
+	srv := newServer(f, nil)
+	_, human, err := f.svc.JoinHuman(f.humanLink, "Ana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentToken, _, err := f.svc.JoinAgent(f.agentLink, "Bee")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.PostMessage(human, "must survive failed write", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/wait?timeout=200ms", nil)
+	req.Header.Set("Authorization", "Bearer "+agentToken)
+	fw := &failingResponseWriter{}
+	srv.handleWait(fw, req)
+	if fw.code != http.StatusOK {
+		t.Fatalf("failing writer status = %d, want 200 before write failure", fw.code)
+	}
+
+	// The failed response must not have advanced the shared delivery cursor.
+	req2 := httptest.NewRequest(http.MethodGet, "/api/v1/wait?timeout=200ms", nil)
+	req2.Header.Set("Authorization", "Bearer "+agentToken)
+	rec := httptest.NewRecorder()
+	srv.handleWait(rec, req2)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second wait status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "must survive failed write") {
+		t.Fatalf("second wait did not replay message after failed write: %s", rec.Body.String())
+	}
+
+	// A successful response does advance the cursor.
+	req3 := httptest.NewRequest(http.MethodGet, "/api/v1/wait?timeout=30ms", nil)
+	req3.Header.Set("Authorization", "Bearer "+agentToken)
+	rec3 := httptest.NewRecorder()
+	srv.handleWait(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("third wait status = %d, body=%s", rec3.Code, rec3.Body.String())
+	}
+	var payload struct {
+		Messages []map[string]any `json:"messages"`
+	}
+	if err := json.Unmarshal(rec3.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Messages) != 0 {
+		t.Fatalf("successful wait did not advance cursor: %s", rec3.Body.String())
+	}
+}
 
 func TestWaitCancelledRequestDoesNotConsumeMessage(t *testing.T) {
 	f := newRoom(t)

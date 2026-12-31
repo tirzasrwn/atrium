@@ -53,6 +53,24 @@ func blobFileCount(t *testing.T, s *Service) int {
 	return len(entries)
 }
 
+func TestSanitizeFileNameStripsBidiAndFormatControls(t *testing.T) {
+	cases := map[string]string{
+		"invoice\u202Egnp.exe":              "invoicegnp.exe",
+		"a\u2066b\u2069c\u200Ed\u200Fe.txt": "abcde.txt",
+		"zero\u200Dwidth\u200B.txt":         "zerowidth.txt",
+		"c1\u0085control.txt":               "c1control.txt",
+		"bidi\u202Aonly\u202B\u202C\u202D":  "bidionly",
+		"\u202E\u2066\u200E":                "file",
+		"résumé.pdf":                        "résumé.pdf",
+		"  safe\u202Ename\u2066.txt  ":      "safename.txt",
+	}
+	for in, want := range cases {
+		if got := sanitizeFileName(in); got != want {
+			t.Errorf("sanitizeFileName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestFilePostCreatesMessageAndBlob(t *testing.T) {
 	s, m := newFileTestService(t, nil)
 	data := []byte("\x89PNG\r\n\x1a\nfake-image-bytes")
