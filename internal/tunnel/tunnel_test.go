@@ -203,7 +203,7 @@ func TestStartFakeTailscale(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	defer stop()
-	if url != "https://fake.tail1234.ts.net/" {
+	if url != "https://fake.tail1234.ts.net" {
 		t.Fatalf("publicURL = %q", url)
 	}
 	if args := waitForFile(t, argsFile); args != "funnel\nhttp://127.0.0.1:8787" {
@@ -238,23 +238,161 @@ func TestStartFakeExitsWithoutURL(t *testing.T) {
 	}
 }
 
-func TestStartFakePrintsURLAndExits(t *testing.T) {
+func TestStartFailsWhenHelperExitsImmediatelyAfterURL(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell-script based test")
 	}
 	dir := t.TempDir()
-	makeBin(t, dir, "cloudflared", "#!/bin/sh\necho 'https://quick-print.example' >&2\n")
+	makeBin(t, dir, "cloudflared", "#!/bin/sh\necho 'https://quick-print.trycloudflare.com' >&2\n")
+	t.Setenv("PATH", dir)
+
+	url, stop, err := Start(context.Background(), "cloudflared", "http://127.0.0.1:8787")
+	if err == nil {
+		if stop != nil {
+			stop()
+		}
+		t.Fatal("Start returned success for a helper that exited immediately")
+	}
+	if url != "" || stop != nil {
+		t.Fatalf("url/stop on error = %q, %v; want empty/nil", url, stop != nil)
+	}
+}
+
+func TestStartIgnoresArbitraryHTTPSDocsURL(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script based test")
+	}
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"echo 'docs: https://example.com/docs' >&2\n" +
+		"echo 'INF | https://real-quick.trycloudflare.com |' >&2\n" +
+		"/bin/sleep 5\n"
+	makeBin(t, dir, "cloudflared", script)
 	t.Setenv("PATH", dir)
 
 	url, stop, err := Start(context.Background(), "cloudflared", "http://127.0.0.1:8787")
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	if stop != nil {
-		stop()
+	defer stop()
+	if url != "https://real-quick.trycloudflare.com" {
+		t.Fatalf("publicURL = %q, want real tunnel URL", url)
 	}
-	if url != "https://quick-print.example" {
-		t.Fatalf("publicURL = %q", url)
+}
+
+func TestStartTimesOutOnNonTunnelURL(tt *testing.T) {
+	if runtime.GOOS == "windows" {
+		tt.Skip("shell-script based test")
+	}
+	dir := tt.TempDir()
+	script := "#!/bin/sh\necho 'docs: https://example.com/docs' >&2\n/bin/sleep 5\n"
+	makeBin(tt, dir, "cloudflared", script)
+	tt.Setenv("PATH", dir)
+	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	defer cancel()
+
+	url, stop, err := Start(ctx, "cloudflared", "http://127.0.0.1:8787")
+	if err == nil {
+		if stop != nil {
+			stop()
+		}
+		tt.Fatal("Start accepted a non-tunnel docs URL")
+	}
+	if url != "" || stop != nil {
+		tt.Fatalf("url/stop on error = %q, %v", url, stop != nil)
+	}
+}
+
+func TestNormalizePublicURL(t *testing.T) {
+	valid := map[string]string{
+		"https://example.com":        "https://example.com",
+		"https://EXAMPLE.com/":       "https://example.com",
+		" https://example.com:443 ":  "https://example.com",
+		"https://example.com:8443":   "https://example.com:8443",
+		"https://[2001:db8::1]:443/": "https://[2001:db8::1]",
+		"https://[2001:db8::1]:8443": "https://[2001:db8::1]:8443",
+	}
+	for in, want := range valid {
+		got, err := NormalizePublicURL(in)
+		if err != nil || got != want {
+			t.Errorf("NormalizePublicURL(%q) = %q, %v; want %q, nil", in, got, err, want)
+		}
+	}
+	invalid := []string{
+		"http://example.com",
+		"https://",
+		"https://user:pass@example.com",
+		"https://example.com?x=1",
+		"https://example.com#frag",
+		"https://example.com/path",
+		"https://example.com//",
+		"//example.com",
+		"example.com",
+		"https://exa mple.com",
+		"https://example.com:99999",
+		"https://example.com:abc",
+		"https://example.com:",
+		"https://example.com/\n",
+	}
+	for _, in := range invalid {
+		if got, err := NormalizePublicURL(in); err == nil {
+			t.Errorf("NormalizePublicURL(%q) = %q, nil; want error", in, got)
+		}
+	}
+}
+
+func TestStartProcessDoneChannelAndStop(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script based test")
+	}
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"echo 'https://process-test.trycloudflare.com' >&2\n" +
+		"/bin/sleep 5\n"
+	makeBin(t, dir, "cloudflared", script)
+	t.Setenv("PATH", dir)
+
+	p, err := StartProcess(context.Background(), "cloudflared", "http://127.0.0.1:8787")
+	if err != nil {
+		t.Fatalf("StartProcess: %v", err)
+	}
+	select {
+	case <-p.Done():
+		t.Fatal("process Done closed while helper should still be running")
+	default:
+	}
+	p.Stop()
+	p.Stop()
+	select {
+	case <-p.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("process Done did not close after Stop")
+	}
+}
+
+func TestStartProcessReportsUnexpectedExit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script based test")
+	}
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"echo 'https://exit-later.trycloudflare.com' >&2\n" +
+		"/bin/sleep 0.6\n"
+	makeBin(t, dir, "cloudflared", script)
+	t.Setenv("PATH", dir)
+
+	p, err := StartProcess(context.Background(), "cloudflared", "http://127.0.0.1:8787")
+	if err != nil {
+		t.Fatalf("StartProcess: %v", err)
+	}
+	select {
+	case <-p.Done():
+	case <-time.After(3 * time.Second):
+		p.Stop()
+		t.Fatal("process Done did not close after helper exit")
+	}
+	if p.URL != "https://exit-later.trycloudflare.com" {
+		t.Fatalf("URL = %q", p.URL)
 	}
 }
 
@@ -271,13 +409,13 @@ func TestLineCollectorSplitWritesAndFinalFlush(t *testing.T) {
 	}
 
 	c2 := &lineCollector{urlCh: make(chan string, 1)}
-	c2.write(1, []byte("https://no-newline.example"))
+	c2.write(1, []byte("https://no-newline.trycloudflare.com"))
 	if _, ok := c2.firstURL(); ok {
 		t.Fatal("partial URL without newline should wait for flush")
 	}
 	c2.flush()
 	u2, ok2 := c2.firstURL()
-	if !ok2 || u2 != "https://no-newline.example" {
+	if !ok2 || u2 != "https://no-newline.trycloudflare.com" {
 		t.Fatalf("flushed URL = %q, %v", u2, ok2)
 	}
 }
@@ -323,7 +461,7 @@ func TestStartCloudflaredSkipsBannerTermsAndDocs(t *testing.T) {
 	script := "#!/bin/sh\n" +
 		"echo 'Thank you for trying Cloudflare Tunnel. Terms: https://www.cloudflare.com/website-terms/ docs: https://developers.cloudflare.com/cloudflare-one/' >&2\n" +
 		"echo 'INF |  https://real-quick.trycloudflare.com  |' >&2\n" +
-		"sleep 5\n"
+		"/bin/sleep 5\n"
 	makeBin(t, dir, "cloudflared", script)
 	t.Setenv("PATH", dir)
 
