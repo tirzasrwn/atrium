@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -31,13 +32,38 @@ type File struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+var safeRoomID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+func validateFile(path string, f *File) error {
+	if f.RoomID == "" || f.RoomName == "" || f.HumanToken == "" || f.AgentToken == "" || f.CreatedAt.IsZero() {
+		return fmt.Errorf("roomstate: malformed room file %s: missing required fields", path)
+	}
+	if !safeRoomID.MatchString(f.RoomID) {
+		return fmt.Errorf("roomstate: malformed room file %s: unsafe room_id %q", path, f.RoomID)
+	}
+	return nil
+}
+
 // Load reads the room file at path. A missing file returns (nil, false, nil).
-// Corrupt or incomplete files return an error naming the path.
+// Corrupt or incomplete files return an error naming the path. Symlinks and
+// non-regular files are rejected, and loose permissions are hardened to 0600.
 func Load(path string) (*File, bool, error) {
-	data, err := os.ReadFile(path)
+	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, false, nil
 	}
+	if err != nil {
+		return nil, false, fmt.Errorf("roomstate: load %s: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("roomstate: load %s: %s is not a regular file", path, path)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		if err := os.Chmod(path, FilePerm); err != nil {
+			return nil, false, fmt.Errorf("roomstate: chmod %s: %w", path, err)
+		}
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, false, fmt.Errorf("roomstate: load %s: %w", path, err)
 	}
@@ -45,8 +71,8 @@ func Load(path string) (*File, bool, error) {
 	if err := json.Unmarshal(data, &f); err != nil {
 		return nil, false, fmt.Errorf("roomstate: parse %s: %w", path, err)
 	}
-	if f.RoomID == "" || f.RoomName == "" || f.HumanToken == "" || f.AgentToken == "" || f.CreatedAt.IsZero() {
-		return nil, false, fmt.Errorf("roomstate: malformed room file %s: missing required fields", path)
+	if err := validateFile(path, &f); err != nil {
+		return nil, false, err
 	}
 	return &f, true, nil
 }
@@ -56,6 +82,9 @@ func Load(path string) (*File, bool, error) {
 func Save(path string, f *File) error {
 	if f == nil {
 		return fmt.Errorf("roomstate: save %s: nil file", path)
+	}
+	if err := validateFile(path, f); err != nil {
+		return err
 	}
 	dir := filepath.Dir(path)
 	if err := mkdirAllPrivate(dir); err != nil {
