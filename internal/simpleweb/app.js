@@ -1395,9 +1395,147 @@
     void refetchHistory();
   };
 
+  var updateReadReceipts = function () {
+    var feed = $("feed");
+    if (!feed || typeof feed.querySelectorAll !== "function") return;
+    var nodes = feed.querySelectorAll(".msg");
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      var mid = node && node.getAttribute ? node.getAttribute("data-mid") : "";
+      var m = mid ? state.messages.get(mid) : null;
+      if (!m) continue;
+      var actionNodes = node.querySelectorAll(".msg-actions");
+      if (!actionNodes.length) continue;
+      var actions = actionNodes[0];
+      var receipt = readReceipt(m);
+      var receiptNodes = actions.querySelectorAll(".read-by");
+      var existing = receiptNodes.length ? receiptNodes[0] : null;
+      if (receipt) {
+        if (existing) {
+          if (existing.textContent !== receipt) existing.textContent = receipt;
+          existing.hidden = false;
+        } else {
+          actions.appendChild(el("span", "read-by", receipt));
+        }
+      } else if (existing) {
+        if (existing.parentNode && typeof existing.parentNode.removeChild === "function") {
+          existing.parentNode.removeChild(existing);
+        } else {
+          existing.hidden = true;
+          existing.textContent = "";
+        }
+      }
+    }
+  };
+
+  var nodeWithin = function (node, ancestor) {
+    var cur = node;
+    while (cur) {
+      if (cur === ancestor) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  };
+
+  var closestMessage = function (node, feed) {
+    var cur = node;
+    while (cur && cur !== feed) {
+      if (cur.className && String(cur.className).split(/\s+/).indexOf("msg") >= 0) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  };
+
+  var feedFocusableNodes = function (scope) {
+    var out = [];
+    if (!scope || typeof scope.querySelectorAll !== "function") return out;
+    var found = scope.querySelectorAll("button, a, input, textarea, select");
+    for (var i = 0; i < found.length; i++) out.push(found[i]);
+    var tables = scope.querySelectorAll(".table-wrap");
+    for (var j = 0; j < tables.length; j++) out.push(tables[j]);
+    return out;
+  };
+
+  var feedFocusKey = function (node) {
+    var tag = String(node.tagName || "").toUpperCase();
+    var cls = String(node.className || "");
+    var id = node.id || "";
+    var href = node.getAttribute ? (node.getAttribute("href") || "") : "";
+    var diagramIndex = node.getAttribute ? node.getAttribute("data-diagram-index") : null;
+    var text = "";
+    if (String(cls).split(/\s+/).indexOf("mermaid-diagram") < 0) {
+      text = String(node.textContent || "").trim().slice(0, 120);
+    }
+    return [tag, id, cls, href, diagramIndex === null ? "" : diagramIndex, text].join("|");
+  };
+
+  var captureFeedFocus = function (feed) {
+    var active = document.activeElement;
+    if (!feed || !active || active === feed || !nodeWithin(active, feed)) return null;
+    var msg = closestMessage(active, feed);
+    var scope = msg || feed;
+    var key = feedFocusKey(active);
+    var candidates = feedFocusableNodes(scope);
+    var ordinal = 0;
+    for (var i = 0; i < candidates.length; i++) {
+      if (candidates[i] === active) break;
+      if (feedFocusKey(candidates[i]) === key) ordinal += 1;
+    }
+    return {
+      mid: msg ? (msg.getAttribute("data-mid") || "") : "",
+      key: key,
+      ordinal: ordinal
+    };
+  };
+
+  var restoreFeedFocus = function (identity) {
+    if (!identity) return;
+    var feed = $("feed");
+    if (!feed) return;
+    var scope = feed;
+    if (identity.mid) {
+      var msgs = feed.querySelectorAll(".msg");
+      scope = null;
+      for (var i = 0; i < msgs.length; i++) {
+        if (msgs[i].getAttribute("data-mid") === identity.mid) {
+          scope = msgs[i];
+          break;
+        }
+      }
+    }
+    var target = null;
+    if (scope) {
+      var candidates = feedFocusableNodes(scope);
+      var seen = 0;
+      for (var j = 0; j < candidates.length; j++) {
+        if (feedFocusKey(candidates[j]) !== identity.key) continue;
+        if (seen === identity.ordinal) {
+          target = candidates[j];
+          break;
+        }
+        seen += 1;
+      }
+    }
+    if (!target) {
+      var composer = $("chat-input");
+      var chatForm = $("chat-form");
+      if (composer && !composer.hidden && (!chatForm || !chatForm.hidden)) target = composer;
+    }
+    if (!target) target = $("members-toggle");
+    if (target && typeof target.focus === "function") {
+      try {
+        target.focus({ preventScroll: true });
+      } catch (err) {
+        void err;
+        target.focus();
+      }
+    }
+  };
+
   var renderFeed = function () {
     var feed = $("feed");
     var atBottom = nearBottom(feed);
+    var focusIdentity = captureFeedFocus(feed);
     feed.replaceChildren();
     if (!state.items.length) {
       if (state.historyError) {
@@ -1433,6 +1571,7 @@
       prev = m;
     }
     if (atBottom) feed.scrollTop = feed.scrollHeight;
+    restoreFeedFocus(focusIdentity);
     maybeAck();
   };
 
@@ -1836,7 +1975,7 @@
       renderMembers();
     } else if (ev.type === "ack") {
       upsertMember(ev.member);
-      renderFeed();
+      updateReadReceipts();
     } else if (ev.type === "typing") {
       handleTypingEvent(ev);
     } else if (ev.type === "notice") {
@@ -1896,6 +2035,12 @@
       var data = await api(API.participants);
       var list = Array.isArray(data) ? data : (data && data.members);
       if (!Array.isArray(list)) return;
+      var mentionKey = function () {
+        return Array.from(state.members.values()).map(function (m) {
+          return m.id + "\u0000" + (m.name || "") + "\u0000" + (m.kind || "");
+        }).sort().join("\n");
+      };
+      var beforeMentions = mentionKey();
       var seen = Object.create(null);
       for (var i = 0; i < list.length; i++) {
         upsertMember(list[i], { ownerAuthoritative: true });
@@ -1905,7 +2050,8 @@
         if (!seen[id]) removeMember(id);
       });
       renderMembers();
-      renderFeed();
+      if (mentionKey() !== beforeMentions) renderFeed();
+      else updateReadReceipts();
     } catch (err) {
       void err;
     }
