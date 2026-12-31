@@ -163,6 +163,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		BaseURL:    baseURL.get,
 		ListenAddr: actualAddr,
 		SkillMD:    assets.Skill(),
+		CSRFSecret: svc.CSRFSecret(),
 	}, svc).Handler())
 
 	serveErr := make(chan error, 1)
