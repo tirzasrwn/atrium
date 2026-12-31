@@ -78,13 +78,16 @@ type Config struct {
 	// SSEHeartbeatInterval is the interval between SSE comment heartbeats; zero
 	// uses a default.
 	SSEHeartbeatInterval time.Duration
+	// CSRFSecret is the stable HMAC key used to derive CSRF tokens from session
+	// tokens. Empty falls back to a random per-process secret for tests.
+	CSRFSecret []byte
 }
 
 // Server exposes the simple room HTTP handler.
 type Server struct {
 	cfg                  Config
 	svc                  *simple.Service
-	csrfSecret           string
+	csrfSecret           []byte
 	mux                  *http.ServeMux
 	jsonBodyTimeout      time.Duration
 	multipartBodyTimeout time.Duration
@@ -152,10 +155,16 @@ func New(cfg Config, svc *simple.Service) *Server {
 	if sseHeartbeat <= 0 {
 		sseHeartbeat = defaultSSEHeartbeatInterval
 	}
+	csrfSecret := cfg.CSRFSecret
+	if len(csrfSecret) > 0 {
+		csrfSecret = append([]byte(nil), csrfSecret...)
+	} else {
+		csrfSecret = newCSRFSecret()
+	}
 	s := &Server{
 		cfg:                  cfg,
 		svc:                  svc,
-		csrfSecret:           newCSRFSecret(),
+		csrfSecret:           csrfSecret,
 		mux:                  http.NewServeMux(),
 		jsonBodyTimeout:      bodyTimeout,
 		multipartBodyTimeout: multipartTimeout,
@@ -375,12 +384,12 @@ func ensureSlice[T any](items []T) []T {
 	return items
 }
 
-// newCSRFSecret seeds the per-process HMAC key used to derive human CSRF
+// newCSRFSecret seeds a random per-process HMAC key used to derive human CSRF
 // tokens from session tokens; no CSRF state is stored.
-func newCSRFSecret() string {
+func newCSRFSecret() []byte {
 	tok, err := security.RandomToken(24)
 	if err != nil {
 		tok = time.Now().Format(time.RFC3339Nano)
 	}
-	return tok
+	return []byte(tok)
 }

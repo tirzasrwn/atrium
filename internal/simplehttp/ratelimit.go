@@ -19,15 +19,16 @@ type rateRule struct {
 }
 
 var rateRuleSet = map[string]rateRule{
-	"message":   {perMin: 120, burst: 20},
-	"upload":    {perMin: 30, burst: 10},
-	"join":      {perMin: 60, burst: 20},
-	"typing":    {perMin: 120, burst: 30},
-	"ack":       {perMin: 240, burst: 60},
-	"heartbeat": {perMin: 120, burst: 20},
-	"claim":     {perMin: 30, burst: 10},
-	"kick":      {perMin: 30, burst: 10},
-	"leave":     {perMin: 30, burst: 5},
+	"message":      {perMin: 120, burst: 20},
+	"upload":       {perMin: 30, burst: 10},
+	"join":         {perMin: 300, burst: 100},
+	"join_invalid": {perMin: 120, burst: 60},
+	"typing":       {perMin: 120, burst: 30},
+	"ack":          {perMin: 240, burst: 60},
+	"heartbeat":    {perMin: 120, burst: 20},
+	"claim":        {perMin: 30, burst: 10},
+	"kick":         {perMin: 30, burst: 10},
+	"leave":        {perMin: 30, burst: 5},
 }
 
 type rateBucket struct {
@@ -57,6 +58,18 @@ func defaultRateLimiter() *rateLimiter {
 		rules[k] = v
 	}
 	return newRateLimiter(rules)
+}
+
+// joinValidKey scopes valid-link join bursts by kind and hashed link token,
+// which stays stable for remote clients behind a local tunnel.
+func joinValidKey(kind, token string) string {
+	return kind + ":" + security.HashToken(token)
+}
+
+func (l *rateLimiter) discard(op, key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.buckets, op+"\x00"+key)
 }
 
 func (l *rateLimiter) sweepLocked(now time.Time) {

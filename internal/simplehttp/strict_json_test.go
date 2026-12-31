@@ -237,3 +237,19 @@ func TestMalformedMultipartContentTypeRejectedAsUnsupported(t *testing.T) {
 		t.Fatalf("malformed multipart content-type code = %q", code)
 	}
 }
+
+func TestMultipartMissingBoundaryRejectedAsUnsupported(t *testing.T) {
+	f := newRoom(t)
+	a := newHTTP(t, f, nil)
+	agentTok, _ := a.mustJoinAgent("Bot", f.agentLink)
+	r := a.do(http.MethodPost, "/api/v1/messages", map[string]string{
+		"Authorization": "Bearer " + agentTok,
+		"Content-Type":  "multipart/form-data",
+	}, []byte("--x\r\n"))
+	if r.status != http.StatusUnsupportedMediaType {
+		t.Fatalf("multipart without boundary status = %d, want 415: %s", r.status, r.body)
+	}
+	if code, _ := r.errCode(t); code != "unsupported_media_type" {
+		t.Fatalf("multipart without boundary code = %q, want unsupported_media_type", code)
+	}
+}

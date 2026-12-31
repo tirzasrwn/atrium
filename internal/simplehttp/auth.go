@@ -67,7 +67,7 @@ func (s *Server) authenticate(r *http.Request) (requestor, error) {
 // the HTTP layer stores no CSRF state; the cookie itself is HttpOnly and
 // never reaches page JS, while the derived token does.
 func (s *Server) csrfFor(sessionToken string) string {
-	mac := hmac.New(sha256.New, []byte(s.csrfSecret))
+	mac := hmac.New(sha256.New, s.csrfSecret)
 	mac.Write([]byte(sessionToken))
 	return hex.EncodeToString(mac.Sum(nil))[:32]
 }
