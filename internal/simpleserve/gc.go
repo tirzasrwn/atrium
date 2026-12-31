@@ -22,6 +22,9 @@ const (
 
 var randomRoomNamePattern = regexp.MustCompile(`^atrium-room-[0-9a-f]{4}$`)
 
+// gcStartHook is replaceable in tests to observe GC startup ordering.
+var gcStartHook func(currentRoomID string)
+
 func latestModTime(path string, fallback time.Time) time.Time {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -39,6 +42,25 @@ func removePath(path string) {
 	}
 }
 
+// lockRoomForGC acquires both the config-room lock used by simpleserve and the
+// legacy/fallback state lock, leaving both lockfiles in place after release.
+func lockRoomForGC(configDir, stateDir, roomID string) (func(), bool) {
+	releaseConfig, ok, err := simple.TryLockFile(roomLockPath(configDir, roomID))
+	if err != nil || !ok {
+		return nil, false
+	}
+	stateLockPath := filepath.Join(stateDir, roomID+".json.lock")
+	releaseState, ok, err := simple.TryLockFile(stateLockPath)
+	if err != nil || !ok {
+		releaseConfig()
+		return nil, false
+	}
+	return func() {
+		releaseState()
+		releaseConfig()
+	}, true
+}
+
 // gcRoomArtifacts best-effort removes abandoned auto-generated random-room
 // state/blob files and orphaned blob directories. It never touches the current
 // room, named rooms, recent rooms, or rooms whose state lock is held by an
@@ -46,6 +68,9 @@ func removePath(path string) {
 func gcRoomArtifacts(configDir, stateDir, currentRoomID string, now time.Time) {
 	if strings.TrimSpace(stateDir) == "" {
 		return
+	}
+	if gcStartHook != nil {
+		gcStartHook(currentRoomID)
 	}
 	roomsDir := filepath.Join(configDir, "rooms")
 	entries, err := os.ReadDir(roomsDir)
@@ -75,13 +100,12 @@ func gcRoomArtifacts(configDir, stateDir, currentRoomID string, now time.Time) {
 			if now.Sub(lastUsed) <= randomRoomRetention {
 				continue
 			}
-			release, acquired, err := simple.TryLockStatePath(statePath)
-			if err != nil || !acquired {
+			release, acquired := lockRoomForGC(configDir, stateDir, file.RoomID)
+			if !acquired {
 				continue
 			}
 			removePath(statePath)
 			removePath(blobDir)
-			removePath(statePath + ".lock")
 			release()
 		}
 	}
@@ -113,13 +137,11 @@ func gcRoomArtifacts(configDir, stateDir, currentRoomID string, now time.Time) {
 		if err != nil || now.Sub(info.ModTime()) <= orphanBlobDirRetention {
 			continue
 		}
-		statePath := filepath.Join(stateDir, roomID+".json")
-		release, acquired, err := simple.TryLockStatePath(statePath)
-		if err != nil || !acquired {
+		release, acquired := lockRoomForGC(configDir, stateDir, roomID)
+		if !acquired {
 			continue
 		}
 		removePath(filepath.Join(stateDir, name))
-		removePath(statePath + ".lock")
 		release()
 	}
 }

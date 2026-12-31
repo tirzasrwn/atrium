@@ -70,14 +70,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
-	if strings.TrimSpace(*publicURL) != "" {
-		normalized, err := tunnel.NormalizePublicURL(*publicURL)
-		if err != nil {
-			fmt.Fprintf(stderr, "atr serve: invalid --public-url: %v\n", err)
-			return 2
-		}
-		*publicURL = normalized
-	}
 	tunnelName := strings.ToLower(strings.TrimSpace(*tunnelFlag))
 	if tunnelName == "true" {
 		tunnelName = "tailscale"
@@ -88,6 +80,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if *listenOnly {
 		tunnelName = ""
 		*publicURL = ""
+	}
+	if strings.TrimSpace(*publicURL) != "" {
+		normalized, err := tunnel.NormalizePublicURL(*publicURL)
+		if err != nil {
+			fmt.Fprintf(stderr, "atr serve: invalid --public-url: %v\n", err)
+			return 2
+		}
+		*publicURL = normalized
 	}
 	if *maxHistory < 10 {
 		*maxHistory = 10
@@ -118,7 +118,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "atr serve: %v\n", err)
 		return 1
 	}
-	gcRoomArtifacts(*configDir, *stateDir, roomFile.RoomID, time.Now())
 
 	svcCfg := simple.Config{
 		Room: simple.Room{
@@ -130,6 +129,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		AgentTokenHash: security.HashToken(roomFile.AgentToken),
 		MaxHistory:     *maxHistory,
 		StatePath:      stateFilePath(*stateDir, roomFile.RoomID),
+		LockPath:       roomLockPath(*configDir, roomFile.RoomID),
 		OnPersistenceError: func(err error) {
 			fmt.Fprintf(stderr, "atr serve: WARNING: state persistence error: %v\n", err)
 		},
@@ -139,6 +139,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "atr serve: %v\n", err)
 		return 1
 	}
+	// GC only after the current room holds its exclusive lock and loaded state,
+	// so another starting/resumed room cannot be deleted before it locks.
+	gcRoomArtifacts(*configDir, *stateDir, roomFile.RoomID, time.Now())
 
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
@@ -209,7 +212,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if svcCfg.StatePath != "" {
 		fmt.Fprintf(stdout, "State file: %s (survives restart when this room is resumed)\n", svcCfg.StatePath)
 	} else {
-		fmt.Fprintln(stdout, "State persistence disabled (--state-dir is empty); history clears on restart.")
+		fmt.Fprintln(stdout, statePersistenceDisabledMessage)
 	}
 	fmt.Fprintf(stdout, "Resume this room later with: atr serve --room-name %s\n", roomFile.RoomName)
 
@@ -424,11 +427,20 @@ func randomRoomName() (string, error) {
 	return "atrium-room-" + hex.EncodeToString(buf), nil
 }
 
+const statePersistenceDisabledMessage = "State persistence disabled (--state-dir is empty); runtime state and history stay in memory, and temporary attachment blobs are cleaned on shutdown."
+
 func stateFilePath(stateDir, roomID string) string {
 	if strings.TrimSpace(stateDir) == "" {
 		return ""
 	}
 	return filepath.Join(stateDir, roomID+".json")
+}
+
+// roomLockPath is the exclusive single-writer lock identity for a room under
+// the config directory. It is independent of --state-dir so --state-dir ""
+// instances are still serialized.
+func roomLockPath(configDir, roomID string) string {
+	return filepath.Join(configDir, "rooms", roomID+".lock")
 }
 
 func displayHostPort(addr string) string {
