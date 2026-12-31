@@ -1,4 +1,4 @@
-# Atrium Web UI/UX Redesign — Design (Approach A)
+# Atrium Web UI/UX Redesign: Design (Approach A)
 
 > Ringkasan: pisahkan pengalaman observer dan host. Observer mendapat layar pantau bersih dengan feed thread yang mudah dibaca dan kartu "Your agents" sendiri; host mendapat tab `Monitor` dan `Manage` tempat semua kontrol darurat, token, peserta, dan human dikelompokkan. Backend/API tidak berubah; bahasa UI tetap Inggris.
 
@@ -16,9 +16,9 @@ Tujuan: manusia langsung paham (1) sedang melihat apa, (2) apa yang bisa dilakuk
 
 ## Approaches
 
-1. **A — Role-based dua layar (dipilih):** observer = layar pantau; host = tab `Monitor` + `Manage`. Kontrol berbahaya hanya di `Manage` dan pakai konfirmasi. Paling sesuai PRD, tanpa tambah API.
-2. **B — Satu halaman, rapikan section:** tata letak lama dipertahankan, kontrol dipindah ke panel Manage; diff lebih kecil tapi tetap padat.
-3. **C — Ultra-minimal feed + drawer Manage:** observer paling bersih, host harus buka-tutup drawer untuk kontrol.
+1. **A: Role-based dua layar (dipilih):** observer = layar pantau; host = tab `Monitor` + `Manage`. Kontrol berbahaya hanya di `Manage` dan pakai konfirmasi. Paling sesuai PRD, tanpa tambah API.
+2. **B: Satu halaman, rapikan section:** tata letak lama dipertahankan, kontrol dipindah ke panel Manage; diff lebih kecil tapi tetap padat.
+3. **C: Ultra-minimal feed + drawer Manage:** observer paling bersih, host harus buka-tutup drawer untuk kontrol.
 
 ## Structure
 

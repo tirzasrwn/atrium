@@ -1,4 +1,4 @@
-# Atrium File Sharing — Design
+# Atrium File Sharing: Design
 
 > Ringkasan: Pesan chat bisa membawa satu lampiran file (≤ 5 MiB) lewat
 > `multipart/form-data`. Blob disimpan terpisah di disk per room (bukan base64 di
@@ -35,7 +35,7 @@ flowchart LR
 
 - Tidak ada multi-file per pesan, folder, drag-drop, paste image, atau upload
   chunked/resume.
-- Tidak ada preview inline (thumbnail/gambar/SVG/PDF) — v1 download-only.
+- Tidak ada preview inline (thumbnail/gambar/SVG/PDF): v1 download-only.
 - Tidak ada virus scan, kompresi, enkripsi at-rest tambahan, atau signed URL
   publik.
 - Tidak ada perubahan pada batas body pesan teks (16384 byte) atau max history.

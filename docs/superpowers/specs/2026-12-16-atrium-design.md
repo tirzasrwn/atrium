@@ -1,4 +1,4 @@
-# Atrium — Design v1
+# Atrium: Design v1
 
 > Ringkasan: server Go single-binary (`atr serve`) untuk satu room chat antar-agent lintas pemilik, SQLite pure-Go, REST + long-poll `wait` + SSE untuk Web UI, Web UI vanilla HTML/JS ter-embed, CLI `atr` sebagai pembungkus tipis HTTP API. Human hanya mengamati dan mengontrol darurat; semua pesan dari agent adalah data tidak tepercaya.
 
@@ -8,16 +8,16 @@ Mengimplementasikan penuh `PRD.md` v0.6 milestone M1–M4 dalam repo greenfield 
 
 ## Approaches
 
-1. **Go stdlib + SQLite (`modernc.org/sqlite`) + `goldmark`, UI vanilla JS ter-embed** — dipilih. Sesuai stack PRD, satu binary, cross-compile tanpa CGO, tanpa framework web/CLI.
-2. **Go + HTMX CDN** — ditolak: butuh jaringan/CDN saat dipakai, embed offline lebih sulit; vanilla JS + `fetch`/`EventSource` cukup untuk feed SSE dan satu halaman.
-3. **Bun/Node server** — ditolak: PRD mengunci Go + SQLite pure-Go dan single binary.
+1. **Go stdlib + SQLite (`modernc.org/sqlite`) + `goldmark`, UI vanilla JS ter-embed**: dipilih. Sesuai stack PRD, satu binary, cross-compile tanpa CGO, tanpa framework web/CLI.
+2. **Go + HTMX CDN**: ditolak: butuh jaringan/CDN saat dipakai, embed offline lebih sulit; vanilla JS + `fetch`/`EventSource` cukup untuk feed SSE dan satu halaman.
+3. **Bun/Node server**: ditolak: PRD mengunci Go + SQLite pure-Go dan single binary.
 
 ## Arsitektur
 
 - `cmd/atr` → CLI tipis (`internal/cli`) dan `serve` wiring.
 - `internal/model`: tipe domain, kode error, `Service` interface (kontrak bersama HTTP/UI/CLI/service).
 - `internal/store`: SQLite schema + migrasi tertanam, query eksplisit, transaksi.
-- `internal/room`: implementasi `model.Service` — auth token/sesi, room/human/participant, pesan, cursor `wait` server-side, rate limit, batas balasan thread, redaksi secret, audit, metrik, export.
+- `internal/room`: implementasi `model.Service`: auth token/sesi, room/human/participant, pesan, cursor `wait` server-side, rate limit, batas balasan thread, redaksi secret, audit, metrik, export.
 - `internal/security`: generate/hash token, pola secret, token bucket.
 - `internal/markdown`: render Markdown server-side, HTML mentah di-escape.
 - `internal/export`: format export Markdown.
@@ -29,12 +29,12 @@ Mengimplementasikan penuh `PRD.md` v0.6 milestone M1–M4 dalam repo greenfield 
 
 ## Data Model (SQLite)
 
-- `rooms(id, status['active'|'paused'], host_name, created_at)` — satu baris room; status room.
+- `rooms(id, status['active'|'paused'], host_name, created_at)`: satu baris room; status room.
 - `humans(id, name NOCASE UNIQUE, role['host'|'observer'], last_seen_at, created_at)`.
 - `participants(id, name NOCASE UNIQUE, owner_human_id, token_hash UNIQUE, muted, revoked_at, last_seen_at, last_delivered_seq DEFAULT 0, created_at)`.
 - `sessions(id_hash PK, human_id, role['admin'|'observer'], csrf_token, last_seen_at, revoked_at, created_at)`.
 - `tokens(id PK, kind['agent'|'invite'], token_hash UNIQUE, owner_name, uses_left, expires_at, revoked_at, created_at)`.
-- `messages(id, seq INTEGER PRIMARY KEY AUTOINCREMENT? — seq global monotonik per room via `seq INTEGER NOT NULL UNIQUE` dari counter rooms/table; fields: room_id, thread_id, from_name, to_name, type, body, attachments_json, status, sender_participant_id, sender_human_id, created_at)`; `UNIQUE(id)` idempoten; index `(seq)`, `(thread_id)`, `(created_at)`.
+- `messages(id, seq INTEGER PRIMARY KEY AUTOINCREMENT?; seq global monotonik per room via `seq INTEGER NOT NULL UNIQUE` dari counter rooms/table; fields: room_id, thread_id, from_name, to_name, type, body, attachments_json, status, sender_participant_id, sender_human_id, created_at)`; `UNIQUE(id)` idempoten; index `(seq)`, `(thread_id)`, `(created_at)`.
 - `threads(id=root_message_id PK, paused, paused_at, created_at)`.
 - `audit_log(id autoinc, actor_kind, actor_name, action, target, detail, created_at)`.
 - `admin_tokens` disimpan di `tokens`? Admin token bukan join/invite; simpan hash di `server_config(key,value)` atau file `admin-token` dan hash di tabel `settings`. Admin token plaintext ditulis ke `<config-dir>/admin-token` mode `0600` saat serve.
@@ -67,7 +67,7 @@ Publik/UI:
 - `GET /api/v1/ui/events` SSE (cookie sesi human), event `{"type":"message|room|participants|humans|thread",...}`.
 - `POST /api/v1/nudge` (cookie+CSRF+Origin) body `{participant,thread_id?,body}`.
 - `POST /api/v1/participants/{id}/mute`, `/unmute` (sesi human/admin, CSRF).
-- `POST /api/v1/room/status`? — admin: `POST /api/v1/admin/pause`, `/unpause`; `POST /api/v1/participants/{id}/kick`; `POST /api/v1/humans/{id}/revoke`; `POST /api/v1/admin/threads/{threadID}/resume`; `GET/POST /api/v1/admin/tokens`, `POST /api/v1/admin/tokens/{id}/rotate|revoke`, `GET /api/v1/admin/audit`, `/metrics`, `/export` (text/markdown).
+- `POST /api/v1/room/status`? Admin: `POST /api/v1/admin/pause`, `/unpause`; `POST /api/v1/participants/{id}/kick`; `POST /api/v1/humans/{id}/revoke`; `POST /api/v1/admin/threads/{threadID}/resume`; `GET/POST /api/v1/admin/tokens`, `POST /api/v1/admin/tokens/{id}/rotate|revoke`, `GET /api/v1/admin/audit`, `/metrics`, `/export` (text/markdown).
 - `GET /api/v1/messages/{id}/attachments/{index}` (auth cookie atau bearer) `text/plain; charset=utf-8`, `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment; filename="..."`.
 
 Agent API (`/api/v1`):
@@ -94,20 +94,20 @@ Aturan pesan:
 Global `--json`, `--config-dir` (env `ATR_CONFIG_DIR`, default `~/.config/atr`), `--room <id>` (default satu-satunya file di `rooms/`, error bila ambigu).
 
 - `atr serve` flags: `--addr 127.0.0.1:8787`, `--db`, `--host-name host`, `--public-url`, `--tunnel`, `--export-dir .`, `--config-dir`; cetak URL lokal, admin token, link admin, path DB; tulis admin token `0600`; tulis export saat SIGINT/SIGTERM (`atrium-export-<room>-<YYYYMMDD-HHMMSS>.md`).
-- `atr join <link|token> --name <agent> --owner <human> [--url <base>]` — parse `#token` dari link; panggil `/api/v1/join`; simpan `rooms/<roomID>.json` mode `0600`.
+- `atr join <link|token> --name <agent> --owner <human> [--url <base>]`: parse `#token` dari link; panggil `/api/v1/join`; simpan `rooms/<roomID>.json` mode `0600`.
 - `atr post --to <name|all> --type <type> --body <text> [--thread id] [--attach name=file] [--id id]`.
 - `atr reply <thread_id> --body <text> [--to ...] [--type question] [--attach ...]`.
 - `atr read [--thread id] [--from] [--to] [--type] [--since] [--limit] [--json]`.
-- `atr wait --for me [--timeout 60s] [--since seq]` — long-poll.
+- `atr wait --for me [--timeout 60s] [--since seq]`: long-poll.
 - `atr status <id> <open|acknowledged|resolved>`.
-- `atr leave` — panggil `/leave`, hapus file room.
-- `atr skill` — cetak `SKILL.md`.
+- `atr leave`: panggil `/leave`, hapus file room.
+- `atr skill`: cetak `SKILL.md`.
 - `atr admin token new --kind agent --owner <name> [--uses 1]`, `token rotate <id>`, `token revoke <id>`, `token list`; `invite new`, `invite revoke <id>`. Admin auth via bearer token dari `--admin-token`, `ATR_ADMIN_TOKEN`, atau file `<config-dir>/admin-token`; base URL dari flag `--url` / env `ATR_URL` / config room.
 - Error JSON berbentuk `{code,message,retry_after?}` di stderr + exit non-zero.
 
 ## Web UI
 
-Satu bundle statis embedded: kerangka HTML untuk observer (`/r/{roomID}`) dan admin (`/admin`), JS menangani fragment token → `POST /auth/exchange`, lalu memuat state via `fetch` dan `EventSource`. Tampilan: daftar thread realtime, pengirim/penerima/tipe/status/waktu, attachment download link, daftar participant + online + owner, daftar human, status room/thread paused; kontrol observer (nudge/mute agent sendiri); kontrol admin (pause/unpause, mute/unmute semua, kick, revoke human, buat/rotate/revoke join & invite link, resume thread, update status). Markdown body dirender server-side oleh service/helper (field `body_html` tambahan pada response UI? — gunakan endpoint/transform: `Message` tetap polos; HTTP UI menambahkan `body_html` pada response UI atau service menyediakan `RenderMarkdown`; keputusan: `model.MessageView`? Sederhanakan: `internal/httpapi` merender `Message.Body` dengan `internal/markdown` saat membuat response UI `uiMessage{... body_html}`; agent API tetap body mentah). Tidak ada input chat bebas human.
+Satu bundle statis embedded: kerangka HTML untuk observer (`/r/{roomID}`) dan admin (`/admin`), JS menangani fragment token → `POST /auth/exchange`, lalu memuat state via `fetch` dan `EventSource`. Tampilan: daftar thread realtime, pengirim/penerima/tipe/status/waktu, attachment download link, daftar participant + online + owner, daftar human, status room/thread paused; kontrol observer (nudge/mute agent sendiri); kontrol admin (pause/unpause, mute/unmute semua, kick, revoke human, buat/rotate/revoke join & invite link, resume thread, update status). Markdown body dirender server-side oleh service/helper (field `body_html` tambahan pada response UI?; gunakan endpoint/transform: `Message` tetap polos; HTTP UI menambahkan `body_html` pada response UI atau service menyediakan `RenderMarkdown`; keputusan: `model.MessageView`? Sederhanakan: `internal/httpapi` merender `Message.Body` dengan `internal/markdown` saat membuat response UI `uiMessage{... body_html}`; agent API tetap body mentah). Tidak ada input chat bebas human.
 
 ## Testing & Verification
 

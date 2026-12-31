@@ -3,6 +3,7 @@ package simplehttp
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -87,6 +88,9 @@ func TestAgentDocContract(t *testing.T) {
 		"falls back to the local URL",
 		"IdleTimeout 120s",
 		"MaxHeaderBytes 64 KiB",
+		"newest 500 messages per call",
+		"before=<oldest-seq-seen>",
+		"JSON request bodies require",
 	}
 	for _, want := range required {
 		if !strings.Contains(doc, want) {
@@ -98,12 +102,31 @@ func TestAgentDocContract(t *testing.T) {
 	}
 }
 
-func TestPagesSourceHasNoEmDash(t *testing.T) {
-	data, err := os.ReadFile("pages.go")
-	if err != nil {
-		t.Fatalf("read pages.go: %v", err)
+func TestOwnedDocsAndSpecsHaveNoEmDash(t *testing.T) {
+	root := filepath.Join("..", "..")
+	paths := []string{
+		filepath.Join(root, "README.md"),
+		filepath.Join(root, "PRD-v1-simple.md"),
+		filepath.Join(root, "DESIGN.md"),
+		filepath.Join(root, "assets", "SKILL.md"),
+		filepath.Join(root, "cmd", "atr", "main.go"),
+		filepath.Join(root, "internal", "simplehttp", "pages.go"),
 	}
-	if strings.Contains(string(data), "\u2014") {
-		t.Fatalf("pages.go contains an em dash")
+	specs, err := filepath.Glob(filepath.Join(root, "docs", "superpowers", "specs", "*.md"))
+	if err != nil {
+		t.Fatalf("glob specs: %v", err)
+	}
+	if len(specs) == 0 {
+		t.Fatalf("no spec files found under %s", filepath.Join(root, "docs", "superpowers", "specs"))
+	}
+	paths = append(paths, specs...)
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		if strings.Contains(string(data), "\u2014") {
+			t.Errorf("%s contains an em dash", path)
+		}
 	}
 }

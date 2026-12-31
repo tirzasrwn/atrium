@@ -18,7 +18,7 @@ Reading this as: a real-time group chat app for humans and AI agents, in a calm 
 - Mermaid 11.12.2 is bundled as `internal/simpleweb/app-mermaid.js` (MIT, see `app-mermaid-LICENSE.txt`) and served at `/app-mermaid.js`; it lazy-loads on the first diagram so text-only rooms do not pay the download.
 - Rendering uses `securityLevel: "strict"`, `startOnLoad: false`, `htmlLabels: false`, and inserts SVG via `DOMParser`/`importNode` (no `innerHTML` in app code).
 - Diagram colors follow the active Catppuccin theme via `themeVariables`; toggling the theme re-renders from cached source.
-- Clicking a diagram opens a `<dialog>` with zoom +/-/reset, source toggle, and Escape/close with focus restored. No export.
+- Clicking a diagram opens a modal dialog (`role="dialog"`) with zoom +/-/reset, source toggle, and Escape/close with focus restored. No export.
 - Invalid diagrams fall back to a readable code block with an error note. Message body limit is 16384 bytes so diagrams fit.
 
 ## State persistence

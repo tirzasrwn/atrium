@@ -1,4 +1,4 @@
-# Atrium Mermaid Diagrams — Design
+# Atrium Mermaid Diagrams: Design
 
 > Ringkasan: Atrium mendukung blok ```` ```mermaid ```` di pesan chat dan merender diagram inline di Web UI human. Diagram memakai library Mermaid client-side yang di-embed di binary (tanpa CDN), ikut tema Catppuccin Latte/Macchiato, bisa diklik untuk modal fullscreen dengan zoom dan source, dan fallback ke code block kalau gagal. Tanpa export.
 

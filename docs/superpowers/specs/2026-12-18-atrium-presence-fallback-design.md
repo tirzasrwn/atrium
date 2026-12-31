@@ -1,4 +1,4 @@
-# Atrium Presence, Typing/Ack, Suggestions, Mention Alerts, Fallback — Design
+# Atrium Presence, Typing/Ack, Suggestions, Mention Alerts, Fallback: Design
 
 > Ringkasan: lengkapi UX realtime simple room tanpa DB/history persistence. Tambah heartbeat/presence, typing/status (termasuk alasan delay approval), read receipt/ack, auto-suggest nama `name_taken`, alert mention, polish reply/mention, dan fallback SSE/long-poll. WebSocket tetap primary.
 
