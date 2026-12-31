@@ -16,11 +16,26 @@ import (
 const maxMultipartRequestBytes = simple.MaxFileBytes + (1 << 20)
 
 func (s *Server) handlePostMultipartMessage(w http.ResponseWriter, r *http.Request, q requestor) {
+	select {
+	case s.uploadSlots <- struct{}{}:
+		defer func() { <-s.uploadSlots }()
+	default:
+		writeError(w, model.RateLimit(model.CodeRateLimited, 1, "too many concurrent uploads; retry later"))
+		return
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(s.multipartBodyTimeout))
+	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+
 	r.Body = http.MaxBytesReader(w, r.Body, maxMultipartRequestBytes)
 	if err := r.ParseMultipartForm(256 << 10); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			writeError(w, model.E(model.CodePayloadTooLarge, "request body too large"))
+			return
+		}
+		if isReadTimeout(err) {
+			writeError(w, model.E(model.CodeRequestTimeout, "request body read timed out"))
 			return
 		}
 		writeError(w, model.E(model.CodeBadRequest, "invalid multipart body"))
@@ -35,6 +50,10 @@ func (s *Server) handlePostMultipartMessage(w http.ResponseWriter, r *http.Reque
 	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, simple.MaxFileBytes+1))
 	if err != nil {
+		if isReadTimeout(err) {
+			writeError(w, model.E(model.CodeRequestTimeout, "request body read timed out"))
+			return
+		}
 		writeError(w, model.E(model.CodeBadRequest, "could not read file"))
 		return
 	}

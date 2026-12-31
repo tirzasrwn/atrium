@@ -25,6 +25,10 @@ const (
 	maxRequestBody = 64 << 10
 	// defaultJSONBodyTimeout bounds request-body reads for JSON endpoints.
 	defaultJSONBodyTimeout = 15 * time.Second
+	// defaultMultipartBodyTimeout bounds request-body reads for uploads.
+	defaultMultipartBodyTimeout = 2 * time.Minute
+	// defaultMaxConcurrentUploads caps simultaneous multipart upload handlers.
+	defaultMaxConcurrentUploads = 4
 )
 
 // Config configures the HTTP layer.
@@ -40,15 +44,23 @@ type Config struct {
 	// JSONBodyTimeout bounds request-body reads for JSON endpoints; zero uses
 	// a default.
 	JSONBodyTimeout time.Duration
+	// MultipartBodyTimeout bounds request-body reads for multipart uploads;
+	// zero uses a default.
+	MultipartBodyTimeout time.Duration
+	// MaxConcurrentUploads limits simultaneous multipart uploads; zero uses a
+	// default.
+	MaxConcurrentUploads int
 }
 
 // Server exposes the simple room HTTP handler.
 type Server struct {
-	cfg             Config
-	svc             *simple.Service
-	csrfSecret      string
-	mux             *http.ServeMux
-	jsonBodyTimeout time.Duration
+	cfg                  Config
+	svc                  *simple.Service
+	csrfSecret           string
+	mux                  *http.ServeMux
+	jsonBodyTimeout      time.Duration
+	multipartBodyTimeout time.Duration
+	uploadSlots          chan struct{}
 }
 
 // New builds the HTTP handler for the room service.
@@ -57,12 +69,22 @@ func New(cfg Config, svc *simple.Service) *Server {
 	if bodyTimeout <= 0 {
 		bodyTimeout = defaultJSONBodyTimeout
 	}
+	multipartTimeout := cfg.MultipartBodyTimeout
+	if multipartTimeout <= 0 {
+		multipartTimeout = defaultMultipartBodyTimeout
+	}
+	maxUploads := cfg.MaxConcurrentUploads
+	if maxUploads <= 0 {
+		maxUploads = defaultMaxConcurrentUploads
+	}
 	s := &Server{
-		cfg:             cfg,
-		svc:             svc,
-		csrfSecret:      newCSRFSecret(),
-		mux:             http.NewServeMux(),
-		jsonBodyTimeout: bodyTimeout,
+		cfg:                  cfg,
+		svc:                  svc,
+		csrfSecret:           newCSRFSecret(),
+		mux:                  http.NewServeMux(),
+		jsonBodyTimeout:      bodyTimeout,
+		multipartBodyTimeout: multipartTimeout,
+		uploadSlots:          make(chan struct{}, maxUploads),
 	}
 	s.routes()
 	return s
@@ -161,6 +183,11 @@ func requireJSONContentType(r *http.Request) error {
 	return nil
 }
 
+func isReadTimeout(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 func jsonBodyError(err error) error {
 	var maxErr *http.MaxBytesError
 	if errors.As(err, &maxErr) {
@@ -169,8 +196,7 @@ func jsonBodyError(err error) error {
 	if errors.Is(err, io.EOF) {
 		return model.E(model.CodeBadRequest, "request body is required")
 	}
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
+	if isReadTimeout(err) {
 		return model.E(model.CodeRequestTimeout, "request body read timed out")
 	}
 	return model.E(model.CodeBadRequest, "invalid JSON body")
