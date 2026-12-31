@@ -23,6 +23,10 @@ func TestMethodNotAllowedReturnsJSON405AndAllow(t *testing.T) {
 		{"GET", "/api/v1/participants/agt_abc/kick", []string{"POST"}},
 		{"GET", "/api/v1/participants/agt_abc/claim", []string{"POST"}},
 		{"GET", "/api/v1/keep", []string{"POST", "DELETE"}},
+		{"GET", "/api/v1/messages/m_abc", []string{"PATCH", "DELETE"}},
+		{"PUT", "/api/v1/messages/m_abc", []string{"PATCH", "DELETE"}},
+		{"POST", "/api/v1/messages/m_abc", []string{"PATCH", "DELETE"}},
+		{"OPTIONS", "/api/v1/messages/m_abc", []string{"PATCH", "DELETE"}},
 	}
 	for _, tc := range cases {
 		r := a.do(tc.method, tc.path, nil, nil)
@@ -47,7 +51,7 @@ func TestUnknownPathsStillJSON404(t *testing.T) {
 	for _, tc := range []struct{ method, path string }{
 		{"GET", "/nope"},
 		{"POST", "/chat/extra"},
-		{"GET", "/api/v1/messages/extra"},
+		{"GET", "/api/v1/messages/extra/child"},
 		{"GET", "/api/v1/files/a/b"},
 		{"GET", "/chat/"},
 	} {
