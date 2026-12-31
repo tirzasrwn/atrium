@@ -228,7 +228,15 @@ async function createApp(options) {
   doc.body = makeElement("body", "body", doc);
   doc.head = makeElement("head", "head", doc);
   doc.documentElement = makeElement("html", "html", doc);
-  doc.cookie = opts.cookie || "";
+  if (opts.cookieThrows) {
+    Object.defineProperty(doc, "cookie", {
+      configurable: true,
+      get() { throw new Error("cookie blocked"); },
+      set() { throw new Error("cookie blocked"); }
+    });
+  } else {
+    doc.cookie = opts.cookie || "";
+  }
   doc.themeButtons = [
     makeElement("button", "theme-1", doc),
     makeElement("button", "theme-2", doc)
@@ -518,6 +526,64 @@ function msg(id, seq, fromID, from, clientID, body) {
 
 const tests = [];
 function test(name, fn) { tests.push({ name, fn }); }
+
+test("Notify CSS: initial polling fallback does not notify existing history", async (assert) => {
+  const oldMsg = {
+    id: "old1", seq: 1, client_id: "c1", from_id: "hum_a", from: "Alice",
+    from_kind: "human", body: "old room message", created_at: "2026-12-18T00:00:00Z"
+  };
+  let waited = false;
+  let resolveHistory;
+  const historyGate = new Promise((resolve) => { resolveHistory = resolve; });
+  const env = await createApp({
+    autoOpen: false,
+    cookie: "atrium_notify_mode=all",
+    notificationPermission: "granted",
+    historyHandler: () => historyGate,
+    waitHandler: () => {
+      if (!waited) {
+        waited = true;
+        return Promise.resolve(fakeResponse({ messages: [oldMsg] }));
+      }
+      return new Promise(() => {});
+    }
+  });
+  env.setVisibility("hidden");
+  env.ws.onclose({});
+  await flush(40);
+  assert.strictEqual(env.waitCalls.length, 0, "poll loop waits for initial history baseline");
+  resolveHistory(fakeResponse({ messages: [oldMsg] }));
+  await flush(80);
+  assert.strictEqual(env.notifications.length, 0, "existing history over initial polling never notifies");
+  assert(env.feedText().includes("old room message"), "existing history is rendered");
+});
+
+test("Notify robustness: cookie exceptions do not break boot or mode click", async (assert) => {
+  const env = await createApp({
+    historyMessages: [],
+    cookieThrows: true,
+    notificationPermission: "granted"
+  });
+  assert.strictEqual(env.doc.getElementById("room-view").hidden, false, "chat boots with blocked cookies");
+  const btn = env.doc.getElementById("notify-btn");
+  assert.strictEqual(String(env.doc.getElementById("notify-label").textContent), "Off", "starts Off without cookie");
+  btn.dispatchEvent("click", {});
+  assert.strictEqual(String(env.doc.getElementById("notify-label").textContent), "Mentions", "in-memory mode still cycles");
+});
+
+test("Notify robustness: granting default permission preserves restored All mode", async (assert) => {
+  const env = await createApp({
+    historyMessages: [],
+    cookie: "atrium_notify_mode=all",
+    notificationPermission: "default",
+    requestPermissionResult: "granted"
+  });
+  assert.strictEqual(String(env.doc.getElementById("notify-label").textContent), "Blocked", "stored mode shows Blocked while permission default");
+  env.doc.getElementById("notify-btn").dispatchEvent("click", {});
+  await flush();
+  assert.strictEqual(String(env.doc.getElementById("notify-label").textContent), "All", "restored All kept after grant");
+  assert(env.doc.cookie.includes("atrium_notify_mode=all"), "All still stored");
+});
 
 test("Notify trigger: hidden tab mode all notifies for other senders", async (assert) => {
   const env = await createApp({

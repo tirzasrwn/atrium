@@ -168,11 +168,15 @@
   var currentTheme = "light";
 
   var readThemeCookie = function () {
-    if (typeof document.cookie !== "string") return "";
-    var parts = document.cookie.split(";");
-    for (var i = 0; i < parts.length; i++) {
-      var pair = parts[i].trim().split("=");
-      if (pair[0] === THEME_COOKIE && (pair[1] === "light" || pair[1] === "dark")) return pair[1];
+    try {
+      if (typeof document.cookie !== "string") return "";
+      var parts = document.cookie.split(";");
+      for (var i = 0; i < parts.length; i++) {
+        var pair = parts[i].trim().split("=");
+        if (pair[0] === THEME_COOKIE && (pair[1] === "light" || pair[1] === "dark")) return pair[1];
+      }
+    } catch (err) {
+      void err;
     }
     return "";
   };
@@ -201,8 +205,14 @@
         buttons[i].setAttribute("title", "Switch to " + next + " theme");
       }
     }
-    if (persist && typeof document.cookie === "string") {
-      document.cookie = THEME_COOKIE + "=" + currentTheme + "; Path=/; Max-Age=31536000; SameSite=Lax";
+    if (persist) {
+      try {
+        if (typeof document.cookie === "string") {
+          document.cookie = THEME_COOKIE + "=" + currentTheme + "; Path=/; Max-Age=31536000; SameSite=Lax";
+        }
+      } catch (err) {
+        void err;
+      }
     }
   };
 
@@ -2125,20 +2135,28 @@
   };
 
   var readNotifyMode = function () {
-    if (typeof document.cookie !== "string") return "off";
-    var parts = document.cookie.split(";");
-    for (var i = 0; i < parts.length; i++) {
-      var part = parts[i].trim();
-      if (part.indexOf(NOTIFY_STORAGE_KEY + "=") !== 0) continue;
-      var value = part.slice(NOTIFY_STORAGE_KEY.length + 1);
-      if (NOTIFY_MODES.indexOf(value) >= 0) return value;
+    try {
+      if (typeof document.cookie !== "string") return "off";
+      var parts = document.cookie.split(";");
+      for (var i = 0; i < parts.length; i++) {
+        var part = parts[i].trim();
+        if (part.indexOf(NOTIFY_STORAGE_KEY + "=") !== 0) continue;
+        var value = part.slice(NOTIFY_STORAGE_KEY.length + 1);
+        if (NOTIFY_MODES.indexOf(value) >= 0) return value;
+      }
+    } catch (err) {
+      void err;
     }
     return "off";
   };
 
   var writeNotifyMode = function (mode) {
-    if (typeof document.cookie !== "string") return;
-    document.cookie = NOTIFY_STORAGE_KEY + "=" + mode + "; Path=/; Max-Age=31536000; SameSite=Lax";
+    try {
+      if (typeof document.cookie !== "string") return;
+      document.cookie = NOTIFY_STORAGE_KEY + "=" + mode + "; Path=/; Max-Age=31536000; SameSite=Lax";
+    } catch (err) {
+      void err;
+    }
   };
 
   var notifyModeLabel = function () {
@@ -2200,6 +2218,7 @@
 
   var maybeNotify = function (m) {
     if (!state.member || !m || m.deleted_at) return;
+    if (!state.historyRequested) return;
     if (m.from_id === meID()) return;
     if (notifyPermission() !== "granted" || !notifyActive()) return;
     var mode = state.notifyMode || "off";
@@ -2241,9 +2260,10 @@
         return;
       }
       if (permission === "default") {
+        var previousMode = state.notifyMode || "off";
         var request = window.Notification.requestPermission();
         Promise.resolve(request).then(function (result) {
-          if (result === "granted") {
+          if (result === "granted" && previousMode === "off") {
             state.notifyMode = "mentions";
             writeNotifyMode(state.notifyMode);
           }
@@ -2816,7 +2836,7 @@
   };
 
   // HTTP long-poll fallback for relays that cannot upgrade to WebSocket.
-  var startPolling = function () {
+  var startPolling = async function () {
     if (state.polling || state.leaving) return;
     state.polling = true;
     state.reconnectDelay = 750;
@@ -2826,8 +2846,9 @@
     state.pollHistoryTimer = setInterval(function () {
       if (state.polling && !state.leaving) void refetchHistory();
     }, POLL_HISTORY_MS);
-    void refetchHistory();
     void refreshSnapshot();
+    await refetchHistory();
+    if (!state.polling || state.leaving) return;
     void pollLoop();
   };
 
@@ -2989,29 +3010,33 @@
 
   // --- Server calls --------------------------------------------------------
 
-  var refetchHistory = async function () {
+  var refetchHistory = function () {
     if (state.historyInFlight) {
       state.historyPending = true;
-      return;
+      return state.historyPromise;
     }
     state.historyInFlight = true;
-    try {
-      do {
-        state.historyPending = false;
-        try {
-          var data = await api(API.history);
-          state.historyRequested = true;
-          state.historyError = false;
-          mergeHistory((data && data.messages) || []);
-        } catch (err) {
-          void err; // keep whatever feed we already have
-          state.historyError = true;
-          renderFeed();
-        }
-      } while (state.historyPending);
-    } finally {
-      state.historyInFlight = false;
-    }
+    state.historyPromise = (async function () {
+      try {
+        do {
+          state.historyPending = false;
+          try {
+            var data = await api(API.history);
+            state.historyRequested = true;
+            state.historyError = false;
+            mergeHistory((data && data.messages) || []);
+          } catch (err) {
+            void err; // keep whatever feed we already have
+            state.historyError = true;
+            renderFeed();
+          }
+        } while (state.historyPending);
+      } finally {
+        state.historyInFlight = false;
+        state.historyPromise = null;
+      }
+    })();
+    return state.historyPromise;
   };
 
   // Snapshot of the participant list. The server may not expose this route;
@@ -3393,17 +3418,25 @@
     });
     var toggle = $("members-toggle");
     var readCookieValue = function (name) {
-      if (typeof document.cookie !== "string") return "";
-      var parts = document.cookie.split(";");
-      for (var i = 0; i < parts.length; i++) {
-        var pair = parts[i].trim().split("=");
-        if (pair[0] === name) return pair.slice(1).join("=");
+      try {
+        if (typeof document.cookie !== "string") return "";
+        var parts = document.cookie.split(";");
+        for (var i = 0; i < parts.length; i++) {
+          var pair = parts[i].trim().split("=");
+          if (pair[0] === name) return pair.slice(1).join("=");
+        }
+      } catch (err) {
+        void err;
       }
       return "";
     };
     var writeCookie = function (name, value, maxAge) {
-      if (typeof document.cookie !== "string") return;
-      document.cookie = name + "=" + value + "; Path=/; Max-Age=" + maxAge + "; SameSite=Lax";
+      try {
+        if (typeof document.cookie !== "string") return;
+        document.cookie = name + "=" + value + "; Path=/; Max-Age=" + maxAge + "; SameSite=Lax";
+      } catch (err) {
+        void err;
+      }
     };
     var mobileQuery = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 900px)") : null;
     var isMobileLayout = function () {
