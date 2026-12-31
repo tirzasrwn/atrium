@@ -18,6 +18,9 @@ const (
 	CodeCSRFFailed           = "csrf_failed"
 	CodeNotFound             = "not_found"
 	CodeNameTaken            = "name_taken"
+	CodeInvalidName          = "invalid_name"
+	CodeAlreadyKept          = "already_kept"
+	CodeNotKept              = "not_kept"
 	CodeOwnerNotClaimed      = "owner_not_claimed"
 	CodeOwnerMismatch        = "owner_mismatch"
 	CodeConflict             = "conflict"
@@ -64,7 +67,7 @@ func RateLimit(code string, retryAfter int, format string, args ...any) *Error {
 
 func StatusForCode(code string) int {
 	switch code {
-	case CodeBadRequest, CodeInvalidState, CodeInvalidStatus, CodeInvalidType:
+	case CodeBadRequest, CodeInvalidState, CodeInvalidStatus, CodeInvalidType, CodeInvalidName:
 		return http.StatusBadRequest
 	case CodeUnauthorized, CodeInvalidLink, CodeInvalidToken, CodeTokenExpired, CodeTokenUsed:
 		return http.StatusUnauthorized
@@ -73,7 +76,7 @@ func StatusForCode(code string) int {
 		return http.StatusForbidden
 	case CodeNotFound:
 		return http.StatusNotFound
-	case CodeNameTaken, CodeOwnerNotClaimed, CodeConflict:
+	case CodeNameTaken, CodeAlreadyKept, CodeNotKept, CodeOwnerNotClaimed, CodeConflict:
 		return http.StatusConflict
 	case CodePayloadTooLarge:
 		return http.StatusRequestEntityTooLarge
