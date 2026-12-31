@@ -1698,7 +1698,6 @@ test("Keep UI: ephemeral header opens modal, validates, posts with CSRF, and clo
   btn.focus();
   btn.dispatchEvent("click", {});
   assert.strictEqual(modal.hidden, false, "keep modal opens");
-  assert(modal.getAttribute("role") === "dialog" || true, "dialog role is static markup");
   assert(app.getAttribute("inert") !== null, "app becomes inert while modal open");
   assert.strictEqual(env.doc.activeElement, input, "focus moves to name input");
 
@@ -1796,6 +1795,74 @@ test("Keep UI: server error stays in keep dialog as text", async (assert) => {
   assert(String(error.textContent).includes("already exists"), "server error text shown");
   assert.strictEqual(env.doc.getElementById("keep-label").textContent, "Keep", "header stays Keep on error");
   assert.strictEqual(env.doc.activeElement, input, "focus remains in dialog after server error");
+});
+
+test("Keep UI: Escape and Cancel are ignored while keep dialog request is busy", async (assert) => {
+  let resolveKeep;
+  const env = await createApp({
+    historyMessages: [],
+    keepHandler: () => new Promise((resolve) => { resolveKeep = resolve; })
+  });
+  const btn = env.doc.getElementById("keep-btn");
+  const modal = env.doc.getElementById("keep-modal");
+  const input = env.doc.getElementById("keep-name");
+  const label = env.doc.getElementById("keep-label");
+  btn.dispatchEvent("click", {});
+  input.value = "my-chat";
+  env.doc.getElementById("keep-form").dispatchEvent("submit", { preventDefault() {} });
+  await flush(5);
+  assert.strictEqual(env.keepCalls.length, 1, "one request in flight");
+  assert.strictEqual(modal.hidden, false, "modal open while request pending");
+
+  env.docEvent("keydown", { key: "Escape", preventDefault() {} });
+  env.doc.getElementById("keep-cancel").dispatchEvent("click", {});
+  env.doc.getElementById("keep-form").dispatchEvent("submit", { preventDefault() {} });
+  await flush(5);
+  assert.strictEqual(modal.hidden, false, "Escape and Cancel ignored while busy");
+  assert.strictEqual(env.keepCalls.length, 1, "duplicate submit blocked while busy");
+
+  resolveKeep(fakeResponse({ kept_as: "my-chat" }));
+  await flush(30);
+  assert.strictEqual(modal.hidden, true, "modal closes when request resolves");
+  assert.strictEqual(label.textContent, "Kept", "header updates to Kept");
+  assert.strictEqual(env.keepCalls.length, 1, "still only one request");
+  assert.strictEqual(env.doc.activeElement, btn, "focus returns to keep button");
+});
+
+test("Keep UI: long-poll fallback refreshes kept status from session", async (assert) => {
+  let keptAs = "";
+  const env = await createApp({
+    autoOpen: false,
+    historyMessages: [],
+    sessionHandler: () => fakeResponse({
+      member: { id: "hum_me", name: "Me", kind: "human", online: true },
+      room: { id: "room1", name: "Room One" },
+      csrf_token: "csrf-test",
+      kept_as: keptAs
+    }),
+    waitHandler: () => new Promise(() => {})
+  });
+  const btn = env.doc.getElementById("keep-btn");
+  const label = env.doc.getElementById("keep-label");
+  assert(env.ws, "WebSocket should be attempted first");
+  env.ws.onclose({});
+  await flush(60);
+  assert(env.waitCalls.length >= 1, "long-poll fallback started");
+  assert.strictEqual(label.textContent, "Keep", "fallback starts ephemeral");
+
+  keptAs = "fallback-chat";
+  let presence = null;
+  env.intervals.forEach((iv) => { if (iv.delay === 10000) presence = iv; });
+  assert(!!presence, "presence snapshot interval exists");
+  presence.fn();
+  await flush(60);
+  assert.strictEqual(label.textContent, "Kept", "polling session refresh updates Keep to Kept");
+  assert(String(btn.getAttribute("title") || "").includes("fallback-chat"), "kept slug updated in title");
+
+  keptAs = "";
+  presence.fn();
+  await flush(60);
+  assert.strictEqual(label.textContent, "Keep", "polling session refresh clears Kept after unkeep");
 });
 
 test("Keep UI: realtime keep event updates header without stealing focus", async (assert) => {

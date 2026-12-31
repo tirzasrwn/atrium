@@ -67,7 +67,8 @@
     inviteToken: "",
     keptAs: "",
     keepDialog: null,
-    keepBusy: false
+    keepBusy: false,
+    keepRequest: 0
   };
 
   var $ = function (id) { return document.getElementById(id); };
@@ -1702,8 +1703,9 @@
     if (focusNode && typeof focusNode.focus === "function") focusNode.focus();
   };
 
-  var closeKeepModal = function () {
+  var closeKeepModal = function (force) {
     if (!state.keepDialog) return;
+    if (state.keepBusy && !force) return;
     var kind = state.keepDialog;
     state.keepDialog = null;
     state.keepBusy = false;
@@ -1715,6 +1717,10 @@
     if (submit) submit.disabled = false;
     var confirm = $("unkeep-confirm");
     if (confirm) confirm.disabled = false;
+    var keepCancel = $("keep-cancel");
+    if (keepCancel) keepCancel.disabled = false;
+    var unkeepCancel = $("unkeep-cancel");
+    if (unkeepCancel) unkeepCancel.disabled = false;
     setInert($("app"), false);
     var btn = $("keep-btn");
     if (btn && typeof btn.focus === "function") btn.focus();
@@ -1738,17 +1744,22 @@
       if (typeof input.focus === "function") input.focus();
       return;
     }
+    var token = ++state.keepRequest;
     state.keepBusy = true;
     var submit = $("keep-submit");
     if (submit) submit.disabled = true;
+    var keepCancel = $("keep-cancel");
+    if (keepCancel) keepCancel.disabled = true;
     setKeepError("keep-error", "");
     try {
       var data = await api(API.keep, jsonInit({ name: name }));
+      if (state.keepRequest !== token || state.keepDialog !== "keep") return;
       var slug = data && typeof data.kept_as === "string" && data.kept_as ? data.kept_as : name;
       state.keptAs = slug;
       renderKeep();
-      closeKeepModal();
+      closeKeepModal(true);
     } catch (err) {
+      if (state.keepRequest !== token || state.keepDialog !== "keep") return;
       var message = err && err.message ? err.message : "Could not keep this chat.";
       if (err && err.code === "invalid_name") {
         message = keepNameError("invalid");
@@ -1756,30 +1767,41 @@
       setKeepError("keep-error", message);
       if (typeof input.focus === "function") input.focus();
     } finally {
-      state.keepBusy = false;
-      if (submit) submit.disabled = false;
+      if (state.keepRequest === token) {
+        state.keepBusy = false;
+        if (submit) submit.disabled = false;
+        if (keepCancel) keepCancel.disabled = false;
+      }
     }
   };
 
   var submitUnkeepModal = async function () {
     if (state.keepDialog !== "unkeep" || state.keepBusy) return;
+    var token = ++state.keepRequest;
     state.keepBusy = true;
     var confirm = $("unkeep-confirm");
     if (confirm) confirm.disabled = true;
+    var unkeepCancel = $("unkeep-cancel");
+    if (unkeepCancel) unkeepCancel.disabled = true;
     setKeepError("unkeep-error", "");
     try {
       var headers = {};
       if (state.csrf) headers["X-CSRF-Token"] = state.csrf;
       await api(API.keep, { method: "DELETE", headers: headers });
+      if (state.keepRequest !== token || state.keepDialog !== "unkeep") return;
       state.keptAs = "";
       renderKeep();
-      closeKeepModal();
+      closeKeepModal(true);
     } catch (err) {
+      if (state.keepRequest !== token || state.keepDialog !== "unkeep") return;
       setKeepError("unkeep-error", err && err.message ? err.message : "Could not stop keeping this chat.");
       if (confirm && typeof confirm.focus === "function") confirm.focus();
     } finally {
-      state.keepBusy = false;
-      if (confirm) confirm.disabled = false;
+      if (state.keepRequest === token) {
+        state.keepBusy = false;
+        if (confirm) confirm.disabled = false;
+        if (unkeepCancel) unkeepCancel.disabled = false;
+      }
     }
   };
 
@@ -1795,16 +1817,16 @@
       void submitKeepModal();
     });
     var keepCancel = $("keep-cancel");
-    if (keepCancel) keepCancel.addEventListener("click", closeKeepModal);
+    if (keepCancel) keepCancel.addEventListener("click", function () { closeKeepModal(false); });
     var unkeepCancel = $("unkeep-cancel");
-    if (unkeepCancel) unkeepCancel.addEventListener("click", closeKeepModal);
+    if (unkeepCancel) unkeepCancel.addEventListener("click", function () { closeKeepModal(false); });
     var confirm = $("unkeep-confirm");
     if (confirm) confirm.addEventListener("click", function () { void submitUnkeepModal(); });
     document.addEventListener("keydown", function (ev) {
       if (!state.keepDialog) return;
       if (ev.key === "Escape") {
         if (ev.preventDefault) ev.preventDefault();
-        closeKeepModal();
+        if (!state.keepBusy) closeKeepModal(false);
         return;
       }
       if (ev.key !== "Tab") return;
@@ -1928,6 +1950,7 @@
     state.keptAs = "";
     state.keepDialog = null;
     state.keepBusy = false;
+    state.keepRequest += 1;
     state.lastMentionId = null;
     clearReplyTo();
     hideMentionMenu();
@@ -1964,6 +1987,10 @@
     if (keepSubmit) keepSubmit.disabled = false;
     var unkeepConfirm = $("unkeep-confirm");
     if (unkeepConfirm) unkeepConfirm.disabled = false;
+    var keepCancel = $("keep-cancel");
+    if (keepCancel) keepCancel.disabled = false;
+    var unkeepCancel = $("unkeep-cancel");
+    if (unkeepCancel) unkeepCancel.disabled = false;
     renderKeep();
     setInert($("app"), false);
     state.leaving = false;
@@ -2251,6 +2278,8 @@
       else updateReadReceipts();
     } catch (err) {
       void err;
+    } finally {
+      if (state.polling) void refreshSession();
     }
   };
 
