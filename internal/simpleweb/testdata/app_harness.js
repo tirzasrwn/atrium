@@ -64,6 +64,18 @@ function makeElement(tag, id, doc) {
       if (child) child.parentNode = null;
       return child;
     },
+    replaceChild(newChild, oldChild) {
+      const i = this.children.indexOf(oldChild);
+      if (i < 0) return oldChild;
+      if (oldChild) oldChild.parentNode = null;
+      if (newChild && newChild.parentNode) {
+        const j = this.children.indexOf(newChild);
+        if (j >= 0) this.children.splice(j, 1);
+      }
+      this.children.splice(i, 1, newChild);
+      if (newChild) newChild.parentNode = this;
+      return oldChild;
+    },
     setAttribute(name, value) { attrs[name] = String(value); },
     getAttribute(name) {
       return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null;
@@ -196,7 +208,7 @@ async function createApp(options) {
     getElementById(id) {
       if (!doc.elements.has(id)) {
         const e = makeElement("div", id, doc);
-        if (["join-view", "room-view", "reply-bar", "mention-menu", "typing-indicator", "mention-badge", "read-only-note", "diagram-modal", "keep-modal", "unkeep-modal", "keep-error", "unkeep-error"].includes(id)) {
+        if (["join-view", "room-view", "reply-bar", "mention-menu", "typing-indicator", "mention-badge", "read-only-note", "diagram-modal", "keep-modal", "unkeep-modal", "keep-error", "unkeep-error", "delete-modal", "delete-error"].includes(id)) {
           e.hidden = true;
         }
         if (id === "diagram-modal") {
@@ -233,6 +245,8 @@ async function createApp(options) {
     waitCalls: [],
     historyCalls: [],
     messageCalls: [],
+    editCalls: [],
+    deleteCalls: [],
     leaveCalls: [],
     keepCalls: [],
     historyPlan: [],
@@ -281,6 +295,23 @@ async function createApp(options) {
       env.waitCalls.push({ path, options: fetchOptions });
       if (opts.waitHandler) return opts.waitHandler(env, path, fetchOptions);
       return Promise.resolve(fakeResponse({ messages: [] }));
+    }
+    if (path.indexOf("/api/v1/messages/") === 0) {
+      const method = fetchOptions && fetchOptions.method;
+      let parsedBody = null;
+      if (fetchOptions && typeof fetchOptions.body === "string") {
+        try { parsedBody = JSON.parse(fetchOptions.body); } catch (err) { void err; }
+      }
+      if (method === "PATCH") {
+        env.editCalls.push({ path, options: fetchOptions, body: parsedBody });
+        if (opts.editHandler) return Promise.resolve(opts.editHandler(env, path, fetchOptions, parsedBody));
+        return Promise.resolve(fakeResponse({ ok: true }));
+      }
+      if (method === "DELETE") {
+        env.deleteCalls.push({ path, options: fetchOptions });
+        if (opts.deleteHandler) return Promise.resolve(opts.deleteHandler(env, path, fetchOptions));
+        return Promise.resolve(fakeResponse({ ok: true }));
+      }
     }
     if (path.indexOf("/api/v1/messages") === 0) {
       if (fetchOptions && fetchOptions.method === "POST") {
@@ -1886,6 +1917,443 @@ test("Keep UI: realtime keep event updates header without stealing focus", async
   env.emit({ type: "keep" });
   await flush();
   assert.strictEqual(label.textContent, "Keep", "omitted kept_as also clears kept state");
+});
+
+
+function rawMsg(id, seq, fromID, from, body, extra) {
+  return Object.assign({
+    id,
+    seq,
+    from_id: fromID,
+    from,
+    from_kind: fromID.indexOf("agt_") === 0 ? "agent" : "human",
+    body,
+    created_at: "2026-12-18T00:00:00Z"
+  }, extra || {});
+}
+
+function liveMsg(env, mid) {
+  const feed = env.doc.getElementById("feed");
+  return feed.querySelectorAll(".msg").find((n) => n.getAttribute("data-mid") === mid) || null;
+}
+
+test("Edit UI: own human message shows Edit/Delete buttons with accessible labels; others do not", async (assert) => {
+  const env = await createApp({
+    historyMessages: [
+      rawMsg("m1", 1, "hum_me", "Me", "mine"),
+      rawMsg("m2", 2, "hum_a", "Alice", "theirs"),
+      rawMsg("m3", 3, "agt_b", "Bot", "agent text"),
+      rawMsg("m4", 4, "hum_me", "Me", "", { deleted_at: "2026-12-18T00:10:00Z" })
+    ]
+  });
+  await flush(30);
+  const feed = env.doc.getElementById("feed");
+  const own = liveMsg(env, "m1");
+  const editBtn = own.querySelectorAll(".edit-btn")[0];
+  const deleteBtn = own.querySelectorAll(".delete-btn")[0];
+  assert(!!editBtn && !!deleteBtn, "own message has edit and delete buttons");
+  assert.strictEqual(editBtn.tagName, "BUTTON", "edit is a real button");
+  assert.strictEqual(deleteBtn.tagName, "BUTTON", "delete is a real button");
+  assert.strictEqual(editBtn.getAttribute("aria-label"), "Edit message", "edit aria-label");
+  assert.strictEqual(deleteBtn.getAttribute("aria-label"), "Delete message", "delete aria-label");
+  assert(!!editBtn.getAttribute("title"), "edit title tooltip");
+  assert(!!deleteBtn.getAttribute("title"), "delete title tooltip");
+  const editIcon = editBtn.querySelectorAll(".icon")[0];
+  assert(!!editIcon && editIcon.getAttribute("aria-hidden") === "true", "edit icon is decorative");
+  assert.strictEqual(editIcon.textContent, "\uf040", "edit uses pencil glyph");
+  const deleteIcon = deleteBtn.querySelectorAll(".icon")[0];
+  assert(!!deleteIcon && deleteIcon.getAttribute("aria-hidden") === "true", "delete icon is decorative");
+  assert.strictEqual(deleteIcon.textContent, "\uf1f8", "delete uses trash glyph");
+  ["m2", "m3", "m4"].forEach((mid) => {
+    const node = liveMsg(env, mid);
+    assert.strictEqual(node.querySelectorAll(".edit-btn").length, 0, mid + " has no edit button");
+    assert.strictEqual(node.querySelectorAll(".delete-btn").length, 0, mid + " has no delete button");
+  });
+});
+
+test("Edit UI: Edit opens labelled textarea prefilled; Cancel, Escape, and blur restore focus", async (assert) => {
+  const env = await createApp({
+    historyMessages: [
+      rawMsg("m1", 1, "hum_me", "Me", "original line 1\nline 2"),
+      rawMsg("m2", 2, "hum_me", "Me", "second own")
+    ]
+  });
+  await flush(30);
+  liveMsg(env, "m1").querySelectorAll(".edit-btn")[0].click();
+  await flush(10);
+  let form = env.doc.getElementById("feed").querySelectorAll(".edit-form")[0];
+  assert(!!form, "edit form opens");
+  const label = form.querySelectorAll("label")[0];
+  const textarea = form.querySelectorAll(".edit-input")[0];
+  assert(!!label && !!textarea, "edit form has label and textarea");
+  assert.strictEqual(label.getAttribute("for"), textarea.id, "label points at textarea");
+  assert(String(textOf(label)).toLowerCase().includes("edit"), "label names edit field");
+  assert.strictEqual(textarea.value, "original line 1\nline 2", "textarea prefilled with raw body");
+  assert.strictEqual(env.doc.activeElement, textarea, "focus moves to textarea");
+  assert.strictEqual(textarea.selectionStart, textarea.value.length, "caret at end start");
+  assert.strictEqual(textarea.selectionEnd, textarea.value.length, "caret at end");
+  const saveBtn = form.querySelectorAll(".save-btn")[0];
+  const cancelBtn = form.querySelectorAll(".cancel-btn")[0];
+  assert(textOf(saveBtn) === "Save" && textOf(cancelBtn) === "Cancel", "Save and Cancel buttons present");
+
+  cancelBtn.click();
+  await flush(10);
+  assert.strictEqual(env.doc.getElementById("feed").querySelectorAll(".edit-form").length, 0, "Cancel closes editor");
+  assert(env.feedText().includes("original line 1"), "Cancel restores original body");
+  assert.strictEqual(env.doc.activeElement, liveMsg(env, "m1").querySelectorAll(".edit-btn")[0], "Cancel returns focus to edit button");
+  assert.strictEqual(env.editCalls.length, 0, "Cancel does not PATCH");
+
+  liveMsg(env, "m1").querySelectorAll(".edit-btn")[0].click();
+  await flush(10);
+  form = env.doc.getElementById("feed").querySelectorAll(".edit-form")[0];
+  const textarea2 = form.querySelectorAll(".edit-input")[0];
+  textarea2.dispatchEvent("keydown", { key: "Escape", preventDefault() {} });
+  await flush(10);
+  assert.strictEqual(env.doc.getElementById("feed").querySelectorAll(".edit-form").length, 0, "Escape closes editor");
+  assert.strictEqual(env.doc.activeElement, liveMsg(env, "m1").querySelectorAll(".edit-btn")[0], "Escape returns focus to edit button");
+  assert.strictEqual(env.editCalls.length, 0, "Escape does not PATCH");
+
+  liveMsg(env, "m1").querySelectorAll(".edit-btn")[0].click();
+  await flush(10);
+  form = env.doc.getElementById("feed").querySelectorAll(".edit-form")[0];
+  form.dispatchEvent("focusout", { relatedTarget: env.doc.getElementById("chat-input") });
+  await flush(10);
+  assert.strictEqual(env.doc.getElementById("feed").querySelectorAll(".edit-form").length, 0, "blur outside closes editor");
+  assert.strictEqual(env.doc.activeElement, liveMsg(env, "m1").querySelectorAll(".edit-btn")[0], "blur returns focus to edit button");
+  assert.strictEqual(env.editCalls.length, 0, "blur does not PATCH");
+
+  // Starting another edit cancels the previous one without saving.
+  liveMsg(env, "m1").querySelectorAll(".edit-btn")[0].click();
+  await flush(10);
+  liveMsg(env, "m2").querySelectorAll(".edit-btn")[0].click();
+  await flush(10);
+  assert.strictEqual(env.doc.getElementById("feed").querySelectorAll(".edit-form").length, 1, "only one editor open");
+  assert.strictEqual(env.doc.getElementById("feed").querySelectorAll(".edit-form")[0].querySelectorAll(".edit-input")[0].value, "second own", "second edit is active");
+  assert(env.feedText().includes("original line 1"), "previous message restored after implicit cancel");
+  assert.strictEqual(env.editCalls.length, 0, "switching edits does not save the previous one");
+});
+
+test("Edit UI: Save PATCHes with CSRF, disables buttons while saving, renders edited label, returns focus", async (assert) => {
+  const pending = { resolve: null };
+  const env = await createApp({
+    historyMessages: [rawMsg("m1", 1, "hum_me", "Me", "before")],
+    editHandler: (e, path, opts, parsed) => {
+      pending.path = path;
+      pending.opts = opts;
+      pending.parsed = parsed;
+      return new Promise((resolve) => { pending.resolve = () => resolve(fakeResponse({
+        id: "m1", seq: 1, from_id: "hum_me", from: "Me", from_kind: "human",
+        body: parsed.body, created_at: "2026-12-18T00:00:00Z", edited_at: "2026-12-18T01:02:03Z"
+      })); });
+    }
+  });
+  await flush(30);
+  liveMsg(env, "m1").querySelectorAll(".edit-btn")[0].click();
+  await flush(10);
+  const form = env.doc.getElementById("feed").querySelectorAll(".edit-form")[0];
+  const textarea = form.querySelectorAll(".edit-input")[0];
+  const saveBtn = form.querySelectorAll(".save-btn")[0];
+  const cancelBtn = form.querySelectorAll(".cancel-btn")[0];
+  textarea.value = "  after  ";
+  saveBtn.click();
+  await flush(5);
+  assert.strictEqual(env.editCalls.length, 1, "one PATCH sent");
+  assert.strictEqual(saveBtn.disabled, true, "Save disabled while saving");
+  assert.strictEqual(cancelBtn.disabled, true, "Cancel disabled while saving");
+  assert.strictEqual(pending.path, "/api/v1/messages/m1", "PATCH path uses message id");
+  assert.strictEqual(pending.opts.method, "PATCH", "PATCH method used");
+  assert.strictEqual(pending.opts.headers["Content-Type"], "application/json", "PATCH sends JSON content type");
+  assert.strictEqual(pending.opts.headers["X-CSRF-Token"], "csrf-test", "PATCH sends CSRF header");
+  assert.strictEqual(pending.parsed.body, "after", "body trimmed before PATCH");
+  pending.resolve();
+  await flush(30);
+  assert.strictEqual(env.doc.getElementById("feed").querySelectorAll(".edit-form").length, 0, "editor closes after save");
+  assert(!env.feedText().includes("before"), "old body replaced");
+  assert(env.feedText().includes("after"), "new body rendered");
+  const edited = env.doc.getElementById("feed").querySelectorAll(".msg-edited")[0];
+  assert(!!edited, "edited label rendered");
+  assert.strictEqual(textOf(edited), "edited", "edited label text");
+  assert.strictEqual(edited.getAttribute("title"), new Date("2026-12-18T01:02:03Z").toLocaleString(), "edited title is human-readable timestamp");
+  assert.strictEqual(env.doc.activeElement, liveMsg(env, "m1"), "focus returns to edited message");
+});
+
+test("Edit UI: empty and failed saves keep editor open with inline error and original state", async (assert) => {
+  const env = await createApp({
+    historyMessages: [rawMsg("m1", 1, "hum_me", "Me", "before")],
+    editHandler: () => Promise.resolve(fakeResponse({ code: "boom", message: "save failed" }, 500))
+  });
+  await flush(30);
+  liveMsg(env, "m1").querySelectorAll(".edit-btn")[0].click();
+  await flush(10);
+  let form = env.doc.getElementById("feed").querySelectorAll(".edit-form")[0];
+  let textarea = form.querySelectorAll(".edit-input")[0];
+  textarea.value = "changed";
+  form.querySelectorAll(".save-btn")[0].click();
+  await flush(30);
+  assert.strictEqual(env.editCalls.length, 1, "failed save attempted once");
+  form = env.doc.getElementById("feed").querySelectorAll(".edit-form")[0];
+  assert(!!form, "editor stays open after failed save");
+  const error = form.querySelectorAll(".edit-error")[0];
+  assert(!!error && error.hidden === false, "inline error visible after failed save");
+  assert(textOf(error).includes("save failed"), "server error text shown inline");
+  textarea = form.querySelectorAll(".edit-input")[0];
+  assert.strictEqual(textarea.value, "changed", "draft preserved after failed save");
+  assert.strictEqual(form.querySelectorAll(".save-btn")[0].disabled, false, "Save re-enabled after failure");
+
+  textarea.value = "   ";
+  form.querySelectorAll(".save-btn")[0].click();
+  await flush(10);
+  assert.strictEqual(env.editCalls.length, 1, "empty save does not PATCH");
+  form = env.doc.getElementById("feed").querySelectorAll(".edit-form")[0];
+  assert(!!form, "editor stays open after empty save");
+  assert(form.querySelectorAll(".edit-error")[0].hidden === false, "empty save shows inline error");
+  assert(textOf(form.querySelectorAll(".edit-error")[0]).toLowerCase().includes("body"), "error mentions message body");
+
+  form.querySelectorAll(".cancel-btn")[0].click();
+  await flush(10);
+  assert(env.feedText().includes("before"), "original message unchanged after rejected saves");
+});
+
+test("Delete UI: dialog opens with semantics, Cancel/Escape close, confirm DELETEs and shows tombstone", async (assert) => {
+  const env = await createApp({
+    historyMessages: [rawMsg("m1", 1, "hum_me", "Me", "bye secret")],
+    deleteHandler: () => Promise.resolve(fakeResponse({
+      id: "m1", seq: 1, from_id: "hum_me", from: "Me", from_kind: "human",
+      body: "", created_at: "2026-12-18T00:00:00Z", deleted_at: "2026-12-19T00:00:00Z"
+    }))
+  });
+  await flush(30);
+  const modal = env.doc.getElementById("delete-modal");
+  const app = env.doc.getElementById("app");
+  const cancelBtn = env.doc.getElementById("delete-cancel");
+  const confirmBtn = env.doc.getElementById("delete-confirm");
+  liveMsg(env, "m1").querySelectorAll(".delete-btn")[0].click();
+  await flush(5);
+  assert.strictEqual(modal.hidden, false, "delete dialog opens");
+  assert(app.getAttribute("inert") !== null, "app inert while delete dialog open");
+  assert.strictEqual(env.doc.activeElement, cancelBtn, "safe Cancel gets initial focus");
+
+  // Focus trap.
+  cancelBtn.focus();
+  env.docEvent("keydown", { key: "Tab", shiftKey: false, preventDefault() {} });
+  assert.strictEqual(env.doc.activeElement, confirmBtn, "Tab moves to Delete");
+  env.docEvent("keydown", { key: "Tab", shiftKey: false, preventDefault() {} });
+  assert.strictEqual(env.doc.activeElement, cancelBtn, "Tab wraps to Cancel");
+  env.docEvent("keydown", { key: "Tab", shiftKey: true, preventDefault() {} });
+  assert.strictEqual(env.doc.activeElement, confirmBtn, "Shift+Tab wraps to Delete");
+
+  cancelBtn.click();
+  await flush(5);
+  assert.strictEqual(modal.hidden, true, "Cancel closes dialog");
+  assert.strictEqual(app.getAttribute("inert"), null, "inert removed");
+  assert.strictEqual(env.doc.activeElement, liveMsg(env, "m1").querySelectorAll(".delete-btn")[0], "Cancel returns focus to delete trigger");
+  assert.strictEqual(env.deleteCalls.length, 0, "Cancel does not call DELETE");
+
+  liveMsg(env, "m1").querySelectorAll(".delete-btn")[0].click();
+  env.docEvent("keydown", { key: "Escape", preventDefault() {} });
+  await flush(5);
+  assert.strictEqual(modal.hidden, true, "Escape closes dialog");
+  assert.strictEqual(env.doc.activeElement, liveMsg(env, "m1").querySelectorAll(".delete-btn")[0], "Escape returns focus to delete trigger");
+  assert.strictEqual(env.deleteCalls.length, 0, "Escape does not call DELETE");
+
+  liveMsg(env, "m1").querySelectorAll(".delete-btn")[0].click();
+  confirmBtn.click();
+  await flush(30);
+  assert.strictEqual(env.deleteCalls.length, 1, "confirm sends one DELETE");
+  assert.strictEqual(env.deleteCalls[0].path, "/api/v1/messages/m1", "DELETE path uses message id");
+  assert.strictEqual(env.deleteCalls[0].options.method, "DELETE", "DELETE method");
+  assert.strictEqual(env.deleteCalls[0].options.headers["X-CSRF-Token"], "csrf-test", "DELETE sends CSRF header");
+  assert.strictEqual(modal.hidden, true, "dialog closes after confirmed delete");
+  assert.strictEqual(app.getAttribute("inert"), null, "inert cleared after confirmed delete");
+  const tomb = liveMsg(env, "m1");
+  assert(!!tomb, "tombstone keeps message slot");
+  assert(env.feedText().includes("This message was deleted"), "tombstone text shown");
+  assert.strictEqual(textOf(tomb.querySelectorAll(".msg-tombstone")[0]), "This message was deleted", "tombstone line text");
+  const deletedLabel = tomb.querySelectorAll(".msg-deleted")[0];
+  assert(!!deletedLabel && textOf(deletedLabel) === "deleted", "deleted label shown with tombstone");
+  assert.strictEqual(tomb.querySelectorAll(".edit-btn").length, 0, "deleted message hides edit");
+  assert.strictEqual(tomb.querySelectorAll(".delete-btn").length, 0, "deleted message hides delete");
+  assert.strictEqual(tomb.querySelectorAll(".reply-btn").length, 0, "deleted message hides reply");
+  assert.strictEqual(tomb.querySelectorAll(".attachment").length, 0, "deleted message hides attachment");
+  assert(!env.feedText().includes("bye secret"), "deleted body removed from UI");
+  assert.strictEqual(env.doc.activeElement, tomb, "focus lands on tombstone after actions removed");
+});
+
+test("Delete UI: failed delete keeps dialog open with error text", async (assert) => {
+  const env = await createApp({
+    historyMessages: [rawMsg("m1", 1, "hum_me", "Me", "keep me")],
+    deleteHandler: () => Promise.resolve(fakeResponse({ code: "boom", message: "delete failed" }, 500))
+  });
+  await flush(30);
+  liveMsg(env, "m1").querySelectorAll(".delete-btn")[0].click();
+  env.doc.getElementById("delete-confirm").click();
+  await flush(30);
+  const modal = env.doc.getElementById("delete-modal");
+  assert.strictEqual(modal.hidden, false, "dialog stays open on failure");
+  const error = env.doc.getElementById("delete-error");
+  assert(error.hidden === false && textOf(error).includes("delete failed"), "delete error shown as text");
+  assert.strictEqual(env.doc.getElementById("delete-confirm").disabled, false, "Delete re-enabled after failure");
+  assert(env.feedText().includes("keep me"), "message not tombstoned on failed delete");
+});
+
+test("Delete UI: reply quote shows tombstone text and jump still works; deleted attachment hidden", async (assert) => {
+  const env = await createApp({
+    historyMessages: [
+      rawMsg("m1", 1, "hum_me", "Me", "", {
+        deleted_at: "2026-12-18T00:10:00Z",
+        attachment: { id: "f_secret", name: "secret.txt", size: 5, mime: "text/plain" }
+      }),
+      rawMsg("m2", 2, "hum_a", "Alice", "quoting", {
+        reply_to: { id: "m1", from: "Me", from_kind: "human", body: "", attachment: { id: "f_secret", name: "secret.txt", size: 5, mime: "text/plain" }, deleted: true }
+      })
+    ]
+  });
+  await flush(30);
+  const feed = env.doc.getElementById("feed");
+  const tomb = liveMsg(env, "m1");
+  assert.strictEqual(feed.querySelectorAll(".attachment").length, 0, "deleted attachment card is not rendered");
+  assert.strictEqual(tomb.querySelectorAll(".edit-btn").length, 0, "deleted own message has no edit action");
+  assert.strictEqual(tomb.querySelectorAll(".delete-btn").length, 0, "deleted own message has no delete action");
+  assert.strictEqual(tomb.querySelectorAll(".reply-btn").length, 0, "deleted message has no reply action");
+  const quote = liveMsg(env, "m2").querySelectorAll(".reply-quote")[0];
+  assert(!!quote, "reply quote rendered");
+  const quoteBody = quote.querySelectorAll(".reply-quote-body")[0];
+  assert.strictEqual(textOf(quoteBody), "This message was deleted", "deleted reply quote shows tombstone text");
+  quote.click();
+  assert(tomb.classList.contains("msg-flash"), "jump to deleted target flashes tombstone");
+});
+
+test("message_update: edit replaces bubble in place without scroll jump or focus loss; unknown id ignored", async (assert) => {
+  const env = await createApp({
+    historyMessages: [
+      rawMsg("m1", 1, "hum_me", "Me", "one"),
+      rawMsg("m2", 2, "hum_a", "Alice", "two")
+    ]
+  });
+  await flush(30);
+  const feed = env.doc.getElementById("feed");
+  feed.scrollHeight = 1000;
+  feed.clientHeight = 400;
+  feed.scrollTop = 120;
+  const input = env.doc.getElementById("chat-input");
+  input.focus();
+  const oldNode = liveMsg(env, "m1");
+  const sibling = liveMsg(env, "m2");
+  env.emit({
+    type: "message_update",
+    message: rawMsg("m1", 1, "hum_me", "Me", "one edited", { edited_at: "2026-12-18T02:00:00Z" })
+  });
+  await flush(30);
+  assert.strictEqual(feed.scrollTop, 120, "scroll position preserved on in-place update");
+  assert.strictEqual(env.doc.activeElement, input, "focus outside bubble preserved");
+  const nextNode = liveMsg(env, "m1");
+  assert(!!nextNode && nextNode !== oldNode, "target bubble re-rendered");
+  assert.strictEqual(liveMsg(env, "m2"), sibling, "sibling bubble untouched (no full feed rebuild)");
+  assert(env.feedText().includes("one edited"), "edited body rendered from event");
+  assert.strictEqual(textOf(nextNode.querySelectorAll(".msg-edited")[0]), "edited", "edited label shown from event");
+  assert.strictEqual(nextNode.querySelectorAll(".msg-edited")[0].getAttribute("title"), new Date("2026-12-18T02:00:00Z").toLocaleString(), "edited timestamp title");
+
+  const beforeText = env.feedText();
+  env.emit({
+    type: "message_update",
+    message: rawMsg("m_missing", 99, "hum_me", "Me", "ghost", { edited_at: "2026-12-18T02:01:00Z" })
+  });
+  await flush(10);
+  assert.strictEqual(env.feedText(), beforeText, "unknown message update ignored");
+  assert.strictEqual(feed.querySelectorAll(".msg").length, 2, "unknown update does not add a bubble");
+  assert.strictEqual(liveMsg(env, "m1"), nextNode, "unknown update does not re-render existing bubbles");
+});
+
+test("message_update: remote edit keeps local draft, local save wins; remote delete closes editor", async (assert) => {
+  const env = await createApp({
+    historyMessages: [rawMsg("m1", 1, "hum_me", "Me", "original")],
+    editHandler: (e, path, opts, parsed) => Promise.resolve(fakeResponse(
+      rawMsg("m1", 1, "hum_me", "Me", parsed.body, { edited_at: "2026-12-18T02:00:00Z" })
+    ))
+  });
+  await flush(30);
+  liveMsg(env, "m1").querySelectorAll(".edit-btn")[0].click();
+  await flush(10);
+  let textarea = env.doc.getElementById("feed").querySelectorAll(".edit-input")[0];
+  textarea.value = "local draft";
+  textarea.dispatchEvent("input", {});
+  assert.strictEqual(env.doc.activeElement, textarea, "editor focused");
+  env.emit({
+    type: "message_update",
+    message: rawMsg("m1", 1, "hum_me", "Me", "remote edit", { edited_at: "2026-12-18T01:30:00Z" })
+  });
+  await flush(20);
+  textarea = env.doc.getElementById("feed").querySelectorAll(".edit-input")[0];
+  assert(!!textarea, "editor stays open while editing after remote edit");
+  assert.strictEqual(textarea.value, "local draft", "local draft preserved after remote edit");
+  assert.strictEqual(env.doc.activeElement, textarea, "focus stays in editor");
+  env.doc.getElementById("feed").querySelectorAll(".edit-form")[0].querySelectorAll(".save-btn")[0].click();
+  await flush(30);
+  assert.strictEqual(env.editCalls.length, 1, "local save PATCHes");
+  assert(env.editCalls[0].body.body === "local draft", "local draft sent");
+  assert(env.feedText().includes("local draft"), "local save wins in UI");
+  assert(!env.feedText().includes("remote edit"), "remote edit overwritten by local save");
+
+  liveMsg(env, "m1").querySelectorAll(".edit-btn")[0].click();
+  await flush(10);
+  textarea = env.doc.getElementById("feed").querySelectorAll(".edit-input")[0];
+  textarea.value = "draft before remote delete";
+  env.emit({
+    type: "message_update",
+    message: rawMsg("m1", 1, "hum_me", "Me", "", { deleted_at: "2026-12-18T03:00:00Z" })
+  });
+  await flush(30);
+  assert.strictEqual(env.doc.getElementById("feed").querySelectorAll(".edit-form").length, 0, "remote delete closes editor");
+  assert.strictEqual(env.doc.getElementById("feed").querySelectorAll(".edit-input").length, 0, "textarea removed");
+  assert(env.feedText().includes("This message was deleted"), "remote delete shows tombstone");
+  assert.strictEqual(textOf(liveMsg(env, "m1").querySelectorAll(".msg-deleted")[0]), "deleted", "deleted label shown");
+  assert.strictEqual(env.doc.activeElement, liveMsg(env, "m1"), "focus lands on tombstone after remote delete");
+  assert.strictEqual(env.editCalls.length, 1, "remote delete does not send PATCH");
+});
+
+test("Edit UI: Mermaid message edits as text and re-renders diagram after save; delete removes diagram", async (assert) => {
+  const calls = { render: [] };
+  const mermaidMock = {
+    initialize() {},
+    render(id, src) {
+      calls.render.push(src);
+      return Promise.resolve({ svg: '<svg data-src="' + src.replace(/"/g, "&quot;") + '"></svg>' });
+    }
+  };
+  const original = "before\n\n```mermaid\nflowchart LR\n  A-->B\n```";
+  const env = await createApp({
+    mermaid: mermaidMock,
+    historyMessages: [rawMsg("m1", 1, "hum_me", "Me", original)],
+    editHandler: (e, path, opts, parsed) => Promise.resolve(fakeResponse(
+      rawMsg("m1", 1, "hum_me", "Me", parsed.body, { edited_at: "2026-12-18T02:00:00Z" })
+    ))
+  });
+  await flush(50);
+  const feed = env.doc.getElementById("feed");
+  assert.strictEqual(feed.querySelectorAll(".mermaid-block").length, 1, "initial diagram renders");
+  liveMsg(env, "m1").querySelectorAll(".edit-btn")[0].click();
+  await flush(20);
+  assert.strictEqual(feed.querySelectorAll(".mermaid-block").length, 0, "diagram removed while editing");
+  const textarea = feed.querySelectorAll(".edit-input")[0];
+  assert.strictEqual(textarea.value, original, "raw Mermaid source prefilled in editor");
+  textarea.value = "after\n\n```mermaid\nflowchart LR\n  C-->D\n```";
+  feed.querySelectorAll(".save-btn")[0].click();
+  await flush(80);
+  assert.strictEqual(env.editCalls.length, 1, "Mermaid edit saved");
+  assert.strictEqual(feed.querySelectorAll(".mermaid-block").length, 1, "diagram re-rendered after save");
+  assert(feed.querySelectorAll(".mermaid-diagram").length === 1, "diagram trigger present after save");
+  assert(textOf(feed.querySelectorAll(".mermaid-diagram")[0]).includes("C-->D"), "diagram uses new source");
+  assert(env.feedText().includes("after"), "text around diagram updated");
+  assert(!env.feedText().includes("before"), "old text removed");
+
+  env.emit({
+    type: "message_update",
+    message: rawMsg("m1", 1, "hum_me", "Me", "", { deleted_at: "2026-12-18T03:00:00Z" })
+  });
+  await flush(30);
+  assert.strictEqual(feed.querySelectorAll(".mermaid-block").length, 0, "tombstone removes diagram");
+  assert.strictEqual(feed.querySelectorAll(".mermaid-diagram").length, 0, "no diagram trigger after delete");
+  assert(env.feedText().includes("This message was deleted"), "tombstone shown after diagram delete");
 });
 
 async function main() {

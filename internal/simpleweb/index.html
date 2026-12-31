@@ -115,6 +115,18 @@
   </div>
 </div>
 
+<div id="delete-modal" class="keep-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="delete-modal-title" tabindex="-1">
+  <div class="keep-card">
+    <h2 id="delete-modal-title">Delete this message?</h2>
+    <p class="keep-hint">This message and its attachment will no longer be visible.</p>
+    <p id="delete-error" class="keep-error" role="alert" hidden></p>
+    <div class="keep-actions">
+      <button id="delete-cancel" class="ghost" type="button">Cancel</button>
+      <button id="delete-confirm" class="danger" type="button">Delete</button>
+    </div>
+  </div>
+</div>
+
 <div id="diagram-modal" class="diagram-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="diagram-modal-title" tabindex="-1">
   <h2 id="diagram-modal-title" class="sr-only">Mermaid diagram</h2>
   <div id="diagram-toolbar" class="diagram-toolbar" role="group" aria-label="Diagram controls">
