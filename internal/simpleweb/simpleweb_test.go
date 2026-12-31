@@ -240,6 +240,8 @@ func TestAppCSSLayoutAndTheme(t *testing.T) {
 		".attachment",
 		".attachment-name",
 		".attachment-download",
+		"height: 100vh",
+		"overflow-y: auto",
 		".table-wrap",
 		".msg-body table",
 		".msg-body th",

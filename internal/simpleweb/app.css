@@ -80,7 +80,9 @@
 
 * { box-sizing: border-box; }
 
-html, body { height: 100%; }
+html, body { height: 100%; overflow: hidden; }
+
+#app { height: 100%; }
 
 body {
   margin: 0;
@@ -170,7 +172,10 @@ textarea::placeholder { color: var(--muted); opacity: 1; }
 /* Join view */
 
 #join-view {
+  min-height: 100vh;
   min-height: 100dvh;
+  height: 100%;
+  overflow-y: auto;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -213,7 +218,10 @@ textarea::placeholder { color: var(--muted); opacity: 1; }
 #room-view {
   display: flex;
   flex-direction: column;
+  height: 100vh;
   height: 100dvh;
+  max-height: 100%;
+  overflow: hidden;
 }
 
 #topbar {
