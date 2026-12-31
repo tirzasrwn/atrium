@@ -165,8 +165,10 @@ func New(cfg Config, svc *simple.Service) *Server {
 	return s
 }
 
-// Handler returns the root http.Handler.
-func (s *Server) Handler() http.Handler { return s.mux }
+// Handler returns the root http.Handler with security and cache headers.
+func (s *Server) Handler() http.Handler {
+	return s.securityHeaders(s.cacheHeaders(s.mux))
+}
 
 func (s *Server) routes() {
 	m := s.mux
