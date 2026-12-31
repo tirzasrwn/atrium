@@ -272,7 +272,7 @@ textarea::placeholder { color: var(--muted); opacity: 1; }
 .conn-offline { border-color: var(--danger); }
 .conn-offline::before { background: var(--danger); }
 
-#members-toggle { display: none; font-size: 0.78rem; padding: 6px 10px; }
+#members-toggle { display: inline-block; font-size: 0.78rem; padding: 6px 10px; }
 
 .mention-badge {
   font-size: 0.7rem;
@@ -768,7 +768,12 @@ textarea::placeholder { color: var(--muted); opacity: 1; }
   background: var(--panel);
 }
 .members-head h2 { margin: 0; font-size: 0.86rem; font-weight: 650; color: var(--text); }
-#members-close { display: none; font-size: 0.72rem; padding: 5px 10px; min-height: 30px; }
+#members-close { display: inline-block; font-size: 0.72rem; padding: 5px 10px; min-height: 30px; }
+
+@media (min-width: 901px) {
+  body.members-hidden #layout { grid-template-columns: minmax(0, 1fr); }
+  body.members-hidden #members-panel { display: none; }
+}
 
 #members-list {
   list-style: none;

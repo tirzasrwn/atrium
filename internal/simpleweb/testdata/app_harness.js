@@ -280,7 +280,9 @@ async function createApp(options) {
     crypto: {},
     addEventListener(type, fn) { (winListeners[type] || (winListeners[type] = [])).push(fn); },
     confirm() { return true; },
-    matchMedia() { return { matches: false }; },
+    matchMedia(query) {
+      return { matches: !!(opts.mobile && String(query).indexOf("900px") >= 0) };
+    },
     mermaid: opts.mermaid || null
   };
 
@@ -1041,6 +1043,39 @@ test("MD-table: escaped pipe, code pipe, and malformed separators", async (asser
   assert(textOf(tds[0]).includes("a|b"), "pipe inside inline code preserved");
   assert(textOf(tds[1]).includes("x | y"), "escaped pipe preserved");
   assert(textOf(feed).includes("not a separator"), "malformed table stays paragraph text");
+});
+
+test("members panel: desktop toggle hides/shows via body class and cookie", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  const toggle = env.doc.getElementById("members-toggle");
+  const closeBtn = env.doc.getElementById("members-close");
+  const body = env.doc.body;
+  assert(!body.classList.contains("members-hidden"), "panel visible by default on desktop");
+  assert.strictEqual(toggle.getAttribute("aria-expanded"), "true", "toggle initially expanded");
+  toggle.dispatchEvent("click", {});
+  assert(body.classList.contains("members-hidden"), "toggle hides panel");
+  assert.strictEqual(toggle.getAttribute("aria-expanded"), "false", "aria-expanded false after hide");
+  assert.strictEqual(toggle.getAttribute("aria-label"), "Show members", "label updates to show");
+  assert(String(env.doc.cookie).includes("atrium_members_hidden=1"), "hide preference persisted in cookie");
+  toggle.dispatchEvent("click", {});
+  assert(!body.classList.contains("members-hidden"), "toggle shows panel again");
+  assert.strictEqual(toggle.getAttribute("aria-expanded"), "true", "aria-expanded true after show");
+  closeBtn.dispatchEvent("click", {});
+  assert(body.classList.contains("members-hidden"), "close button hides panel too");
+});
+
+test("members panel: mobile toggle keeps bottom-sheet members-open behavior", async (assert) => {
+  const env = await createApp({ historyMessages: [], mobile: true });
+  const toggle = env.doc.getElementById("members-toggle");
+  const body = env.doc.body;
+  assert(!body.classList.contains("members-open"), "mobile sheet starts closed");
+  assert.strictEqual(toggle.getAttribute("aria-expanded"), "false", "mobile toggle starts collapsed");
+  toggle.dispatchEvent("click", {});
+  assert(body.classList.contains("members-open"), "mobile toggle opens sheet");
+  assert(!body.classList.contains("members-hidden"), "mobile toggle does not set desktop hidden class");
+  assert.strictEqual(toggle.getAttribute("aria-expanded"), "true", "mobile toggle expanded");
+  toggle.dispatchEvent("click", {});
+  assert(!body.classList.contains("members-open"), "mobile toggle closes sheet");
 });
 
 async function main() {

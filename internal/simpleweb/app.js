@@ -2039,24 +2039,62 @@
     });
     $("reply-cancel").addEventListener("click", clearReplyTo);
     var toggle = $("members-toggle");
-    var closePanel = function () {
-      document.body.classList.remove("members-open");
-      toggle.setAttribute("aria-expanded", "false");
-      toggle.setAttribute("aria-label", "Show members");
+    var readCookieValue = function (name) {
+      if (typeof document.cookie !== "string") return "";
+      var parts = document.cookie.split(";");
+      for (var i = 0; i < parts.length; i++) {
+        var pair = parts[i].trim().split("=");
+        if (pair[0] === name) return pair.slice(1).join("=");
+      }
+      return "";
     };
+    var writeCookie = function (name, value, maxAge) {
+      if (typeof document.cookie !== "string") return;
+      document.cookie = name + "=" + value + "; Path=/; Max-Age=" + maxAge + "; SameSite=Lax";
+    };
+    var isMobileLayout = function () {
+      return typeof window.matchMedia === "function" && window.matchMedia("(max-width: 900px)").matches;
+    };
+    var updateToggle = function (expanded) {
+      toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+      toggle.setAttribute("aria-label", expanded ? "Hide members" : "Show members");
+      toggle.setAttribute("title", expanded ? "Hide members" : "Show members");
+    };
+    var panelHidden = function () {
+      return document.body.classList.contains("members-hidden");
+    };
+    var closeMobilePanel = function () {
+      document.body.classList.remove("members-open");
+      updateToggle(false);
+    };
+    if (readCookieValue("atrium_members_hidden") === "1") {
+      document.body.classList.add("members-hidden");
+    }
+    updateToggle(isMobileLayout() ? document.body.classList.contains("members-open") : !panelHidden());
     toggle.addEventListener("click", function () {
-      var open = document.body.classList.toggle("members-open");
-      toggle.setAttribute("aria-expanded", open ? "true" : "false");
-      toggle.setAttribute("aria-label", open ? "Hide members" : "Show members");
-      if (open) $("members-close").focus();
+      if (isMobileLayout()) {
+        var open = document.body.classList.toggle("members-open");
+        updateToggle(open);
+        if (open) $("members-close").focus();
+        return;
+      }
+      var hide = document.body.classList.toggle("members-hidden");
+      writeCookie("atrium_members_hidden", hide ? "1" : "0", 31536000);
+      updateToggle(!hide);
     });
     $("members-close").addEventListener("click", function () {
-      closePanel();
+      if (isMobileLayout()) {
+        closeMobilePanel();
+      } else {
+        document.body.classList.add("members-hidden");
+        writeCookie("atrium_members_hidden", "1", 31536000);
+        updateToggle(false);
+      }
       toggle.focus();
     });
     document.addEventListener("keydown", function (ev) {
-      if (ev.key === "Escape" && document.body.classList.contains("members-open")) {
-        closePanel();
+      if (ev.key === "Escape" && isMobileLayout() && document.body.classList.contains("members-open")) {
+        closeMobilePanel();
         toggle.focus();
       }
     });
