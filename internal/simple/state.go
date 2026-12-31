@@ -424,6 +424,150 @@ func writeStateFile(path string, st persistedState) error {
 	return nil
 }
 
+// RehomeState switches the running service to a new state file and blob
+// directory without losing runtime state. An empty newStatePath disables state
+// persistence and keeps blobs in a fresh per-instance temp directory. The new
+// state is written atomically and blobs are copied before the active paths are
+// updated; old files are removed only after the new location is committed. On
+// failure the service stays on its previous location.
+func (s *Service) RehomeState(newStatePath string) error {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return errRoomClosed()
+	}
+	roomID := s.room.ID
+	oldStatePath := s.statePath
+	oldBlobDir := s.blobDir
+	st := s.snapshotStateLocked()
+	rev := s.dirtyRev
+	s.mu.Unlock()
+
+	newBlobDir := blobDirFor(roomID, newStatePath)
+	if newStatePath == "" {
+		newBlobDir = filepath.Join(newBlobDir, newID("inst_"))
+	}
+
+	fail := func(err error) error {
+		if newStatePath != "" && newStatePath != oldStatePath {
+			_ = os.Remove(newStatePath)
+		}
+		if newBlobDir != oldBlobDir {
+			_ = os.RemoveAll(newBlobDir)
+		}
+		s.mu.Lock()
+		s.persistErr = err
+		s.mu.Unlock()
+		s.reportPersistenceError(err)
+		return err
+	}
+
+	if newStatePath != "" {
+		if err := writeStateFileFunc(newStatePath, st); err != nil {
+			return fail(err)
+		}
+	}
+	if newBlobDir != oldBlobDir {
+		if err := copyBlobDir(oldBlobDir, newBlobDir); err != nil {
+			return fail(err)
+		}
+	}
+
+	s.mu.Lock()
+	s.statePath = newStatePath
+	s.blobDir = newBlobDir
+	if s.dirtyRev == rev {
+		s.dirty = false
+		s.persistedRev = rev
+	}
+	s.persistErr = nil
+	s.mu.Unlock()
+
+	if oldStatePath != "" && oldStatePath != newStatePath {
+		_ = os.Remove(oldStatePath)
+	}
+	if oldBlobDir != newBlobDir && oldBlobDir != "" {
+		_ = os.RemoveAll(oldBlobDir)
+	}
+	return nil
+}
+
+// copyBlobDir copies regular files from oldDir into a fresh newDir with 0700
+// directory and 0600 file permissions. A missing oldDir is treated as empty.
+func copyBlobDir(oldDir, newDir string) error {
+	info, err := os.Lstat(oldDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("state: stat blob dir %s: %w", oldDir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("state: blob dir %s is not a regular directory", oldDir)
+	}
+	if err := os.MkdirAll(newDir, 0o700); err != nil {
+		return fmt.Errorf("state: create blob dir %s: %w", newDir, err)
+	}
+	if err := os.Chmod(newDir, 0o700); err != nil {
+		return fmt.Errorf("state: chmod blob dir %s: %w", newDir, err)
+	}
+	entries, err := os.ReadDir(oldDir)
+	if err != nil {
+		return fmt.Errorf("state: read blob dir %s: %w", oldDir, err)
+	}
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			return fmt.Errorf("state: stat blob %s: %w", entry.Name(), err)
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(oldDir, entry.Name()))
+		if err != nil {
+			return fmt.Errorf("state: read blob %s: %w", entry.Name(), err)
+		}
+		dst := filepath.Join(newDir, entry.Name())
+		f, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return fmt.Errorf("state: create blob %s: %w", dst, err)
+		}
+		if err := f.Chmod(0o600); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("state: chmod blob %s: %w", dst, err)
+		}
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("state: write blob %s: %w", dst, err)
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("state: sync blob %s: %w", dst, err)
+		}
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("state: close blob %s: %w", dst, err)
+		}
+	}
+	if err := syncDirectory(newDir); err != nil {
+		return fmt.Errorf("state: sync blob dir %s: %w", newDir, err)
+	}
+	return nil
+}
+
+// PublishKeepEvent broadcasts the room's kept status to all subscribers. An
+// empty keptAs announces that the room is ephemeral again.
+func (s *Service) PublishKeepEvent(keptAs string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.publishLocked(Event{Type: EventKeep, KeptAs: keptAs})
+}
+
 func (s *Service) markStateDirtyLocked() {
 	s.dirty = true
 	s.dirtyRev++

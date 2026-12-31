@@ -60,6 +60,7 @@ const (
 	EventOwner   = "owner"
 	EventTyping  = "typing"
 	EventAck     = "ack"
+	EventKeep    = "keep"
 )
 
 // Kind is a member kind: KindHuman or KindAgent.
@@ -134,6 +135,7 @@ type Event struct {
 	Member  *Member  `json:"member,omitempty"`
 	Notice  string   `json:"notice,omitempty"`
 	Text    string   `json:"text,omitempty"`
+	KeptAs  string   `json:"kept_as,omitempty"`
 }
 
 // ListFilter selects a message range: seq > Since, seq < Before. A zero
