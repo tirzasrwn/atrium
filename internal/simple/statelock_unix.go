@@ -17,16 +17,22 @@ type stateLock struct {
 }
 
 func openLockFile(path string) (*os.File, error) {
-	if info, err := os.Lstat(path); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("state: lock %s is not a regular file", path)
+	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("state: lock %s is not a regular file (symlink)", path)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("state: open lock %s: %w", path, err)
+	}
+	f := os.NewFile(uintptr(fd), path)
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
 		return nil, fmt.Errorf("state: stat lock %s: %w", path, err)
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("state: open lock %s: %w", path, err)
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("state: lock %s is not a regular file", path)
 	}
 	if err := f.Chmod(0o600); err != nil {
 		_ = f.Close()
@@ -97,12 +103,17 @@ func (l *stateLock) release() error {
 	return errors.Join(errUnlock, errClose)
 }
 
-// TryLockStatePath attempts to lock a room state path without blocking. It is
-// used by startup GC to avoid touching active rooms.
-func TryLockStatePath(statePath string) (release func(), acquired bool, err error) {
-	lock, ok, err := tryAcquireStateLock(statePath + ".lock")
+// TryLockFile attempts to lock an explicit lockfile path without blocking.
+func TryLockFile(path string) (release func(), acquired bool, err error) {
+	lock, ok, err := tryAcquireStateLock(path)
 	if err != nil || !ok {
 		return nil, ok, err
 	}
 	return func() { _ = lock.release() }, true, nil
+}
+
+// TryLockStatePath attempts to lock a room state path without blocking. It is
+// used by startup GC to avoid touching active rooms.
+func TryLockStatePath(statePath string) (release func(), acquired bool, err error) {
+	return TryLockFile(statePath + ".lock")
 }

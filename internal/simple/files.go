@@ -103,8 +103,15 @@ func (s *Service) ensureBlobDir() error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.MkdirAll(s.blobDir, 0o700); err != nil {
-		return err
+	var mkErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		mkErr = os.MkdirAll(s.blobDir, 0o700)
+		if !errors.Is(mkErr, os.ErrNotExist) {
+			break
+		}
+	}
+	if mkErr != nil {
+		return mkErr
 	}
 	if info, err := os.Lstat(s.blobDir); err != nil {
 		return err

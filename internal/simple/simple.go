@@ -46,6 +46,9 @@ const (
 	// maxConcurrentLongPollsPerMember bounds simultaneous cursor-following
 	// long-poll requests for one member.
 	maxConcurrentLongPollsPerMember = 1
+	// maxConcurrentLongPolls bounds total simultaneous long-poll requests
+	// across all members of a room.
+	maxConcurrentLongPolls = 256
 )
 
 // Event types carried on subscription channels.
@@ -164,6 +167,11 @@ type Config struct {
 	// StatePath, when non-empty, persists the room runtime state to this file
 	// and restores it in New.
 	StatePath string
+	// LockPath, when non-empty, is the exclusive single-writer lock file path.
+	// Simpleserve sets this from config-dir + room id so the lock is held even
+	// when StatePath is empty. When empty and StatePath is set, New falls back
+	// to StatePath+".lock".
+	LockPath string
 	// OnPersistenceError, when set, is called on every state persistence
 	// failure. Nil falls back to logging via the standard logger.
 	OnPersistenceError func(error)
@@ -219,6 +227,7 @@ type Service struct {
 	mu sync.Mutex
 	// Guards everything below.
 	room              Room
+	csrfSecret        []byte
 	members           map[string]*memberState       // by member ID
 	names             map[string]string             // lower(name) -> member ID
 	tokens            map[string]string             // token hash -> member ID
@@ -229,6 +238,7 @@ type Service struct {
 	lastSweep         time.Time
 	closed            bool
 	activeWaits       map[string]int
+	activeWaiters     int
 	dirty             bool
 	dirtyRev          uint64
 	persistedRev      uint64
@@ -275,6 +285,10 @@ func New(cfg Config) (*Service, error) {
 	if room.CreatedAt.IsZero() {
 		room.CreatedAt = now()
 	}
+	csrfSecret, err := generateCSRFSecret()
+	if err != nil {
+		return nil, fmt.Errorf("state: generate csrf secret: %w", err)
+	}
 	blobDir := blobDirFor(room.ID, cfg.StatePath)
 	if cfg.StatePath == "" {
 		// Each no-persistence instance gets its own directory so concurrent
@@ -291,38 +305,55 @@ func New(cfg Config) (*Service, error) {
 		statePath:          cfg.StatePath,
 		onPersistenceError: cfg.OnPersistenceError,
 		room:               room,
+		csrfSecret:         csrfSecret,
 		members:            map[string]*memberState{},
 		names:              map[string]string{},
 		tokens:             map[string]string{},
 		idempotency:        map[string]map[string]Message{},
 		activeWaits:        map[string]int{},
 	}
-	if cfg.StatePath != "" {
-		dir := filepath.Dir(cfg.StatePath)
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return nil, fmt.Errorf("state: create dir %s: %w", dir, err)
-		}
-		if dir != "." && dir != string(os.PathSeparator) {
-			if err := os.Chmod(dir, 0o700); err != nil {
-				return nil, fmt.Errorf("state: chmod dir %s: %w", dir, err)
+	lockPath := cfg.LockPath
+	if lockPath == "" && cfg.StatePath != "" {
+		lockPath = cfg.StatePath + ".lock"
+	}
+	if lockPath != "" {
+		lockDir := filepath.Dir(lockPath)
+		if lockDir != "." && lockDir != string(os.PathSeparator) {
+			if err := os.MkdirAll(lockDir, 0o700); err != nil {
+				return nil, fmt.Errorf("state: create lock dir %s: %w", lockDir, err)
 			}
 		}
-		lock, err := acquireStateLock(cfg.StatePath + ".lock")
+		lock, err := acquireStateLock(lockPath)
 		if err != nil {
 			return nil, err
 		}
 		s.stateLock = lock
-		if err := s.loadStateLocked(cfg.StatePath); err != nil {
-			_ = lock.release()
-			s.stateLock = nil
-			return nil, err
-		}
 	}
-	if err := s.cleanupOrphanBlobsLocked(); err != nil {
+	releaseLock := func() {
 		if s.stateLock != nil {
 			_ = s.stateLock.release()
 			s.stateLock = nil
 		}
+	}
+	if cfg.StatePath != "" {
+		dir := filepath.Dir(cfg.StatePath)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			releaseLock()
+			return nil, fmt.Errorf("state: create dir %s: %w", dir, err)
+		}
+		if dir != "." && dir != string(os.PathSeparator) {
+			if err := os.Chmod(dir, 0o700); err != nil {
+				releaseLock()
+				return nil, fmt.Errorf("state: chmod dir %s: %w", dir, err)
+			}
+		}
+		if err := s.loadStateLocked(cfg.StatePath); err != nil {
+			releaseLock()
+			return nil, err
+		}
+	}
+	if err := s.cleanupOrphanBlobsLocked(); err != nil {
+		releaseLock()
 		return nil, fmt.Errorf("state: cleanup blob dir: %w", err)
 	}
 	s.hub = newHub()
@@ -732,6 +763,9 @@ func (s *Service) WaitContext(ctx context.Context, member Member, timeout time.D
 		} else {
 			delete(s.activeWaits, member.ID)
 		}
+		if s.activeWaiters > 0 {
+			s.activeWaiters--
+		}
 		s.mu.Unlock()
 	}()
 	for {
@@ -757,7 +791,13 @@ func (s *Service) WaitContext(ctx context.Context, member Member, timeout time.D
 				return WaitResult{}, model.RateLimit(model.CodeRateLimited, 1,
 					"too many concurrent long-poll requests for this member (max %d)", maxConcurrentLongPollsPerMember)
 			}
+			if s.activeWaiters >= maxConcurrentLongPolls {
+				s.mu.Unlock()
+				return WaitResult{}, model.RateLimit(model.CodeRateLimited, 1,
+					"too many concurrent long-poll requests (max %d)", maxConcurrentLongPolls)
+			}
 			s.activeWaits[member.ID]++
+			s.activeWaiters++
 			entered = true
 		}
 		nowT := s.now()
@@ -1118,6 +1158,8 @@ func (s *Service) CloseWithError() error {
 		if err := os.RemoveAll(s.blobDir); err != nil {
 			errs = append(errs, fmt.Errorf("remove ephemeral blob dir: %w", err))
 		}
+		// Remove the shared parent only if it is empty; ENOTEMPTY and ENOENT
+		// mean another instance is present or already cleaned it up.
 		_ = os.Remove(filepath.Dir(s.blobDir))
 	}
 	if s.stateLock != nil {

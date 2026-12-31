@@ -62,6 +62,9 @@ func (s *Server) handleWait(w http.ResponseWriter, r *http.Request) {
 	if err := writeWaitJSON(w, http.StatusOK, map[string]any{"messages": ensureSlice(res.Messages)}); err != nil {
 		return
 	}
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		return
+	}
 	if since == nil && res.HighestSeq > 0 {
 		s.svc.MarkDelivered(q.member.ID, res.HighestSeq)
 	}

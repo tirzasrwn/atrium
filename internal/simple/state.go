@@ -1,9 +1,12 @@
 package simple
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -15,9 +18,16 @@ import (
 	"unicode/utf8"
 )
 
-const stateVersion = 1
+const (
+	stateVersion    = 1
+	csrfSecretBytes = 32
+)
 
 var attachmentIDPattern = regexp.MustCompile(`^f_[A-Za-z0-9_-]{1,64}$`)
+
+// flushAfterClosedCheckHook is replaceable in package tests to deterministically
+// pause a non-closing flush after its initial closed check.
+var flushAfterClosedCheckHook func()
 
 type persistedMember struct {
 	ID             string    `json:"id"`
@@ -32,11 +42,12 @@ type persistedMember struct {
 }
 
 type persistedState struct {
-	Version int               `json:"version"`
-	RoomID  string            `json:"room_id"`
-	Seq     int64             `json:"seq"`
-	History []Message         `json:"history"`
-	Members []persistedMember `json:"members"`
+	Version    int               `json:"version"`
+	RoomID     string            `json:"room_id"`
+	Seq        int64             `json:"seq"`
+	CSRFSecret string            `json:"csrf_secret,omitempty"`
+	History    []Message         `json:"history"`
+	Members    []persistedMember `json:"members"`
 }
 
 // writeStateFileFunc is replaceable in package tests for failure injection.
@@ -147,25 +158,51 @@ func validateOwner(path string, pm persistedMember, members map[string]*memberSt
 	return nil
 }
 
-func (s *Service) loadStateLocked(path string) error {
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
+func readStateFile(path string) ([]byte, error) {
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return fmt.Errorf("state: stat %s: %w", path, err)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("state: open %s: %w", path, err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return fmt.Errorf("state: %s is not a regular file", path)
+	f, openErr := root.Open(base)
+	_ = root.Close()
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("state: %s is not a regular file or cannot be opened: %v", path, openErr)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("state: stat %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("state: %s is not a regular file", path)
 	}
 	if info.Mode().Perm()&0o077 != 0 {
-		if err := os.Chmod(path, 0o600); err != nil {
-			return fmt.Errorf("state: chmod %s: %w", path, err)
+		if err := f.Chmod(0o600); err != nil {
+			return nil, fmt.Errorf("state: chmod %s: %w", path, err)
 		}
 	}
-	data, err := os.ReadFile(path)
+	data, err := io.ReadAll(f)
 	if err != nil {
-		return fmt.Errorf("state: read %s: %w", path, err)
+		return nil, fmt.Errorf("state: read %s: %w", path, err)
+	}
+	return data, nil
+}
+
+func (s *Service) loadStateLocked(path string) error {
+	data, err := readStateFile(path)
+	if err != nil {
+		return err
+	}
+	if data == nil {
+		return nil
 	}
 	var st persistedState
 	if err := json.Unmarshal(data, &st); err != nil {
@@ -179,6 +216,17 @@ func (s *Service) loadStateLocked(path string) error {
 	}
 	if st.Seq < 0 {
 		return fmt.Errorf("state: negative seq in %s", path)
+	}
+	if st.CSRFSecret == "" {
+		// Legacy state file: keep the freshly generated per-process secret and
+		// ensure the next save persists it.
+		s.markStateDirtyLocked()
+	} else {
+		secret, err := hex.DecodeString(st.CSRFSecret)
+		if err != nil || len(secret) != csrfSecretBytes {
+			return fmt.Errorf("state: invalid csrf_secret in %s", path)
+		}
+		s.csrfSecret = secret
 	}
 	hist := st.History
 	if len(hist) > s.maxHistory {
@@ -304,11 +352,12 @@ func (s *Service) snapshotStateLocked() persistedState {
 		history[i] = copyMessage(m)
 	}
 	return persistedState{
-		Version: stateVersion,
-		RoomID:  s.room.ID,
-		Seq:     s.seq,
-		History: history,
-		Members: members,
+		Version:    stateVersion,
+		RoomID:     s.room.ID,
+		Seq:        s.seq,
+		CSRFSecret: hex.EncodeToString(s.csrfSecret),
+		History:    history,
+		Members:    members,
 	}
 }
 
@@ -380,6 +429,25 @@ func (s *Service) markStateDirtyLocked() {
 	s.dirtyRev++
 }
 
+func generateCSRFSecret() ([]byte, error) {
+	secret := make([]byte, csrfSecretBytes)
+	if _, err := rand.Read(secret); err != nil {
+		return nil, err
+	}
+	return secret, nil
+}
+
+// CSRFSecret returns a copy of the persisted/random 32-byte server-side CSRF
+// HMAC secret. It is stable across restarts for named rooms with state
+// persistence and random per process when persistence is disabled.
+func (s *Service) CSRFSecret() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]byte, len(s.csrfSecret))
+	copy(out, s.csrfSecret)
+	return out
+}
+
 func subtractIDs(all, remove []string) []string {
 	if len(remove) == 0 || len(all) == 0 {
 		return all
@@ -437,20 +505,25 @@ func (s *Service) flushState(closing bool) error {
 			return nil
 		}
 		s.mu.Unlock()
+		if flushAfterClosedCheckHook != nil {
+			flushAfterClosedCheckHook()
+		}
 	}
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
 
+	s.mu.Lock()
+	if !closing && s.closed {
+		s.mu.Unlock()
+		return nil
+	}
 	if s.statePath == "" {
-		s.mu.Lock()
 		deletes := append([]string(nil), s.pendingDeletes...)
 		s.pendingDeletes = nil
 		s.mu.Unlock()
 		s.removeBlobs(deletes)
 		return nil
 	}
-
-	s.mu.Lock()
 	if !s.dirty && !closing {
 		s.mu.Unlock()
 		return nil

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -46,24 +47,40 @@ func validateFile(path string, f *File) error {
 
 // Load reads the room file at path. A missing file returns (nil, false, nil).
 // Corrupt or incomplete files return an error naming the path. Symlinks and
-// non-regular files are rejected, and loose permissions are hardened to 0600.
+// non-regular files are rejected via os.Root (no final-component symlink
+// traversal), and loose permissions are hardened to 0600 on the opened fd.
 func Load(path string) (*File, bool, error) {
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, false, nil
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("roomstate: load %s: %w", path, err)
 	}
+	fh, openErr := root.Open(base)
+	_ = root.Close()
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("roomstate: load %s: %s is not a regular file or cannot be opened: %v", path, path, openErr)
+	}
+	defer fh.Close()
+	info, err := fh.Stat()
 	if err != nil {
 		return nil, false, fmt.Errorf("roomstate: load %s: %w", path, err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+	if !info.Mode().IsRegular() {
 		return nil, false, fmt.Errorf("roomstate: load %s: %s is not a regular file", path, path)
 	}
 	if info.Mode().Perm()&0o077 != 0 {
-		if err := os.Chmod(path, FilePerm); err != nil {
+		if err := fh.Chmod(FilePerm); err != nil {
 			return nil, false, fmt.Errorf("roomstate: chmod %s: %w", path, err)
 		}
 	}
-	data, err := os.ReadFile(path)
+	data, err := io.ReadAll(fh)
 	if err != nil {
 		return nil, false, fmt.Errorf("roomstate: load %s: %w", path, err)
 	}

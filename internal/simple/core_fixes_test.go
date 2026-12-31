@@ -790,3 +790,379 @@ func TestWaitAndPostErrorTypesRemainModelErrors(t *testing.T) {
 		t.Fatalf("WaitContext deadline error = %v", err)
 	}
 }
+
+func TestLockPathRejectsSecondServiceWithoutStatePath(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "room.lock")
+	cfg := Config{
+		Room:           Room{ID: "room_lockonly", Name: "lock-only"},
+		HumanTokenHash: hashForTest(humanLinkToken),
+		AgentTokenHash: hashForTest(agentLinkToken),
+		LockPath:       lockPath,
+	}
+	s1, err := New(cfg)
+	if err != nil {
+		t.Fatalf("first New: %v", err)
+	}
+	_, err = New(cfg)
+	if err == nil {
+		t.Fatal("second service with same LockPath and no StatePath was allowed")
+	}
+	if !strings.Contains(err.Error(), "already") && !strings.Contains(err.Error(), "locked") {
+		t.Fatalf("second New error = %v, want locked error", err)
+	}
+	if !strings.Contains(err.Error(), lockPath) || !strings.Contains(err.Error(), "pid=") {
+		t.Fatalf("second New error = %v, want path and owner pid", err)
+	}
+	if err := s1.CloseWithError(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	s2, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New after Close: %v", err)
+	}
+	if err := s2.CloseWithError(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if _, err := os.Stat(lockPath); err != nil {
+		t.Fatalf("lock file should remain after release: %v", err)
+	}
+
+	// Different lock identities can run concurrently even with the same room id.
+	cfg2 := cfg
+	cfg2.LockPath = filepath.Join(dir, "other-room.lock")
+	s3, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s4, err := New(cfg2)
+	if err != nil {
+		t.Fatalf("different lock path rejected: %v", err)
+	}
+	s3.Close()
+	s4.Close()
+}
+
+func TestFlushQueuedAfterCloseDoesNotWriteOrSplitLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	clock := newFakeClock()
+	cfg := stateConfig(clock, path)
+	cfg.OnPersistenceError = func(error) {}
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, human, err := s.JoinHuman(humanLinkToken, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origHook := flushAfterClosedCheckHook
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	flushAfterClosedCheckHook = func() {
+		once.Do(func() { close(entered) })
+		<-release
+	}
+	defer func() { flushAfterClosedCheckHook = origHook }()
+
+	origWrite := writeStateFileFunc
+	var mu sync.Mutex
+	writes := 0
+	wroteAfterClose := false
+	closedReturned := false
+	writeStateFileFunc = func(string, persistedState) error {
+		mu.Lock()
+		writes++
+		if closedReturned {
+			wroteAfterClose = true
+		}
+		mu.Unlock()
+		return errors.New("close write failed")
+	}
+	defer func() { writeStateFileFunc = origWrite }()
+
+	postDone := make(chan error, 1)
+	go func() {
+		_, err := s.PostMessage(human, "queued flush", "q1")
+		postDone <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("mutation flush did not reach hook")
+	}
+
+	closeErr := s.CloseWithError()
+	if closeErr == nil {
+		t.Fatal("CloseWithError should report simulated write failure")
+	}
+	mu.Lock()
+	closedReturned = true
+	mu.Unlock()
+	close(release)
+	select {
+	case <-postDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued mutation did not return")
+	}
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	gotWrites, gotViolation := writes, wroteAfterClose
+	mu.Unlock()
+	if gotViolation || gotWrites != 1 {
+		t.Fatalf("queued flush wrote after Close released lock: writes=%d wroteAfterClose=%v", gotWrites, gotViolation)
+	}
+	writeStateFileFunc = origWrite
+	s2, err := New(stateConfig(newFakeClock(), path))
+	if err != nil {
+		t.Fatalf("reopen after failed Close should acquire lock: %v", err)
+	}
+	s2.Close()
+}
+
+func TestCloseWaitsForInFlightFlushBeforeReleasingLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	clock := newFakeClock()
+	cfg := stateConfig(clock, path)
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, human, err := s.JoinHuman(humanLinkToken, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := writeStateFileFunc
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	writeStateFileFunc = func(p string, st persistedState) error {
+		once.Do(func() { close(started) })
+		<-release
+		return orig(p, st)
+	}
+	defer func() { writeStateFileFunc = orig }()
+
+	postDone := make(chan error, 1)
+	go func() {
+		_, err := s.PostMessage(human, "in flight", "f1")
+		postDone <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("write did not start")
+	}
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- s.CloseWithError() }()
+	time.Sleep(30 * time.Millisecond)
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned while in-flight flush was still blocked: %v", err)
+	default:
+	}
+	rel, acquired, err := TryLockStatePath(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acquired {
+		rel()
+		t.Fatal("state lock was released while flush was still in flight")
+	}
+	close(release)
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not finish after flush released")
+	}
+	if err := <-postDone; err != nil {
+		t.Fatalf("PostMessage: %v", err)
+	}
+	rel, acquired, err = TryLockStatePath(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !acquired {
+		t.Fatal("lock still held after Close completed")
+	}
+	rel()
+}
+
+func TestCSRFSecretPersistsAcrossRestartAndChangesForFreshRoom(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	s1, err := New(stateConfig(newFakeClock(), path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret1 := s1.CSRFSecret()
+	if len(secret1) != 32 {
+		t.Fatalf("CSRFSecret length = %d, want 32", len(secret1))
+	}
+	if err := s1.CloseWithError(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	secretCopy := s1.CSRFSecret()
+	secretCopy[0] ^= 0xff
+	if s1.CSRFSecret()[0] == secretCopy[0] {
+		t.Fatal("CSRFSecret did not return a defensive copy")
+	}
+	var raw map[string]any
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	stored, _ := raw["csrf_secret"].(string)
+	if len(stored) != 64 {
+		t.Fatalf("persisted csrf_secret = %q (len %d), want 64 hex chars", stored, len(stored))
+	}
+	s2, err := New(stateConfig(newFakeClock(), path))
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	secret2 := s2.CSRFSecret()
+	if string(secret2) != string(secret1) {
+		t.Fatal("CSRF secret changed across restart")
+	}
+	s2.Close()
+
+	freshPath := filepath.Join(t.TempDir(), "fresh.json")
+	s3, err := New(stateConfig(newFakeClock(), freshPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s3.Close()
+	if string(s3.CSRFSecret()) == string(secret1) {
+		t.Fatal("fresh room reused another room's CSRF secret")
+	}
+}
+
+func TestCSRFSecretGeneratedForLegacyStateAndEmptyHistory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	legacy := `{"version":1,"room_id":"room_test0001","seq":0,"history":[],"members":[]}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(stateConfig(newFakeClock(), path))
+	if err != nil {
+		t.Fatalf("legacy state without csrf_secret rejected: %v", err)
+	}
+	secret := s.CSRFSecret()
+	if len(secret) != 32 {
+		t.Fatalf("generated secret length = %d", len(secret))
+	}
+	if err := s.CloseWithError(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if stored, _ := raw["csrf_secret"].(string); len(stored) != 64 {
+		t.Fatalf("legacy state migration did not persist csrf_secret: %v", raw["csrf_secret"])
+	}
+	s2, err := New(stateConfig(newFakeClock(), path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	if string(s2.CSRFSecret()) != string(secret) {
+		t.Fatal("generated secret for legacy state did not survive restart")
+	}
+}
+
+func TestCSRFSecretInvalidStateRejected(t *testing.T) {
+	for _, bad := range []string{"not-hex", "abcd", strings.Repeat("z", 64), strings.Repeat("a", 62)} {
+		path := filepath.Join(t.TempDir(), "state.json")
+		raw := `{"version":1,"room_id":"room_test0001","seq":0,"history":[],"members":[],"csrf_secret":"` + bad + `"}`
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := New(stateConfig(newFakeClock(), path)); err == nil || !strings.Contains(strings.ToLower(err.Error()), "csrf") {
+			t.Fatalf("New accepted invalid csrf_secret %q: err=%v", bad, err)
+		}
+	}
+}
+
+func TestEphemeralCloseKeepsSharedParentWhileSiblingBlobExists(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	cfg := Config{
+		Room:           Room{ID: "room_parent_race", Name: "same"},
+		HumanTokenHash: hashForTest(humanLinkToken),
+		AgentTokenHash: hashForTest(agentLinkToken),
+	}
+	s1, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, h1, err := s1.JoinHuman(humanLinkToken, "a1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, h2, err := s2.JoinHuman(humanLinkToken, "a2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s1.PostFileMessage(h1, "", "p1", "", "one.txt", []byte("one")); err != nil {
+		t.Fatal(err)
+	}
+	msg2, err := s2.PostFileMessage(h2, "", "p2", "", "two.txt", []byte("two"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Dir(s1.blobDir)
+	if err := s1.CloseWithError(); err != nil {
+		t.Fatalf("close s1: %v", err)
+	}
+	if _, err := os.Stat(parent); err != nil {
+		t.Fatalf("shared parent removed while sibling blob dir exists: %v", err)
+	}
+	if _, err := s2.PostFileMessage(h2, "", "p3", "", "three.txt", []byte("three")); err != nil {
+		t.Fatalf("sibling instance unusable after first close: %v", err)
+	}
+	if _, err := os.Stat(s2.blobPath(msg2.Attachment.ID)); err != nil {
+		t.Fatalf("sibling blob missing after first close: %v", err)
+	}
+	if err := s2.CloseWithError(); err != nil {
+		t.Fatalf("close s2: %v", err)
+	}
+	if _, err := os.Stat(parent); !os.IsNotExist(err) {
+		t.Fatalf("empty shared parent not removed after last close: %v", err)
+	}
+}
+
+func TestStateLockRejectsSymlinkLockFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	lockPath := path + ".lock"
+	target := filepath.Join(dir, "target.txt")
+	if err := os.WriteFile(target, []byte("keep me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, lockPath); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	if _, err := New(stateConfig(newFakeClock(), path)); err == nil {
+		t.Fatal("New accepted symlink lock file")
+	}
+	data, err := os.ReadFile(target)
+	if err != nil || string(data) != "keep me" {
+		t.Fatalf("symlink target modified: data=%q err=%v", data, err)
+	}
+}
