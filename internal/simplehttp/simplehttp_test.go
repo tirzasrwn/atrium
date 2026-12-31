@@ -921,7 +921,9 @@ func TestRequestBodyTooLarge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	r := a.do(http.MethodPost, "/api/v1/messages", a.humanHeaders(s, true), raw)
+	h := a.humanHeaders(s, true)
+	h["Content-Type"] = "application/json"
+	r := a.do(http.MethodPost, "/api/v1/messages", h, raw)
 	if r.status != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status %d, want 413: %s", r.status, r.body)
 	}

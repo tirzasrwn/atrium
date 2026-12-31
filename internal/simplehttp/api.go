@@ -43,7 +43,11 @@ type sessionResponse struct {
 }
 
 func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
-	req, err := decodeJSON[joinRequest](w, r)
+	if err := s.checkJoinOrigin(r); err != nil {
+		writeError(w, err)
+		return
+	}
+	req, err := s.decodeJSON[joinRequest](w, r)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -159,7 +163,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		s.handlePostMultipartMessage(w, r, q)
 		return
 	}
-	req, err := decodeJSON[messageRequest](w, r)
+	req, err := s.decodeJSON[messageRequest](w, r)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -200,7 +204,7 @@ func (s *Server) handleTyping(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	req, err := decodeJSON[typingRequest](w, r)
+	req, err := s.decodeJSON[typingRequest](w, r)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -222,7 +226,7 @@ func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	req, err := decodeJSON[ackRequest](w, r)
+	req, err := s.decodeJSON[ackRequest](w, r)
 	if err != nil {
 		writeError(w, err)
 		return

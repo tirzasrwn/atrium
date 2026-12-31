@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,6 +23,8 @@ const (
 	sessionCookieName = "atrium_session"
 	// maxRequestBody bounds every decoded JSON body.
 	maxRequestBody = 64 << 10
+	// defaultJSONBodyTimeout bounds request-body reads for JSON endpoints.
+	defaultJSONBodyTimeout = 15 * time.Second
 )
 
 // Config configures the HTTP layer.
@@ -33,23 +37,32 @@ type Config struct {
 	ListenAddr string
 	SkillMD    string
 	// SkillMD is optional; defaults to the embedded brief.
+	// JSONBodyTimeout bounds request-body reads for JSON endpoints; zero uses
+	// a default.
+	JSONBodyTimeout time.Duration
 }
 
 // Server exposes the simple room HTTP handler.
 type Server struct {
-	cfg        Config
-	svc        *simple.Service
-	csrfSecret string
-	mux        *http.ServeMux
+	cfg             Config
+	svc             *simple.Service
+	csrfSecret      string
+	mux             *http.ServeMux
+	jsonBodyTimeout time.Duration
 }
 
 // New builds the HTTP handler for the room service.
 func New(cfg Config, svc *simple.Service) *Server {
+	bodyTimeout := cfg.JSONBodyTimeout
+	if bodyTimeout <= 0 {
+		bodyTimeout = defaultJSONBodyTimeout
+	}
 	s := &Server{
-		cfg:        cfg,
-		svc:        svc,
-		csrfSecret: newCSRFSecret(),
-		mux:        http.NewServeMux(),
+		cfg:             cfg,
+		svc:             svc,
+		csrfSecret:      newCSRFSecret(),
+		mux:             http.NewServeMux(),
+		jsonBodyTimeout: bodyTimeout,
 	}
 	s.routes()
 	return s
@@ -136,19 +149,53 @@ func writeError(w http.ResponseWriter, err error) {
 	})
 }
 
-func decodeJSON[T any](w http.ResponseWriter, r *http.Request) (T, error) {
+func requireJSONContentType(r *http.Request) error {
+	ct := r.Header.Get("Content-Type")
+	if strings.TrimSpace(ct) == "" {
+		return model.E(model.CodeUnsupportedMediaType, "Content-Type must be application/json")
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
+		return model.E(model.CodeUnsupportedMediaType, "Content-Type must be application/json")
+	}
+	return nil
+}
+
+func jsonBodyError(err error) error {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		return model.E(model.CodePayloadTooLarge, "request body too large")
+	}
+	if errors.Is(err, io.EOF) {
+		return model.E(model.CodeBadRequest, "request body is required")
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return model.E(model.CodeRequestTimeout, "request body read timed out")
+	}
+	return model.E(model.CodeBadRequest, "invalid JSON body")
+}
+
+func (s *Server) decodeJSON[T any](w http.ResponseWriter, r *http.Request) (T, error) {
 	var v T
+	if err := requireJSONContentType(r); err != nil {
+		return v, err
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(s.jsonBodyTimeout))
+	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(&v); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			return v, model.E(model.CodePayloadTooLarge, "request body too large")
+		return v, jsonBodyError(err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return v, model.E(model.CodeBadRequest, "unexpected data after JSON body")
 		}
-		if errors.Is(err, io.EOF) {
-			return v, model.E(model.CodeBadRequest, "request body is required")
-		}
-		return v, model.E(model.CodeBadRequest, "invalid JSON body")
+		return v, jsonBodyError(err)
 	}
 	return v, nil
 }
