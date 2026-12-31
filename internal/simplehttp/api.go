@@ -1,6 +1,7 @@
 package simplehttp
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -51,14 +52,23 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	if err := s.limits.allowErr("join", clientIP(r)); err != nil {
+	kind := simple.Kind(req.Kind)
+	if kind != simple.KindHuman && kind != simple.KindAgent {
+		writeError(w, model.E(model.CodeBadRequest, "kind must be human or agent"))
+		return
+	}
+	validKey := joinValidKey(req.Kind, req.Token)
+	if err := s.limits.allowErr("join", validKey); err != nil {
 		writeError(w, err)
 		return
 	}
-	switch simple.Kind(req.Kind) {
+	switch kind {
 	case simple.KindHuman:
 		sessionToken, member, err := s.svc.JoinHuman(req.Token, req.Name)
 		if err != nil {
+			if s.handleJoinAttemptError(w, r, err, validKey) {
+				return
+			}
 			writeError(w, err)
 			return
 		}
@@ -78,6 +88,9 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 	case simple.KindAgent:
 		token, member, err := s.svc.JoinAgent(req.Token, req.Name)
 		if err != nil {
+			if s.handleJoinAttemptError(w, r, err, validKey) {
+				return
+			}
 			writeError(w, err)
 			return
 		}
@@ -86,9 +99,23 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 			Room:             s.svc.Room(),
 			ParticipantToken: token,
 		})
-	default:
-		writeError(w, model.E(model.CodeBadRequest, "kind must be human or agent"))
 	}
+}
+
+// handleJoinAttemptError classifies invalid-link joins into a separate
+// per-IP bucket and removes the transient per-token bucket so invalid floods
+// cannot consume valid links' buckets or accumulate buckets.
+func (s *Server) handleJoinAttemptError(w http.ResponseWriter, r *http.Request, err error, validKey string) bool {
+	var me *model.Error
+	if !errors.As(err, &me) || me == nil || me.Code != model.CodeInvalidLink {
+		return false
+	}
+	s.limits.discard("join", validKey)
+	if limErr := s.limits.allowErr("join_invalid", clientIP(r)); limErr != nil {
+		writeError(w, limErr)
+		return true
+	}
+	return false
 }
 
 func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {

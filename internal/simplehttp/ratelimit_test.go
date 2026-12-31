@@ -33,17 +33,87 @@ func requireRateLimited(t *testing.T, r result) {
 func TestJoinRateLimited(t *testing.T) {
 	f := newRoom(t)
 	a := newHTTP(t, f, nil)
-	for i := 0; i < 20; i++ {
+	payload := map[string]any{"kind": "agent", "name": "Repeat", "token": f.agentLink}
+	first := a.post("/api/v1/join", nil, payload)
+	if first.status != http.StatusOK {
+		t.Fatalf("first join status = %d: %s", first.status, first.body)
+	}
+	// A valid link token gets a burst of 100 attempts (rejected duplicate
+	// names remain valid-link attempts and consume the same token bucket).
+	for i := 1; i < 100; i++ {
+		r := a.post("/api/v1/join", nil, payload)
+		if r.status == http.StatusTooManyRequests {
+			t.Fatalf("valid join attempt %d unexpectedly rate limited: %s", i+1, r.body)
+		}
+		if r.status != http.StatusConflict {
+			t.Fatalf("duplicate join attempt %d status = %d: %s", i+1, r.status, r.body)
+		}
+	}
+	requireRateLimited(t, a.post("/api/v1/join", nil, payload))
+}
+
+func TestJoinRateLimitIsPerLinkToken(t *testing.T) {
+	f := newRoom(t)
+	a := newHTTP(t, f, nil)
+	humanPayload := map[string]any{"kind": "human", "name": "RepeatHuman", "token": f.humanLink}
+	first := a.post("/api/v1/join", nil, humanPayload)
+	if first.status != http.StatusOK {
+		t.Fatalf("first human join status = %d: %s", first.status, first.body)
+	}
+	for i := 1; i < 100; i++ {
+		r := a.post("/api/v1/join", nil, humanPayload)
+		if r.status == http.StatusTooManyRequests {
+			t.Fatalf("human join attempt %d unexpectedly rate limited", i+1)
+		}
+	}
+	requireRateLimited(t, a.post("/api/v1/join", nil, humanPayload))
+
+	// The agent link is a distinct token from the same loopback peer IP and
+	// must keep its own bucket.
+	r := a.post("/api/v1/join", nil, map[string]any{
+		"kind": "agent", "name": "AgentAfterHumanLimit", "token": f.agentLink,
+	})
+	if r.status != http.StatusOK {
+		t.Fatalf("distinct-token join status = %d, want 200: %s", r.status, r.body)
+	}
+}
+
+func TestJoinRateLimitInvalidFloodDoesNotBlockValid(t *testing.T) {
+	f := newRoom(t)
+	a, srv := newHTTPWithServer(t, f, nil)
+	for i := 0; i < 60; i++ {
 		r := a.post("/api/v1/join", nil, map[string]any{
-			"kind": "agent", "name": fmt.Sprintf("Bot-%02d", i), "token": f.agentLink,
+			"kind": "agent", "name": "Bad", "token": fmt.Sprintf("bogus-invalid-%d", i),
 		})
-		if r.status != http.StatusOK {
-			t.Fatalf("join %d status = %d: %s", i, r.status, r.body)
+		if r.status != http.StatusUnauthorized {
+			t.Fatalf("invalid join %d status = %d, want 401: %s", i, r.status, r.body)
+		}
+		if code, _ := r.errCode(t); code != "invalid_link" {
+			t.Fatalf("invalid join %d code = %q, want invalid_link", i, code)
 		}
 	}
 	requireRateLimited(t, a.post("/api/v1/join", nil, map[string]any{
-		"kind": "agent", "name": "Bot-over", "token": f.agentLink,
+		"kind": "agent", "name": "Bad", "token": "bogus-invalid-over",
 	}))
+
+	// Invalid-token attempts must not leave per-token buckets behind.
+	srv.limits.mu.Lock()
+	for key := range srv.limits.buckets {
+		if strings.HasPrefix(key, "join\x00") {
+			srv.limits.mu.Unlock()
+			t.Fatalf("invalid-token join left bucket %q", key)
+		}
+	}
+	srv.limits.mu.Unlock()
+
+	// A valid link token still works from the same loopback IP even though the
+	// invalid-token IP bucket is exhausted.
+	r := a.post("/api/v1/join", nil, map[string]any{
+		"kind": "agent", "name": "ValidAfterInvalidFlood", "token": f.agentLink,
+	})
+	if r.status != http.StatusOK {
+		t.Fatalf("valid join after invalid flood status = %d, want 200: %s", r.status, r.body)
+	}
 }
 
 func TestMessageRateLimited(t *testing.T) {
