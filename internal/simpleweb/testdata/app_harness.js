@@ -1937,6 +1937,13 @@ function liveMsg(env, mid) {
   return feed.querySelectorAll(".msg").find((n) => n.getAttribute("data-mid") === mid) || null;
 }
 
+function expectedTimestamp(iso) {
+  return new Date(iso).toLocaleString([], {
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", timeZoneName: "short"
+  });
+}
+
 test("Edit UI: own human message shows Edit/Delete buttons with accessible labels; others do not", async (assert) => {
   const env = await createApp({
     historyMessages: [
@@ -2073,7 +2080,7 @@ test("Edit UI: Save PATCHes with CSRF, disables buttons while saving, renders ed
   const edited = env.doc.getElementById("feed").querySelectorAll(".msg-edited")[0];
   assert(!!edited, "edited label rendered");
   assert.strictEqual(textOf(edited), "edited", "edited label text");
-  assert.strictEqual(edited.getAttribute("title"), new Date("2026-12-18T01:02:03Z").toLocaleString(), "edited title is human-readable timestamp");
+  assert.strictEqual(edited.getAttribute("title"), expectedTimestamp("2026-12-18T01:02:03Z"), "edited title is human-readable timestamp");
   assert.strictEqual(env.doc.activeElement, liveMsg(env, "m1"), "focus returns to edited message");
 });
 
@@ -2251,7 +2258,7 @@ test("message_update: edit replaces bubble in place without scroll jump or focus
   assert.strictEqual(liveMsg(env, "m2"), sibling, "sibling bubble untouched (no full feed rebuild)");
   assert(env.feedText().includes("one edited"), "edited body rendered from event");
   assert.strictEqual(textOf(nextNode.querySelectorAll(".msg-edited")[0]), "edited", "edited label shown from event");
-  assert.strictEqual(nextNode.querySelectorAll(".msg-edited")[0].getAttribute("title"), new Date("2026-12-18T02:00:00Z").toLocaleString(), "edited timestamp title");
+  assert.strictEqual(nextNode.querySelectorAll(".msg-edited")[0].getAttribute("title"), expectedTimestamp("2026-12-18T02:00:00Z"), "edited timestamp title");
 
   const beforeText = env.feedText();
   env.emit({
@@ -2309,6 +2316,201 @@ test("message_update: remote edit keeps local draft, local save wins; remote del
   assert.strictEqual(textOf(liveMsg(env, "m1").querySelectorAll(".msg-deleted")[0]), "deleted", "deleted label shown");
   assert.strictEqual(env.doc.activeElement, liveMsg(env, "m1"), "focus lands on tombstone after remote delete");
   assert.strictEqual(env.editCalls.length, 1, "remote delete does not send PATCH");
+});
+
+test("History sync: reconnect merges authoritative edits and deletes into existing bubbles and quotes", async (assert) => {
+  let serverMessages = [
+    rawMsg("m1", 1, "hum_me", "Me", "old parent"),
+    rawMsg("m2", 2, "hum_b", "Bob", "reply body", {
+      reply_to: { id: "m1", from: "Me", from_kind: "human", body: "old parent" }
+    }),
+    rawMsg("m3", 3, "hum_a", "Alice", "unrelated sibling")
+  ];
+  const env = await createApp({
+    autoOpen: false,
+    participants: [
+      { id: "hum_me", name: "Me", kind: "human", online: true },
+      { id: "hum_b", name: "Bob", kind: "human", online: true },
+      { id: "hum_a", name: "Alice", kind: "human", online: true }
+    ],
+    historyHandler: () => Promise.resolve(fakeResponse({ messages: serverMessages }))
+  });
+  await flush(30);
+  assert(env.feedText().includes("old parent"), "initial history rendered");
+  const feed = env.doc.getElementById("feed");
+  feed.scrollHeight = 1000;
+  feed.clientHeight = 400;
+  feed.scrollTop = 140;
+  const input = env.doc.getElementById("chat-input");
+  input.focus();
+  const sibling = liveMsg(env, "m3");
+
+  // Reconnect history returns changed parent only; local reply must be rescrubbed/updated.
+  serverMessages = [
+    rawMsg("m1", 1, "hum_me", "Me", "new parent", { edited_at: "2026-12-18T04:05:06Z" }),
+    rawMsg("m3", 3, "hum_a", "Alice", "unrelated sibling")
+  ];
+  env.open();
+  await flush(60);
+  assert(env.feedText().includes("new parent"), "reconnect history applies edit to existing bubble");
+  assert(!env.feedText().includes("old parent"), "old edited body removed after reconnect merge");
+  const edited = liveMsg(env, "m1").querySelectorAll(".msg-edited")[0];
+  assert(!!edited && textOf(edited) === "edited", "edited label shown after reconnect merge");
+  assert.strictEqual(edited.getAttribute("title"), expectedTimestamp("2026-12-18T04:05:06Z"), "edited timestamp title after reconnect merge");
+  assert.strictEqual(textOf(liveMsg(env, "m2").querySelectorAll(".reply-quote-body")[0]), "new parent", "reply quote updated by history merge");
+  assert.strictEqual(feed.scrollTop, 140, "scroll preserved on reconnect edit merge");
+  assert.strictEqual(env.doc.activeElement, input, "focus preserved on reconnect edit merge");
+  assert.strictEqual(liveMsg(env, "m3"), sibling, "unrelated bubble not rebuilt on reconnect edit merge");
+
+  // Reconnect history returns tombstone parent only; local quote must become tombstone.
+  serverMessages = [
+    rawMsg("m1", 1, "hum_me", "Me", "", {
+      deleted_at: "2026-12-18T05:00:00Z",
+      attachment: { id: "f_secret", name: "secret.txt", size: 3, mime: "text/plain" }
+    }),
+    rawMsg("m3", 3, "hum_a", "Alice", "unrelated sibling")
+  ];
+  env.open();
+  await flush(60);
+  assert(env.feedText().includes("This message was deleted"), "reconnect history applies delete tombstone");
+  assert(!env.feedText().includes("new parent"), "old parent body removed after reconnect delete");
+  assert.strictEqual(liveMsg(env, "m1").querySelectorAll(".attachment").length, 0, "deleted attachment hidden after reconnect");
+  assert.strictEqual(textOf(liveMsg(env, "m2").querySelectorAll(".reply-quote-body")[0]), "This message was deleted", "reply quote tombstone after history delete");
+  assert.strictEqual(feed.scrollTop, 140, "scroll preserved on reconnect delete merge");
+  assert.strictEqual(env.doc.activeElement, input, "focus preserved on reconnect delete merge");
+});
+
+test("message_update: live edit/delete updates reply quotes and keeps unrelated editors open", async (assert) => {
+  const parentAttachment = { id: "f_1", name: "doc.txt", size: 3, mime: "text/plain" };
+  const env = await createApp({
+    historyMessages: [
+      rawMsg("m1", 1, "hum_a", "Alice", "parent old", { attachment: parentAttachment }),
+      rawMsg("m2", 2, "hum_b", "Bob", "bob reply", {
+        reply_to: { id: "m1", from: "Alice", from_kind: "human", body: "parent old", attachment: parentAttachment }
+      }),
+      rawMsg("m3", 3, "hum_me", "Me", "my reply", {
+        reply_to: { id: "m1", from: "Alice", from_kind: "human", body: "parent old", attachment: parentAttachment }
+      })
+    ]
+  });
+  await flush(30);
+  env.emit({
+    type: "message_update",
+    message: rawMsg("m1", 1, "hum_a", "Alice", "parent new", {
+      edited_at: "2026-12-18T03:00:00Z", attachment: parentAttachment
+    })
+  });
+  await flush(20);
+  assert.strictEqual(textOf(liveMsg(env, "m2").querySelectorAll(".reply-quote-body")[0]), "parent new", "live edit updates quote on other message");
+  assert.strictEqual(textOf(liveMsg(env, "m3").querySelectorAll(".reply-quote-body")[0]), "parent new", "live edit updates own message quote");
+
+  liveMsg(env, "m3").querySelectorAll(".edit-btn")[0].click();
+  await flush(10);
+  const feed = env.doc.getElementById("feed");
+  let form = feed.querySelectorAll(".edit-form")[0];
+  let ta = form.querySelectorAll(".edit-input")[0];
+  ta.value = "keep this draft";
+  ta.dispatchEvent("input", {});
+  assert.strictEqual(env.doc.activeElement, ta, "editor focused before delete update");
+
+  env.emit({
+    type: "message_update",
+    message: rawMsg("m1", 1, "hum_a", "Alice", "", { deleted_at: "2026-12-18T03:10:00Z" })
+  });
+  await flush(20);
+  assert.strictEqual(textOf(liveMsg(env, "m2").querySelectorAll(".reply-quote-body")[0]), "This message was deleted", "live delete scrubs quote on other message");
+  assert(env.feedText().includes("This message was deleted"), "parent tombstone rendered");
+  form = feed.querySelectorAll(".edit-form")[0];
+  assert(!!form, "unrelated editor stays open after live delete");
+  ta = form.querySelectorAll(".edit-input")[0];
+  assert.strictEqual(ta.value, "keep this draft", "draft preserved after live delete");
+  assert.strictEqual(env.doc.activeElement, ta, "editor focus preserved after live delete");
+  assert.strictEqual(textOf(liveMsg(env, "m3").querySelectorAll(".reply-quote-body")[0]), "This message was deleted", "quote inside open editor refreshes without closing it");
+});
+
+test("Edit/Delete UI: local responses update reply quotes in other messages", async (assert) => {
+  const env = await createApp({
+    historyMessages: [
+      rawMsg("m1", 1, "hum_me", "Me", "before"),
+      rawMsg("m2", 2, "hum_b", "Bob", "reply", {
+        reply_to: { id: "m1", from: "Me", from_kind: "human", body: "before" }
+      })
+    ],
+    editHandler: (e, path, opts, parsed) => Promise.resolve(fakeResponse(
+      rawMsg("m1", 1, "hum_me", "Me", parsed.body, { edited_at: "2026-12-18T07:00:00Z" })
+    )),
+    deleteHandler: () => Promise.resolve(fakeResponse(
+      rawMsg("m1", 1, "hum_me", "Me", "", { deleted_at: "2026-12-18T07:10:00Z" })
+    ))
+  });
+  await flush(30);
+  liveMsg(env, "m1").querySelectorAll(".edit-btn")[0].click();
+  await flush(10);
+  const ta = env.doc.getElementById("feed").querySelectorAll(".edit-input")[0];
+  ta.value = "after";
+  env.doc.getElementById("feed").querySelectorAll(".save-btn")[0].click();
+  await flush(30);
+  assert.strictEqual(textOf(liveMsg(env, "m2").querySelectorAll(".reply-quote-body")[0]), "after", "local PATCH updates reply quotes");
+
+  liveMsg(env, "m1").querySelectorAll(".delete-btn")[0].click();
+  env.doc.getElementById("delete-confirm").click();
+  await flush(30);
+  assert.strictEqual(textOf(liveMsg(env, "m2").querySelectorAll(".reply-quote-body")[0]), "This message was deleted", "local DELETE updates reply quotes");
+});
+
+test("Long-poll fallback: wait timeout and periodic history merge apply edits/deletes", async (assert) => {
+  let serverMessages = [
+    rawMsg("m1", 1, "hum_a", "Alice", "poll old"),
+    rawMsg("m2", 2, "hum_b", "Bob", "poll reply", {
+      reply_to: { id: "m1", from: "Alice", from_kind: "human", body: "poll old" }
+    })
+  ];
+  let resolveWait = null;
+  let waitCount = 0;
+  const env = await createApp({
+    autoOpen: false,
+    historyHandler: () => Promise.resolve(fakeResponse({ messages: serverMessages })),
+    waitHandler: () => {
+      waitCount += 1;
+      if (waitCount === 1) {
+        return new Promise((resolve) => { resolveWait = () => resolve(fakeResponse({ messages: [] })); });
+      }
+      return new Promise(() => {});
+    }
+  });
+  await flush(30);
+  assert(env.feedText().includes("poll old"), "initial history rendered");
+  assert(env.ws, "WebSocket attempted first");
+  env.ws.onclose({});
+  await flush(60);
+  assert(env.waitCalls.length >= 1, "long-poll started");
+  assert(!!resolveWait, "first wait pending");
+
+  serverMessages = [
+    rawMsg("m1", 1, "hum_a", "Alice", "poll edited", { edited_at: "2026-12-18T06:00:00Z" }),
+    rawMsg("m2", 2, "hum_b", "Bob", "poll reply", {
+      reply_to: { id: "m1", from: "Alice", from_kind: "human", body: "poll edited" }
+    })
+  ];
+  resolveWait();
+  await flush(80);
+  assert(env.feedText().includes("poll edited"), "wait timeout history merge applies edit");
+  assert(!env.feedText().includes("poll old"), "old poll body removed");
+  assert.strictEqual(textOf(liveMsg(env, "m2").querySelectorAll(".reply-quote-body")[0]), "poll edited", "poll fallback updates reply quote after edit");
+
+  let pollTimer = null;
+  env.intervals.forEach((iv) => { if (iv.delay === 5000) pollTimer = iv; });
+  assert(!!pollTimer, "periodic polling history merge interval exists");
+  serverMessages = [
+    rawMsg("m1", 1, "hum_a", "Alice", "", { deleted_at: "2026-12-18T06:10:00Z" }),
+    rawMsg("m2", 2, "hum_b", "Bob", "poll reply", {
+      reply_to: { id: "m1", from: "Alice", from_kind: "human", body: "", deleted: true }
+    })
+  ];
+  pollTimer.fn();
+  await flush(80);
+  assert(env.feedText().includes("This message was deleted"), "periodic poll merge applies delete");
+  assert.strictEqual(textOf(liveMsg(env, "m2").querySelectorAll(".reply-quote-body")[0]), "This message was deleted", "poll fallback updates reply quote after delete");
 });
 
 test("Edit UI: Mermaid message edits as text and re-renders diagram after save; delete removes diagram", async (assert) => {

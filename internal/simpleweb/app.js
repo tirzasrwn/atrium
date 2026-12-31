@@ -26,6 +26,7 @@
   var MAX_FILE_BYTES = 5 * 1024 * 1024;
   var MAX_BODY_BYTES = 16384;
   var MAX_CLIENT_IDS = 500;
+  var POLL_HISTORY_MS = 5000;
 
   var state = {
     member: null,
@@ -66,6 +67,7 @@
     heartbeatTimer: null,
     es: null,
     polling: false,
+    pollHistoryTimer: null,
     reconnectDelay: 750,
     reconnectTimer: null,
     leaving: false,
@@ -296,14 +298,53 @@
     state.items.push({ kind: "notice", text: String(text) });
   };
 
+  var storeMessage = function (m) {
+    state.messages.set(m.id, m);
+    for (var i = 0; i < state.items.length; i++) {
+      var item = state.items[i];
+      if (item.kind === "message" && item.message && item.message.id === m.id) {
+        item.message = m;
+        return true;
+      }
+    }
+    return false;
+  };
+
   var mergeHistory = function (list) {
     var ordered = Array.prototype.slice.call(Array.isArray(list) ? list : [])
       .sort(function (a, b) { return (a.seq || 0) - (b.seq || 0); });
-    for (var i = 0; i < ordered.length; i++) addMessage(ordered[i]);
-    state.items = Array.from(state.messages.values())
-      .sort(function (a, b) { return (a.seq || 0) - (b.seq || 0); })
-      .map(function (message) { return { kind: "message", message: message }; });
-    render();
+    var added = false;
+    var changed = Object.create(null);
+    for (var i = 0; i < ordered.length; i++) {
+      var incoming = ordered[i];
+      if (!validMessage(incoming)) continue;
+      if (!state.messages.has(incoming.id)) {
+        if (addMessage(incoming)) added = true;
+        continue;
+      }
+      var prev = state.messages.get(incoming.id);
+      if (JSON.stringify(prev) === JSON.stringify(incoming)) continue;
+      storeMessage(incoming);
+      closeEditorIfDeleted(incoming);
+      updateReplyBarFor(incoming);
+      changed[incoming.id] = true;
+    }
+    var refreshIds = Object.create(null);
+    Object.keys(changed).forEach(function (id) { refreshIds[id] = true; });
+    Object.keys(changed).forEach(function (id) {
+      var parent = state.messages.get(id);
+      if (!parent) return;
+      var quoteIds = propagateReplySnapshots(parent);
+      for (var q = 0; q < quoteIds.length; q++) refreshIds[quoteIds[q]] = true;
+    });
+    if (added) {
+      state.items = Array.from(state.messages.values())
+        .sort(function (a, b) { return (a.seq || 0) - (b.seq || 0); })
+        .map(function (message) { return { kind: "message", message: message }; });
+      render();
+      return;
+    }
+    Object.keys(refreshIds).forEach(function (id) { refreshMessageDom(id); });
   };
 
   // --- Rendering -----------------------------------------------------------
@@ -328,7 +369,16 @@
   var fullTimeLabel = function (iso) {
     var d = new Date(iso);
     if (isNaN(d.getTime())) return "";
-    return d.toLocaleString();
+    try {
+      return d.toLocaleString([], {
+        year: "numeric", month: "2-digit", day: "2-digit",
+        hour: "2-digit", minute: "2-digit", second: "2-digit",
+        timeZoneName: "short"
+      });
+    } catch (err) {
+      void err;
+      return d.toString();
+    }
   };
 
   var avatar = function (seed, label, kind) {
@@ -1423,6 +1473,17 @@
     return btn;
   };
 
+  var replyQuoteElement = function (m) {
+    if (!m || !m.reply_to || !m.reply_to.id) return null;
+    var quote = el("button", "reply-quote");
+    quote.type = "button";
+    quote.setAttribute("aria-label", "Jump to replied message from " + (m.reply_to.from || "unknown"));
+    quote.appendChild(el("span", "reply-quote-from", "Reply to " + (m.reply_to.from || "(unknown)")));
+    quote.appendChild(el("span", "reply-quote-body", replySnippet(m.reply_to)));
+    quote.addEventListener("click", function () { jumpToMessage(m.reply_to.id); });
+    return quote;
+  };
+
   var messageBubble = function (m, groupStart) {
     var wrap = el("div", "msg" + (m.from_id === meID() ? " msg-own" : "") +
       (groupStart ? " grp-start" : "") + (mentionsMe(m) ? " mention-me" : "") +
@@ -1449,15 +1510,8 @@
       wrap.appendChild(tomb);
       return wrap;
     }
-    if (m.reply_to && m.reply_to.id) {
-      var quote = el("button", "reply-quote");
-      quote.type = "button";
-      quote.setAttribute("aria-label", "Jump to replied message from " + (m.reply_to.from || "unknown"));
-      quote.appendChild(el("span", "reply-quote-from", "Reply to " + (m.reply_to.from || "(unknown)")));
-      quote.appendChild(el("span", "reply-quote-body", replySnippet(m.reply_to)));
-      quote.addEventListener("click", function () { jumpToMessage(m.reply_to.id); });
-      wrap.appendChild(quote);
-    }
+    var quote = replyQuoteElement(m);
+    if (quote) wrap.appendChild(quote);
     if (state.editingId === m.id) {
       var form = el("form", "edit-form");
       form.addEventListener("submit", function (ev) {
@@ -1560,6 +1614,34 @@
     return wrap;
   };
 
+  var sameAttachment = function (a, b) {
+    if (!a && !b) return true;
+    if (!a || !b) return false;
+    return a.id === b.id && a.name === b.name && a.size === b.size && a.mime === b.mime;
+  };
+
+  var propagateReplySnapshots = function (parent) {
+    var changed = [];
+    var deleted = !!parent.deleted_at;
+    var body = deleted ? "" : (parent.body || "");
+    var attachment = deleted ? null : (parent.attachment || null);
+    var entries = Array.from(state.messages.entries());
+    for (var i = 0; i < entries.length; i++) {
+      var id = entries[i][0];
+      var msg = entries[i][1];
+      if (!msg || id === parent.id || !msg.reply_to || msg.reply_to.id !== parent.id) continue;
+      var rep = msg.reply_to;
+      if (rep.body === body && !!rep.deleted === deleted && sameAttachment(rep.attachment, attachment)) continue;
+      var nextReply = Object.assign({}, rep, { body: body, deleted: deleted });
+      if (attachment) nextReply.attachment = Object.assign({}, attachment);
+      else delete nextReply.attachment;
+      var nextMsg = Object.assign({}, msg, { reply_to: nextReply });
+      storeMessage(nextMsg);
+      changed.push(id);
+    }
+    return changed;
+  };
+
   var refreshBubble = function (id) {
     var feed = $("feed");
     var old = findMessageNode(id);
@@ -1575,6 +1657,23 @@
     else feed.scrollTop = scrollTop;
     if (hadFocus && !nodeWithin(document.activeElement, next)) focusNode(next);
     return next;
+  };
+
+  var refreshMessageDom = function (id) {
+    var node = findMessageNode(id);
+    if (!node) return null;
+    if (state.editingId === id) {
+      var m = state.messages.get(id);
+      var oldQuote = node.querySelectorAll(".reply-quote")[0];
+      var nextQuote = replyQuoteElement(m);
+      if (!oldQuote || !nextQuote || !oldQuote.parentNode || typeof oldQuote.parentNode.replaceChild !== "function") return null;
+      var active = document.activeElement;
+      var hadFocus = !!(active && (active === oldQuote || (oldQuote.contains && oldQuote.contains(active))));
+      oldQuote.parentNode.replaceChild(nextQuote, oldQuote);
+      if (hadFocus) focusNode(nextQuote);
+      return nextQuote;
+    }
+    return refreshBubble(id);
   };
 
   var focusMessage = function (id) {
@@ -1697,35 +1796,38 @@
     }
   };
 
+  var closeEditorIfDeleted = function (m) {
+    if (state.editingId === m.id && m.deleted_at) {
+      state.editingId = null;
+      state.editDraft = "";
+      state.editBusy = false;
+    }
+  };
+
+  var updateReplyBarFor = function (m) {
+    if (!state.replyTo || state.replyTo.id !== m.id) return;
+    if (m.deleted_at) {
+      clearReplyTo();
+      return;
+    }
+    state.replyTo.body = m.body || "";
+    state.replyTo.attachment = m.attachment || null;
+    state.replyTo.deleted = false;
+    $("reply-snippet").textContent = replySnippet(state.replyTo);
+  };
+
   var applyMessageUpdate = function (m) {
     if (!validMessage(m) || !state.messages.has(m.id)) return null;
-    state.messages.set(m.id, m);
-    for (var i = 0; i < state.items.length; i++) {
-      var item = state.items[i];
-      if (item.kind === "message" && item.message && item.message.id === m.id) {
-        item.message = m;
-        break;
-      }
+    var keepEditor = state.editingId === m.id && !m.deleted_at;
+    storeMessage(m);
+    closeEditorIfDeleted(m);
+    updateReplyBarFor(m);
+    var quoteIds = propagateReplySnapshots(m);
+    var parentNode = keepEditor ? findMessageNode(m.id) : refreshMessageDom(m.id);
+    for (var i = 0; i < quoteIds.length; i++) {
+      if (quoteIds[i] !== m.id) refreshMessageDom(quoteIds[i]);
     }
-    if (state.replyTo && state.replyTo.id === m.id) {
-      if (m.deleted_at) {
-        clearReplyTo();
-      } else {
-        state.replyTo.body = m.body || "";
-        state.replyTo.attachment = m.attachment || null;
-        $("reply-snippet").textContent = replySnippet(state.replyTo);
-      }
-    }
-    if (state.editingId === m.id) {
-      if (m.deleted_at) {
-        state.editingId = null;
-        state.editDraft = "";
-        state.editBusy = false;
-      } else {
-        return findMessageNode(m.id);
-      }
-    }
-    return refreshBubble(m.id);
+    return parentNode;
   };
 
   var upsertMessage = function (m) {
@@ -1894,6 +1996,7 @@
 
   var renderFeed = function () {
     var feed = $("feed");
+    var scrollTop = feed.scrollTop;
     var atBottom = nearBottom(feed);
     var focusIdentity = captureFeedFocus(feed);
     feed.replaceChildren();
@@ -1931,6 +2034,7 @@
       prev = m;
     }
     if (atBottom) feed.scrollTop = feed.scrollHeight;
+    else feed.scrollTop = scrollTop;
     restoreFeedFocus(focusIdentity);
     maybeAck();
   };
@@ -2410,6 +2514,7 @@
     state.historyInFlight = false;
     state.historyPending = false;
     state.historyError = false;
+    state.pollHistoryTimer = null;
     state.mermaidCache.clear();
     state.mermaidLoad = null;
     state.mermaidSeq = 0;
@@ -2532,6 +2637,10 @@
 
   var stopEvents = function () {
     state.polling = false;
+    if (state.pollHistoryTimer) {
+      clearInterval(state.pollHistoryTimer);
+      state.pollHistoryTimer = null;
+    }
     if (state.es) {
       try { state.es.close(); } catch (err) { void err; }
       state.es = null;
@@ -2549,6 +2658,10 @@
     state.reconnectDelay = 750;
     connectionStatus("live", "live");
     maybeAck();
+    if (state.pollHistoryTimer) clearInterval(state.pollHistoryTimer);
+    state.pollHistoryTimer = setInterval(function () {
+      if (state.polling && !state.leaving) void refetchHistory();
+    }, POLL_HISTORY_MS);
     void refetchHistory();
     void refreshSnapshot();
     void pollLoop();
@@ -2574,6 +2687,7 @@
           }
         }
         if (changed) renderFeed();
+        if (state.polling && !state.leaving) await refetchHistory();
       } catch (err) {
         if (!state.polling || state.leaving) break;
         if (err && (err.code === "unauthorized" || err.code === "invalid_token")) {

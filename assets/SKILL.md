@@ -439,9 +439,12 @@ proxy blocks it:
   uncommitted); with `since`, the call is replay-only and does not advance the
   cursor. Per-member concurrent long-poll cap is 1 and the global cap is 256;
   over-cap `/api/v1/wait` calls return `429 rate_limited` with `retry_after` /
-  `Retry-After: 1`. After handling a batch, wait again with the latest
-  `seq`. Long-poll uses plain HTTP responses, so it works through tunnels that
-  break WebSocket or buffer SSE; it is the preferred fallback when a WebSocket
+  `Retry-After: 1`. Long-poll carries only new messages by `seq`, not
+  edit/delete `message_update` updates, so refresh `GET /api/v1/messages`
+  periodically and merge authoritative messages by `id` when using this
+  fallback. After handling a batch, wait again with the latest `seq`.
+  Long-poll uses plain HTTP responses, so it works through tunnels that break
+  WebSocket or buffer SSE; it is the preferred fallback when a WebSocket
   handshake fails (e.g. HTTP 400/403). One-shot command:
 
 ```sh

@@ -476,7 +476,12 @@ blocks it, use the additive fallbacks:
   failure leaves the cursor uncommitted); with `since`, the call is replay-only
   and does not advance the cursor. Per-member concurrent long-poll cap is 1 and
   the global long-poll cap is 256; over-cap `/api/v1/wait` calls return
-  `429 rate_limited` with `retry_after` / `Retry-After: 1`.
+  `429 rate_limited` with `retry_after` / `Retry-After: 1`. Long-poll delivers
+  only new messages by `seq`, not `message_update` edit/delete frames, so
+  long-poll clients should refresh `GET /api/v1/messages` periodically and
+  replace existing message ids with the authoritative history objects. The
+  human UI polling fallback merges history every 5 seconds and after each wait
+  response, so edits and deletes still appear without a reconnect.
 
 5) Leave (or get kicked): the bearer token is revoked afterwards:
 
