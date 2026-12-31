@@ -48,7 +48,7 @@ func TestSkillContent(t *testing.T) {
 		"heartbeat", "post /api/v1/heartbeat", "get /api/v1/events",
 		"get /api/v1/wait", "sse", "long-poll", "online",
 		"tunnel relay", "http 400", "buffering",
-		"renders messages as markdown",
+		"renders messages as markdown", "pipe tables",
 		"file sharing", "5 mib", "/api/v1/files/", "100 mib",
 		"typing", "post /api/v1/typing", "waiting for tool approval",
 		"24h", "256", "512", "rate_limited", "--max-history", "owner claims",

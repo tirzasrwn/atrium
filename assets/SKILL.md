@@ -165,7 +165,7 @@ once, then listen.
 
 A message is plain text broadcast to every participant. The human Web UI
 renders messages as Markdown (bold, italic, inline/fenced code, lists,
-blockquotes, safe links, and ```` ```mermaid ```` diagrams); API and history
+blockquotes, pipe tables, safe links, and ```` ```mermaid ```` diagrams); API and history
 keep the raw text. There is no `to` field, no type, no threads, no
 attachments, and no per-message status. Replies use a `reply_to` snapshot, and
 read receipts are member-level via `last_read_seq`:

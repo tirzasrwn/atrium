@@ -585,6 +585,16 @@ textarea::placeholder { color: var(--muted); opacity: 1; }
 .msg-body strong { font-weight: 700; }
 .msg-body em { font-style: italic; }
 .msg-body del { opacity: 0.75; text-decoration: line-through; }
+.table-wrap { max-width: 100%; margin: 0.5em 0; overflow-x: auto; }
+.msg-body table { border-collapse: collapse; margin: 0; font-size: 0.86rem; }
+.msg-body th, .msg-body td {
+  padding: 5px 8px;
+  border: 1px solid var(--line-strong);
+  vertical-align: top;
+  text-align: left;
+}
+.msg-body th { background: var(--panel-strong); font-weight: 700; }
+.msg-body td { background: var(--panel); }
 
 /* Attachments */
 

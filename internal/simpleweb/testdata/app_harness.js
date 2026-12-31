@@ -1003,6 +1003,46 @@ test("file-composer: text-only send still uses JSON", async (assert) => {
   assert.strictEqual(parsed.body, "hello", "JSON body sent");
 });
 
+test("MD-table: pipe table renders header, body, alignment, inline markdown and mention", async (assert) => {
+  const env = await createApp({
+    historyMessages: [],
+    participants: [{ id: "hum_b", name: "Bob", kind: "human" }]
+  });
+  env.emit(msg("mt1", 1, "hum_a", "Alice", "ct1",
+    "| Name | Role |\n| :--- | ---: |\n| Alice | **admin** |\n| @Bob | dev |"));
+  await flush();
+  const body = lastMsgBody(env);
+  const tables = byTag(body, "TABLE");
+  assert.strictEqual(tables.length, 1, "one table rendered");
+  const ths = byTag(tables[0], "TH");
+  assert.strictEqual(ths.map(textOf).join("|"), "Name|Role", "header cells");
+  assert.strictEqual(ths[0].style.textAlign, "left", "left alignment applied");
+  assert.strictEqual(ths[1].style.textAlign, "right", "right alignment applied");
+  const tds = byTag(tables[0], "TD");
+  assert.strictEqual(tds.length, 4, "two body rows with two cells");
+  assert(byTag(tds[1], "STRONG").some((n) => textOf(n) === "admin"), "inline markdown inside cell");
+  const mentions = findAll(tds[2], (n) => n.nodeType === 1 &&
+    String(n.className || "").split(/\s+/).includes("mention"));
+  assert(mentions.some((n) => textOf(n) === "@Bob"), "mention highlighted inside table cell");
+});
+
+test("MD-table: escaped pipe, code pipe, and malformed separators", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  env.emit(msg("mt2", 1, "hum_a", "Alice", "ct2",
+    "| Expr |\n| --- |\n| `a|b` |\n| x \\| y |"));
+  env.emit(msg("mt3", 2, "hum_a", "Alice", "ct3", "| a | b |\n| --- |\n| 1 | 2 |"));
+  env.emit(msg("mt4", 3, "hum_a", "Alice", "ct4", "a | b\nnot a separator"));
+  await flush();
+  const feed = env.doc.getElementById("feed");
+  const tables = byTag(feed, "TABLE");
+  assert.strictEqual(tables.length, 1, "only valid table renders as TABLE");
+  const tds = byTag(tables[0], "TD");
+  assert.strictEqual(tds.length, 2, "escaped/code pipes stay within one cell");
+  assert(textOf(tds[0]).includes("a|b"), "pipe inside inline code preserved");
+  assert(textOf(tds[1]).includes("x | y"), "escaped pipe preserved");
+  assert(textOf(feed).includes("not a separator"), "malformed table stays paragraph text");
+});
+
 async function main() {
   let failed = 0;
   for (const t of tests) {

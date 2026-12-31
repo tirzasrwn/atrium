@@ -864,6 +864,65 @@
     }
   };
 
+  var splitTableRow = function (line) {
+    var s = String(line || "").trim();
+    if (s.charAt(0) === "|") s = s.slice(1);
+    if (s.length && s.charAt(s.length - 1) === "|" && s.charAt(s.length - 2) !== "\\") {
+      s = s.slice(0, -1);
+    }
+    var cells = [];
+    var buf = "";
+    var inCode = false;
+    for (var i = 0; i < s.length; i++) {
+      var ch = s.charAt(i);
+      if (ch === "\\" && i + 1 < s.length && s.charAt(i + 1) === "|") {
+        buf += "|";
+        i++;
+        continue;
+      }
+      if (ch === "`") {
+        inCode = !inCode;
+        buf += ch;
+        continue;
+      }
+      if (ch === "|" && !inCode) {
+        cells.push(buf.trim());
+        buf = "";
+        continue;
+      }
+      buf += ch;
+    }
+    cells.push(buf.trim());
+    return cells;
+  };
+
+  var tableAligns = function (line) {
+    if (!line || line.indexOf("-") < 0) return null;
+    var cells = splitTableRow(line);
+    if (!cells.length) return null;
+    var aligns = [];
+    for (var i = 0; i < cells.length; i++) {
+      var c = cells[i];
+      if (!/^:?-{3,}:?$/.test(c)) return null;
+      var align = "";
+      if (c.charAt(0) === ":" && c.charAt(c.length - 1) === ":") align = "center";
+      else if (c.charAt(c.length - 1) === ":") align = "right";
+      else if (c.charAt(0) === ":") align = "left";
+      aligns.push(align);
+    }
+    return aligns;
+  };
+
+  var tableStart = function (lines, idx) {
+    if (idx + 1 >= lines.length) return null;
+    if (String(lines[idx] || "").indexOf("|") < 0) return null;
+    var aligns = tableAligns(lines[idx + 1]);
+    if (!aligns) return null;
+    var header = splitTableRow(lines[idx]);
+    if (!header.length || header.length !== aligns.length) return null;
+    return { header: header, aligns: aligns };
+  };
+
   var isMarkdownBlockStart = function (line) {
     return MD_FENCE_OPEN.test(line) || MD_HEADING.test(line) || MD_HR.test(line) ||
       MD_UL.test(line) || MD_OL.test(line) || MD_QUOTE.test(line);
@@ -892,6 +951,45 @@
           i = j + 1;
           continue;
         }
+      }
+      var table = tableStart(lines, i);
+      if (table) {
+        var tableWrap = el("div", "table-wrap");
+        var tbl = el("table");
+        var thead = el("thead");
+        var headRow = el("tr");
+        for (var tc = 0; tc < table.header.length; tc++) {
+          var th = el("th");
+          if (table.aligns[tc]) th.style.textAlign = table.aligns[tc];
+          renderInline(th, table.header[tc]);
+          headRow.appendChild(th);
+        }
+        thead.appendChild(headRow);
+        tbl.appendChild(thead);
+        var tbody = el("tbody");
+        var rowIdx = i + 2;
+        while (rowIdx < lines.length && lines[rowIdx].trim() && lines[rowIdx].indexOf("|") >= 0) {
+          var cells = splitTableRow(lines[rowIdx]);
+          if (cells.length < table.header.length) {
+            while (cells.length < table.header.length) cells.push("");
+          } else if (cells.length > table.header.length) {
+            cells = cells.slice(0, table.header.length);
+          }
+          var trow = el("tr");
+          for (var tdIdx = 0; tdIdx < table.header.length; tdIdx++) {
+            var td = el("td");
+            if (table.aligns[tdIdx]) td.style.textAlign = table.aligns[tdIdx];
+            renderInline(td, cells[tdIdx]);
+            trow.appendChild(td);
+          }
+          tbody.appendChild(trow);
+          rowIdx++;
+        }
+        tbl.appendChild(tbody);
+        tableWrap.appendChild(tbl);
+        container.appendChild(tableWrap);
+        i = rowIdx;
+        continue;
       }
       var heading = line.match(MD_HEADING);
       if (heading) {
@@ -947,7 +1045,7 @@
       }
       var para = [line];
       i++;
-      while (i < lines.length && lines[i].trim() && !isMarkdownBlockStart(lines[i])) {
+      while (i < lines.length && lines[i].trim() && !isMarkdownBlockStart(lines[i]) && !tableStart(lines, i)) {
         para.push(lines[i]);
         i++;
       }
