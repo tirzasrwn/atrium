@@ -26,6 +26,7 @@ type joinResponse struct {
 	Room             simple.Room   `json:"room"`
 	CSRFToken        string        `json:"csrf_token,omitempty"`
 	ParticipantToken string        `json:"participant_token,omitempty"`
+	KeptAs           string        `json:"kept_as,omitempty"`
 }
 
 type typingRequest struct {
@@ -40,6 +41,7 @@ type sessionResponse struct {
 	Member    simple.Member `json:"member"`
 	Room      simple.Room   `json:"room"`
 	CSRFToken *string       `json:"csrf_token"`
+	KeptAs    string        `json:"kept_as,omitempty"`
 }
 
 func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
@@ -84,6 +86,7 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 			Member:    member,
 			Room:      s.svc.Room(),
 			CSRFToken: s.csrfFor(sessionToken),
+			KeptAs:    s.keptAs(),
 		})
 	case simple.KindAgent:
 		token, member, err := s.svc.JoinAgent(req.Token, req.Name)
@@ -98,6 +101,7 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 			Member:           member,
 			Room:             s.svc.Room(),
 			ParticipantToken: token,
+			KeptAs:           s.keptAs(),
 		})
 	}
 }
@@ -124,7 +128,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	resp := sessionResponse{Member: auth.member, Room: s.svc.Room()}
+	resp := sessionResponse{Member: auth.member, Room: s.svc.Room(), KeptAs: s.keptAs()}
 	if auth.viaCookie {
 		csrf := auth.csrf
 		resp.CSRFToken = &csrf

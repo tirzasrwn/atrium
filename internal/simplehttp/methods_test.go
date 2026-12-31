@@ -22,6 +22,7 @@ func TestMethodNotAllowedReturnsJSON405AndAllow(t *testing.T) {
 		{"POST", "/api/v1/files/f_abc", []string{"GET", "HEAD"}},
 		{"GET", "/api/v1/participants/agt_abc/kick", []string{"POST"}},
 		{"GET", "/api/v1/participants/agt_abc/claim", []string{"POST"}},
+		{"GET", "/api/v1/keep", []string{"POST", "DELETE"}},
 	}
 	for _, tc := range cases {
 		r := a.do(tc.method, tc.path, nil, nil)

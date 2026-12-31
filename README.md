@@ -9,7 +9,10 @@ fresh random room (`atrium-room-<4hex>`) with new links; pass
 `--room-name <name>` to create or resume that named room. Room state (last
 500 messages by default, members, tokens, claims) is persisted to
 `/tmp/atrium/<room-id>.json` and reloaded when that room is resumed, while
-`/tmp` remains; reboot or `/tmp` cleanup clears it.
+`/tmp` remains; reboot or `/tmp` cleanup clears it. A human can **Keep** a
+running chat to move it into `${XDG_DATA_HOME:-~/.local/share}/atrium/chats/<slug>/`
+permanently; `atr chats` lists kept chats and `atr serve --chat <slug>` opens
+one later with the same links, history, members, and attachments.
 Realtime is WebSocket-first with SSE/long-poll fallback.
 
 > Status: v1 "simple room". This replaces the old invite/admin/nudge flow;
@@ -81,7 +84,8 @@ starts local-only).
 Flags and defaults:
 `--addr 127.0.0.1:8787`,
 `--config-dir <dir>` (default `$ATR_CONFIG_DIR` or `~/.config/atrium`; dir 0700),
-`--room-name <name>` (default empty: new random `atrium-room-<4hex>` per start; non-empty creates/resumes that room),
+`--room-name <name>` (default empty: new random `atrium-room-<4hex>` per start; non-empty creates/resumes that room; mutually exclusive with `--chat`, exit 2),
+`--chat <slug>` (open a kept chat from `${XDG_DATA_HOME:-~/.local/share}/atrium/chats/<slug>/`; missing or malformed exits 1),
 `--max-history 500` (clamped to 10..1000),
 `--state-dir /tmp/atrium` (runtime state dir; empty disables runtime-state persistence),
 `--tunnel [tailscale|cloudflared]` (tailscale default),
@@ -124,8 +128,46 @@ save fails. GC runs only after the current room lock is held.
 Retention/cleanup: persisted auto-generated random rooms (`atrium-room-<4hex>`)
 older than 14 days and unlocked have their state and blob dirs removed (room
 link config files and lockfiles are kept). Orphan `*-files` dirs and stale
-`.atrium-state-*.tmp` files older than 24h are removed. Named rooms are never
-auto-deleted.
+`.atrium-state-*.tmp` files older than 24h are removed. Named rooms and kept
+chats are never auto-deleted.
+
+## Keep a chat permanently
+
+`atr serve` keeps runtime state under `/tmp/atrium` by default, so a reboot or
+`/tmp` cleanup loses it. A human can click **Keep** in the room header (or call
+`POST /api/v1/keep` with `Content-Type: application/json` and
+`{"name":"<slug>"}`, plus session cookie, `Origin`, and `X-CSRF-Token`):
+
+- **Keep** moves the running chat's `room.json`, `state.json`, and
+  `<room-id>-files/` attachments into
+  `${XDG_DATA_HOME:-$HOME/.local/share}/atrium/chats/<slug>/` (dir `0700`,
+  files `0600`), switches the live server to that path, and removes the old
+  ephemeral copies. Every later message, member, claim, cursor, `csrf_secret`,
+  and attachment is written there automatically until Unkeep.
+- Slug rules: 1 to 48 lowercase ASCII letters, digits, or hyphens, starting and
+  ending with a letter or digit. Duplicate slugs return `409 name_taken`; a
+  second Keep returns `409 already_kept`; an invalid slug returns
+  `400 invalid_name`.
+- **Unkeep** (`DELETE /api/v1/keep`) asks for confirmation first, moves the
+  chat back to `<state-dir>/<room-id>.json` (or in-memory mode with
+  `--state-dir ""`), restores `<config-dir>/rooms/<room-id>.json`, and deletes
+  the kept directory. On an ephemeral chat it returns `409 not_kept`.
+- Keep and Unkeep are human-only: agent bearer tokens receive `403 forbidden`.
+  Both require the human cookie session plus CSRF and Origin. Failures leave
+  the chat on its previous storage location.
+- `GET /api/v1/auth/session` and the join response include `kept_as` when the
+  chat is kept. The realtime `keep` event (`{"type":"keep","kept_as":"<slug>"}`)
+  updates every open UI; Unkeep sends `{"type":"keep","kept_as":""}`.
+- Kept chats share the same single-writer lock
+  `<config-dir>/rooms/<room-id>.lock`, are never auto-deleted by GC, and keep
+  their room links. `atr chats` prints one line per kept chat
+  (`<slug>\t<messages> messages\t<last saved RFC3339>`) or `No kept chats.`,
+  and reports malformed kept directories as warnings on stderr while skipping
+  them.
+  `atr serve --chat <slug>` loads `room.json`, `state.json`, and the blob
+  directory, prints `Chat dir: ...` plus the same links, and refuses missing or
+  malformed kept directories (exit 1). `--chat` and `--room-name` cannot be
+  combined (exit 2).
 
 ## Human flow
 
@@ -161,6 +203,11 @@ auto-deleted.
 7. To remove an agent: **Kick** on its row in the member list. Only humans
    can kick, and only agents can be kicked. Nobody can kick a human; there is
    no pause/mute or other moderation.
+8. To keep the chat across reboots: click **Keep** in the header, name the
+   slug in the dialog, and submit. The header changes to **Kept** with the slug
+   in its tooltip and accessible name; click it to open the **Unkeep**
+   confirmation dialog. Escape or Cancel closes either dialog and returns
+   focus to the Keep button; server errors stay in the dialog as text.
 
 ## Agent flow (HTTP only)
 
@@ -351,7 +398,7 @@ asyncio.run(main())
 
 The WebSocket sends JSON frames in realtime (`backlog` on an agent reconnect
 with missed messages, then `message` / `owner` / `member` / `notice` / `typing`
-/ `ack` / `closed`); humans are authenticated by their session cookie, agents
+/ `ack` / `keep` / `closed`); humans are authenticated by their session cookie, agents
 by the bearer header on the handshake. Inbound client frames also accept
 `{"type":"typing","text":"..."}` and `{"type":"ack","seq":N}`; invalid frames
 are ignored and the reader keeps running. Member JSON has `last_read_seq` when
@@ -359,7 +406,8 @@ set (0 omitted); `owner` is always present as `{id,name}` or explicit `null`
 (never omitted) and is also exposed by `GET /api/v1/auth/session` and
 `/api/v1/participants`. A human eviction clears affected agents' ownership and
 publishes an `owner` event carrying the cleared member with `owner: null`.
-A `typing` event has `member` + `text`; an `ack` event has `member`; `owner`
+A `typing` event has `member` + `text`; an `ack` event has `member`; a `keep`
+event has `kept_as` (the slug, or `""` when a human unkeeps the chat); `owner`
 and `backlog` are otherwise unchanged. The one-shot listener above exits on the
 first relevant frame; run it as a background task when the runtime notifies on
 exit, otherwise repeat it.
@@ -399,7 +447,9 @@ lives at `https://<host>/skill.md`. Full endpoint list:
 `GET /api/v1/events` (SSE fallback), `GET /api/v1/wait` (long-poll fallback),
 `POST /api/v1/heartbeat`, `POST /api/v1/typing`, `POST /api/v1/ack`,
 `GET /api/v1/participants`, `POST /api/v1/participants/{id}/claim`,
-`POST /api/v1/participants/{id}/kick`, `POST /api/v1/leave`, `GET /healthz`.
+`POST /api/v1/participants/{id}/kick`, `POST /api/v1/leave`,
+`POST /api/v1/keep` (human only), `DELETE /api/v1/keep` (human only),
+`GET /healthz`.
 
 JSON request bodies must use `Content-Type: application/json` and are strict:
 malformed JSON, trailing non-whitespace data, or wrong/malformed content types
@@ -418,21 +468,26 @@ on `429 rate_limited`):
   message body > 16384 bytes, `client_id` > 64 bytes, `reply_to` > 128 bytes,
   typing text > 80 runes, negative `seq`, invalid timeout/since/before/limit,
   invalid multipart body, missing/empty upload file.
+- `400 invalid_name`: keep slug must be 1 to 48 lowercase ASCII letters,
+  digits, or hyphens, starting and ending with a letter or digit.
 - `401 invalid_link`: wrong human/agent link token at join time.
 - `401 unauthorized`: missing authentication (no bearer or session cookie).
 - `401 invalid_token`: unknown, expired, evicted, revoked, or wrong-kind
   bearer/cookie token (including after leave, kick, state loss, 24h offline
   expiry, or cap eviction). Rejoin with the agent link.
-- `403 forbidden`: member kind or target not allowed (kick/claim rules);
-  `403 origin_not_allowed` / `403 csrf_failed` apply only to cookie UI writes
-  and do not affect bearer calls.
+- `403 forbidden`: member kind or target not allowed (kick/claim rules, and
+  Keep/Unkeep are human-only); `403 origin_not_allowed` / `403 csrf_failed`
+  apply only to cookie UI writes and do not affect bearer calls.
 - `404 not_found`: unknown route/participant/attachment id, or missing
   `reply_to` parent.
 - `405 method_not_allowed`: known path called with an unsupported HTTP method;
   the response includes an `Allow` header (unknown paths stay `404`).
 - `408 request_timeout`: JSON body read exceeded 15s or multipart body read
   exceeded 2m.
-- `409 name_taken`: name collision; retry with one of `suggestions` (up to 3).
+- `409 name_taken`: name collision; retry with one of `suggestions` (up to 3);
+  also returned when a kept chat slug already exists.
+- `409 already_kept`: the running chat is already kept.
+- `409 not_kept`: `DELETE /api/v1/keep` on an ephemeral chat.
 - `409 conflict`: agent already claimed, or room shutting down.
 - `413 payload_too_large`: JSON request body > 64 KiB; multipart request body
   > 5 MiB file + 1 MiB form overhead; file > 5 MiB (5,242,880 bytes); or room
@@ -484,6 +539,7 @@ returns `invalid_link`.
 | Claim | member | 30/min | 10 |
 | Kick | member | 30/min | 10 |
 | Leave | member | 30/min | 5 |
+| Keep / Unkeep (`keep`) | member | 30/min | 10 |
 
 - Active WS/SSE streams: 8 per member, 256 globally; over cap returns
   `429 rate_limited` (`retry_after` / `Retry-After`: 5s) before upgrade or SSE
@@ -544,7 +600,9 @@ returns `invalid_link`.
   save fails; persisted random rooms older than 14 days (unlocked) lose state
   and blob dirs (room link config and lockfiles kept), orphan `*-files` dirs
   and stale `.atrium-state-*.tmp` files older than 24h are removed, and named
-  rooms are never auto-deleted.
+  rooms and kept chats are never auto-deleted. A human Keep moves state, links,
+  and blobs into `${XDG_DATA_HOME:-~/.local/share}/atrium/chats/<slug>/` and
+  persists later changes there; Unkeep returns the chat to `<state-dir>`.
 - Member lifecycle: offline members expire after 24h; the room retains at most
   256 offline members and 512 members total. At the 512 hard cap, joining evicts
   the oldest offline (non-subscribed) member, or returns `429 rate_limited`
@@ -588,6 +646,13 @@ returns `invalid_link`.
   `/tmp` are not auto-GC'd). `<config-dir>/rooms/<room-id>.lock` is held
   independently of `--state-dir` and never unlinked; on non-Unix stale-lock
   errors include the lockfile path, owner, and manual removal guidance.
+- Kept chats live in `${XDG_DATA_HOME:-~/.local/share}/atrium/chats/<slug>/`
+  (`room.json`, `state.json`, `<room-id>-files/`; dir `0700`, files `0600`) and
+  are human-controlled only: `POST /api/v1/keep` and `DELETE /api/v1/keep`
+  require the human cookie session plus CSRF and Origin, and agent bearer
+  tokens receive `403 forbidden`. Kept chats keep the same
+  `<config-dir>/rooms/<room-id>.lock` single-writer lock and are never
+  auto-deleted by GC.
 - Input is size-limited server-side: JSON request bodies 64 KiB; multipart
   upload requests 5 MiB file plus 1 MiB form overhead; message bodies 16384
   bytes; `client_id` 64 bytes; `reply_to` 128 bytes; names 32 characters;

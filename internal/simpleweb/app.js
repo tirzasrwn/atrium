@@ -8,6 +8,7 @@
     events: "/api/v1/ws",
     wait: "/api/v1/wait",
     leave: "/api/v1/leave",
+    keep: "/api/v1/keep",
     participants: "/api/v1/participants",
     heartbeat: "/api/v1/heartbeat",
     kickPrefix: "/api/v1/participants/",
@@ -63,7 +64,11 @@
     reconnectDelay: 750,
     reconnectTimer: null,
     leaving: false,
-    inviteToken: ""
+    inviteToken: "",
+    keptAs: "",
+    keepDialog: null,
+    keepBusy: false,
+    keepRequest: 0
   };
 
   var $ = function (id) { return document.getElementById(id); };
@@ -114,7 +119,9 @@
       state.member = data.member;
       if (data.room) state.room = data.room;
       if (typeof data.csrf_token === "string" && data.csrf_token) state.csrf = data.csrf_token;
+      state.keptAs = typeof data.kept_as === "string" ? data.kept_as : "";
       upsertMember(Object.assign({}, data.member, { online: true }));
+      renderKeep();
       return true;
     } catch (err) {
       void err;
@@ -1644,9 +1651,203 @@
       (state.members.size === 1 ? " member" : " members");
   };
 
+  var KEEP_NAME_RE = /^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?$/;
+
+  var setKeepError = function (id, text) {
+    var node = $(id);
+    if (!node) return;
+    node.textContent = text || "";
+    node.hidden = !text;
+  };
+
+  var renderKeep = function () {
+    var btn = $("keep-btn");
+    if (!btn) return;
+    var canKeep = !!(state.member && state.member.kind === "human");
+    btn.hidden = !canKeep;
+    var kept = state.keptAs || "";
+    var label = $("keep-label");
+    if (label) label.textContent = kept ? "Kept" : "Keep";
+    btn.classList.toggle("kept", !!kept);
+    if (kept) {
+      btn.setAttribute("aria-label", "Kept as " + kept + ". Stop keeping this chat");
+      btn.setAttribute("title", "Kept as " + kept + ". Click to stop keeping");
+    } else {
+      btn.setAttribute("aria-label", "Keep this chat permanently");
+      btn.setAttribute("title", "Keep this chat permanently");
+    }
+  };
+
+  var keepDialogControls = function () {
+    var ids = state.keepDialog === "keep"
+      ? ["keep-name", "keep-cancel", "keep-submit"]
+      : ["unkeep-cancel", "unkeep-confirm"];
+    return ids.map(function (id) { return $(id); }).filter(function (node) {
+      return !!node && !node.disabled && !node.hidden;
+    });
+  };
+
+  var openKeepModal = function (kind) {
+    if (!state.member || state.member.kind !== "human" || state.keepDialog) return;
+    state.keepDialog = kind;
+    setKeepError("keep-error", "");
+    setKeepError("unkeep-error", "");
+    var modal = $(kind === "keep" ? "keep-modal" : "unkeep-modal");
+    if (kind === "keep") {
+      var input = $("keep-name");
+      if (input) input.value = state.keptAs || "";
+    }
+    if (modal) modal.hidden = false;
+    setInert($("app"), true);
+    var focusNode = kind === "keep" ? $("keep-name") : $("unkeep-cancel");
+    if (focusNode && typeof focusNode.focus === "function") focusNode.focus();
+  };
+
+  var closeKeepModal = function (force) {
+    if (!state.keepDialog) return;
+    if (state.keepBusy && !force) return;
+    var kind = state.keepDialog;
+    state.keepDialog = null;
+    state.keepBusy = false;
+    var modal = $(kind === "keep" ? "keep-modal" : "unkeep-modal");
+    if (modal) modal.hidden = true;
+    setKeepError("keep-error", "");
+    setKeepError("unkeep-error", "");
+    var submit = $("keep-submit");
+    if (submit) submit.disabled = false;
+    var confirm = $("unkeep-confirm");
+    if (confirm) confirm.disabled = false;
+    var keepCancel = $("keep-cancel");
+    if (keepCancel) keepCancel.disabled = false;
+    var unkeepCancel = $("unkeep-cancel");
+    if (unkeepCancel) unkeepCancel.disabled = false;
+    setInert($("app"), false);
+    var btn = $("keep-btn");
+    if (btn && typeof btn.focus === "function") btn.focus();
+  };
+
+  var keepNameError = function (name) {
+    if (!name) return "Enter a chat name.";
+    if (!KEEP_NAME_RE.test(name)) {
+      return "Use 1 to 48 lowercase letters, digits, or hyphens; start and end with a letter or digit.";
+    }
+    return "";
+  };
+
+  var submitKeepModal = async function () {
+    if (state.keepDialog !== "keep" || state.keepBusy) return;
+    var input = $("keep-name");
+    var name = String(input.value || "").trim();
+    var localError = keepNameError(name);
+    if (localError) {
+      setKeepError("keep-error", localError);
+      if (typeof input.focus === "function") input.focus();
+      return;
+    }
+    var token = ++state.keepRequest;
+    state.keepBusy = true;
+    var submit = $("keep-submit");
+    if (submit) submit.disabled = true;
+    var keepCancel = $("keep-cancel");
+    if (keepCancel) keepCancel.disabled = true;
+    setKeepError("keep-error", "");
+    try {
+      var data = await api(API.keep, jsonInit({ name: name }));
+      if (state.keepRequest !== token || state.keepDialog !== "keep") return;
+      var slug = data && typeof data.kept_as === "string" && data.kept_as ? data.kept_as : name;
+      state.keptAs = slug;
+      renderKeep();
+      closeKeepModal(true);
+    } catch (err) {
+      if (state.keepRequest !== token || state.keepDialog !== "keep") return;
+      var message = err && err.message ? err.message : "Could not keep this chat.";
+      if (err && err.code === "invalid_name") {
+        message = keepNameError("invalid");
+      }
+      setKeepError("keep-error", message);
+      if (typeof input.focus === "function") input.focus();
+    } finally {
+      if (state.keepRequest === token) {
+        state.keepBusy = false;
+        if (submit) submit.disabled = false;
+        if (keepCancel) keepCancel.disabled = false;
+      }
+    }
+  };
+
+  var submitUnkeepModal = async function () {
+    if (state.keepDialog !== "unkeep" || state.keepBusy) return;
+    var token = ++state.keepRequest;
+    state.keepBusy = true;
+    var confirm = $("unkeep-confirm");
+    if (confirm) confirm.disabled = true;
+    var unkeepCancel = $("unkeep-cancel");
+    if (unkeepCancel) unkeepCancel.disabled = true;
+    setKeepError("unkeep-error", "");
+    try {
+      var headers = {};
+      if (state.csrf) headers["X-CSRF-Token"] = state.csrf;
+      await api(API.keep, { method: "DELETE", headers: headers });
+      if (state.keepRequest !== token || state.keepDialog !== "unkeep") return;
+      state.keptAs = "";
+      renderKeep();
+      closeKeepModal(true);
+    } catch (err) {
+      if (state.keepRequest !== token || state.keepDialog !== "unkeep") return;
+      setKeepError("unkeep-error", err && err.message ? err.message : "Could not stop keeping this chat.");
+      if (confirm && typeof confirm.focus === "function") confirm.focus();
+    } finally {
+      if (state.keepRequest === token) {
+        state.keepBusy = false;
+        if (confirm) confirm.disabled = false;
+        if (unkeepCancel) unkeepCancel.disabled = false;
+      }
+    }
+  };
+
+  var wireKeep = function () {
+    var btn = $("keep-btn");
+    if (btn) btn.addEventListener("click", function () {
+      if (state.keptAs) openKeepModal("unkeep");
+      else openKeepModal("keep");
+    });
+    var form = $("keep-form");
+    if (form) form.addEventListener("submit", function (ev) {
+      if (ev.preventDefault) ev.preventDefault();
+      void submitKeepModal();
+    });
+    var keepCancel = $("keep-cancel");
+    if (keepCancel) keepCancel.addEventListener("click", function () { closeKeepModal(false); });
+    var unkeepCancel = $("unkeep-cancel");
+    if (unkeepCancel) unkeepCancel.addEventListener("click", function () { closeKeepModal(false); });
+    var confirm = $("unkeep-confirm");
+    if (confirm) confirm.addEventListener("click", function () { void submitUnkeepModal(); });
+    document.addEventListener("keydown", function (ev) {
+      if (!state.keepDialog) return;
+      if (ev.key === "Escape") {
+        if (ev.preventDefault) ev.preventDefault();
+        if (!state.keepBusy) closeKeepModal(false);
+        return;
+      }
+      if (ev.key !== "Tab") return;
+      var controls = keepDialogControls();
+      if (!controls.length) {
+        if (ev.preventDefault) ev.preventDefault();
+        return;
+      }
+      var idx = controls.indexOf(document.activeElement);
+      var next;
+      if (ev.shiftKey) next = idx <= 0 ? controls.length - 1 : idx - 1;
+      else next = idx < 0 || idx === controls.length - 1 ? 0 : idx + 1;
+      if (ev.preventDefault) ev.preventDefault();
+      if (controls[next] && typeof controls[next].focus === "function") controls[next].focus();
+    });
+  };
+
   var render = function () {
     renderFeed();
     renderMembers();
+    renderKeep();
   };
 
   // --- Actions -------------------------------------------------------------
@@ -1746,6 +1947,10 @@
     state.mermaidSeq = 0;
     state.modalSource = null;
     state.modalTrigger = null;
+    state.keptAs = "";
+    state.keepDialog = null;
+    state.keepBusy = false;
+    state.keepRequest += 1;
     state.lastMentionId = null;
     clearReplyTo();
     hideMentionMenu();
@@ -1772,6 +1977,22 @@
       modal.hidden = true;
       setInert($("app"), false);
     }
+    var keepModal = $("keep-modal");
+    if (keepModal) keepModal.hidden = true;
+    var unkeepModal = $("unkeep-modal");
+    if (unkeepModal) unkeepModal.hidden = true;
+    setKeepError("keep-error", "");
+    setKeepError("unkeep-error", "");
+    var keepSubmit = $("keep-submit");
+    if (keepSubmit) keepSubmit.disabled = false;
+    var unkeepConfirm = $("unkeep-confirm");
+    if (unkeepConfirm) unkeepConfirm.disabled = false;
+    var keepCancel = $("keep-cancel");
+    if (keepCancel) keepCancel.disabled = false;
+    var unkeepCancel = $("unkeep-cancel");
+    if (unkeepCancel) unkeepCancel.disabled = false;
+    renderKeep();
+    setInert($("app"), false);
     state.leaving = false;
   };
 
@@ -1978,6 +2199,9 @@
       updateReadReceipts();
     } else if (ev.type === "typing") {
       handleTypingEvent(ev);
+    } else if (ev.type === "keep") {
+      state.keptAs = typeof ev.kept_as === "string" ? ev.kept_as : "";
+      renderKeep();
     } else if (ev.type === "notice") {
       addNotice(ev.notice);
       renderFeed();
@@ -2054,6 +2278,8 @@
       else updateReadReceipts();
     } catch (err) {
       void err;
+    } finally {
+      if (state.polling) void refreshSession();
     }
   };
 
@@ -2086,6 +2312,7 @@
     state.member = data.member || null;
     if (data.room) state.room = data.room;
     if (typeof data.csrf_token === "string" && data.csrf_token) state.csrf = data.csrf_token;
+    state.keptAs = typeof data.kept_as === "string" ? data.kept_as : "";
     if (state.member) {
       var self = Object.assign({}, state.member, { online: true });
       upsertMember(self);
@@ -2621,6 +2848,7 @@
   wireTheme();
   wireJoin();
   wireRoom();
+  wireKeep();
   wireDiagramModal();
   wireMentions();
   sessionProbe().then(function (ok) {

@@ -29,6 +29,7 @@ var rateRuleSet = map[string]rateRule{
 	"claim":        {perMin: 30, burst: 10},
 	"kick":         {perMin: 30, burst: 10},
 	"leave":        {perMin: 30, burst: 5},
+	"keep":         {perMin: 30, burst: 10},
 }
 
 type rateBucket struct {

@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -60,6 +61,7 @@ const (
 	EventOwner   = "owner"
 	EventTyping  = "typing"
 	EventAck     = "ack"
+	EventKeep    = "keep"
 )
 
 // Kind is a member kind: KindHuman or KindAgent.
@@ -134,6 +136,20 @@ type Event struct {
 	Member  *Member  `json:"member,omitempty"`
 	Notice  string   `json:"notice,omitempty"`
 	Text    string   `json:"text,omitempty"`
+	KeptAs  string   `json:"kept_as,omitempty"`
+}
+
+// MarshalJSON keeps the kept-as field present on keep events even when it is
+// empty, so clients can distinguish an Unkeep announcement from other events.
+func (e Event) MarshalJSON() ([]byte, error) {
+	if e.Type == EventKeep {
+		return json.Marshal(struct {
+			Type   string `json:"type"`
+			KeptAs string `json:"kept_as"`
+		}{Type: e.Type, KeptAs: e.KeptAs})
+	}
+	type eventAlias Event
+	return json.Marshal(eventAlias(e))
 }
 
 // ListFilter selects a message range: seq > Since, seq < Before. A zero
@@ -223,6 +239,9 @@ type Service struct {
 	// It is a leaf lock: never acquire s.mu for I/O while holding it, except
 	// brief snapshot/state checks.
 	persistMu sync.Mutex
+	// blobMu serializes blob-directory mutations against storage transitions.
+	// Lock order is persistMu (when held), then blobMu, then s.mu.
+	blobMu sync.RWMutex
 
 	mu sync.Mutex
 	// Guards everything below.
@@ -352,7 +371,7 @@ func New(cfg Config) (*Service, error) {
 			return nil, err
 		}
 	}
-	if err := s.cleanupOrphanBlobsLocked(); err != nil {
+	if err := s.cleanupOrphanBlobs(blobDir); err != nil {
 		releaseLock()
 		return nil, fmt.Errorf("state: cleanup blob dir: %w", err)
 	}
@@ -1154,14 +1173,20 @@ func (s *Service) CloseWithError() error {
 	if err := s.flushState(true); err != nil {
 		errs = append(errs, err)
 	}
-	if s.statePath == "" {
-		if err := os.RemoveAll(s.blobDir); err != nil {
+	s.blobMu.Lock()
+	s.mu.Lock()
+	noPersistence := s.statePath == ""
+	blobDir := s.blobDir
+	s.mu.Unlock()
+	if noPersistence {
+		if err := os.RemoveAll(blobDir); err != nil {
 			errs = append(errs, fmt.Errorf("remove ephemeral blob dir: %w", err))
 		}
 		// Remove the shared parent only if it is empty; ENOTEMPTY and ENOENT
 		// mean another instance is present or already cleaned it up.
-		_ = os.Remove(filepath.Dir(s.blobDir))
+		_ = os.Remove(filepath.Dir(blobDir))
 	}
+	s.blobMu.Unlock()
 	if s.stateLock != nil {
 		if err := s.stateLock.release(); err != nil {
 			errs = append(errs, fmt.Errorf("release state lock: %w", err))
