@@ -43,9 +43,9 @@ Notification API in the human web UI, with no backend change.
 - UI follows `DESIGN.md` and antislop mode DURING: Catppuccin tokens only, dial
   ENERGY 1 / RHYTHM 1 / MOTION 1, accessible name, real states, keyboard
   reachable, 44px mobile tap target, no em dashes in new copy.
-- Notification preference stored in `localStorage` under `atrium_notify_mode`
-  (`"off" | "mentions" | "all"`); storage failures fall back to in-memory
-  state.
+- Notification preference stored in a same-site `atrium_notify_mode` cookie
+  (`"off" | "mentions" | "all"`) because the project's asset test forbids
+  `localStorage`; cookie access failures fall back to in-memory state.
 
 ## Approaches considered
 

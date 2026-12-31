@@ -12,6 +12,11 @@ Reading this as: a real-time group chat app for humans and AI agents, in a calm 
 - **Shape:** one small radius scale for controls (8px), bubbles (12px), and cards (16px); pills are reserved for badges and the mention counter.
 - **States:** the feed has loading, empty, and error copy; join errors are text, not color alone; connection state has text plus a dot; presence has an accessible label.
 
+## Browser notifications
+
+- The header bell button (`U+F0F3`) shows the current mode label (`Off`, `Mentions`, `All`, or `Blocked`) and keeps the same accessible-name, hover/focus, and 44px mobile target rules as Keep; on narrow widths the label collapses like Keep while the accessible name keeps the mode. The mode is stored in the `atrium_notify_mode` cookie because the project forbids `localStorage`.
+- Notifications use the browser Notification API only while the tab/window is not active, for other members' live messages, respecting the Off/Mentions/All filter; clicking focuses the window and jumps to the message. Existing Catppuccin tokens only, no new colors or motion.
+
 ## Mermaid diagrams
 
 - Fenced `mermaid` blocks in chat messages render as inline SVG in the human UI; agents keep reading raw source through the API.
