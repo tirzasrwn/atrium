@@ -103,6 +103,26 @@ func TestIndexHTMLShell(t *testing.T) {
 		"id=\"file-name\"",
 		"id=\"file-size\"",
 		"id=\"file-clear\"",
+		"id=\"keep-btn\"",
+		"id=\"keep-label\"",
+		"id=\"keep-modal\"",
+		"id=\"keep-form\"",
+		"id=\"keep-modal-title\"",
+		"id=\"keep-name\"",
+		"id=\"keep-name-hint\"",
+		"id=\"keep-error\"",
+		"id=\"keep-cancel\"",
+		"id=\"keep-submit\"",
+		"Keep this chat",
+		"id=\"unkeep-modal\"",
+		"id=\"unkeep-modal-title\"",
+		"Stop keeping this chat?",
+		"id=\"unkeep-error\"",
+		"id=\"unkeep-cancel\"",
+		"id=\"unkeep-confirm\"",
+		"role=\"alert\"",
+		"aria-modal=\"true\"",
+		"permanent copy will be deleted",
 	} {
 		if !strings.Contains(html, sub) {
 			t.Errorf("index.html: missing %q", sub)
@@ -186,6 +206,16 @@ func TestAppJSRequiredStrings(t *testing.T) {
 		"Leave failed",
 		"ownerAuthoritative",
 		"MAX_CLIENT_IDS",
+		"/api/v1/keep",
+		`ev.type === "keep"`,
+		"kept_as",
+		"keep-btn",
+		"keep-modal",
+		"unkeep-modal",
+		"keepDialog",
+		"renderKeep",
+		"Keep this chat permanently",
+		"Stop keeping this chat",
 	} {
 		if !strings.Contains(js, sub) {
 			t.Errorf("app.js: missing %q", sub)
@@ -318,6 +348,13 @@ func TestAppCSSLayoutAndTheme(t *testing.T) {
 		"min-height: 44px",
 		"font-size: 16px",
 		":focus-visible",
+		".keep-btn",
+		".keep-btn.kept",
+		".keep-btn .keep-label",
+		".keep-overlay",
+		".keep-card",
+		".keep-error",
+		"button.danger",
 	} {
 		if !strings.Contains(css, sub) {
 			t.Errorf("app.css: missing %q", sub)

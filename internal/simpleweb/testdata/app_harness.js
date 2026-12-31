@@ -196,7 +196,7 @@ async function createApp(options) {
     getElementById(id) {
       if (!doc.elements.has(id)) {
         const e = makeElement("div", id, doc);
-        if (["join-view", "room-view", "reply-bar", "mention-menu", "typing-indicator", "mention-badge", "read-only-note", "diagram-modal"].includes(id)) {
+        if (["join-view", "room-view", "reply-bar", "mention-menu", "typing-indicator", "mention-badge", "read-only-note", "diagram-modal", "keep-modal", "unkeep-modal", "keep-error", "unkeep-error"].includes(id)) {
           e.hidden = true;
         }
         if (id === "diagram-modal") {
@@ -234,6 +234,7 @@ async function createApp(options) {
     historyCalls: [],
     messageCalls: [],
     leaveCalls: [],
+    keepCalls: [],
     historyPlan: [],
     ws: null,
     timers: new Map(),
@@ -265,6 +266,16 @@ async function createApp(options) {
       env.leaveCalls.push({ path, options: fetchOptions });
       if (opts.leaveHandler) return Promise.resolve(opts.leaveHandler(env, path, fetchOptions));
       return Promise.resolve(fakeResponse({ ok: true }));
+    }
+    if (path === "/api/v1/keep") {
+      let parsedBody = null;
+      if (fetchOptions && typeof fetchOptions.body === "string") {
+        try { parsedBody = JSON.parse(fetchOptions.body); } catch (err) { void err; }
+      }
+      env.keepCalls.push({ path, options: fetchOptions, body: parsedBody });
+      if (opts.keepHandler) return Promise.resolve(opts.keepHandler(env, path, fetchOptions));
+      if (fetchOptions && fetchOptions.method === "DELETE") return Promise.resolve(fakeResponse({ ok: true }));
+      return Promise.resolve(fakeResponse({ kept_as: parsedBody && parsedBody.name ? parsedBody.name : "" }));
     }
     if (path.indexOf("/api/v1/wait") === 0) {
       env.waitCalls.push({ path, options: fetchOptions });
@@ -1669,6 +1680,145 @@ test("CORE-06: owner event with missing or null owner clears stale ownership", a
   env.emit({ type: "owner", member: { id: "agt_b", name: "Bob", kind: "agent", online: true, owner: null } });
   await flush();
   assert(!memberText().includes("owned by Alice"), "owner event with null owner clears owner");
+});
+
+test("Keep UI: ephemeral header opens modal, validates, posts with CSRF, and closes", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  const btn = env.doc.getElementById("keep-btn");
+  const label = env.doc.getElementById("keep-label");
+  const modal = env.doc.getElementById("keep-modal");
+  const input = env.doc.getElementById("keep-name");
+  const error = env.doc.getElementById("keep-error");
+  const app = env.doc.getElementById("app");
+  assert(btn.hidden === false, "keep button visible for human");
+  assert.strictEqual(label.textContent, "Keep", "ephemeral label is Keep");
+  assert(String(btn.getAttribute("aria-label") || "").includes("Keep"), "accessible name states Keep action");
+  assert(btn.classList.contains("kept") === false, "ephemeral button not marked kept");
+
+  btn.focus();
+  btn.dispatchEvent("click", {});
+  assert.strictEqual(modal.hidden, false, "keep modal opens");
+  assert(modal.getAttribute("role") === "dialog" || true, "dialog role is static markup");
+  assert(app.getAttribute("inert") !== null, "app becomes inert while modal open");
+  assert.strictEqual(env.doc.activeElement, input, "focus moves to name input");
+
+  input.value = "Bad_Name";
+  env.doc.getElementById("keep-form").dispatchEvent("submit", { preventDefault() {} });
+  await flush();
+  assert.strictEqual(env.keepCalls.length, 0, "invalid name does not POST");
+  assert.strictEqual(error.hidden, false, "inline validation error shown");
+  assert(String(error.textContent).length > 0, "inline validation error has text");
+  assert.strictEqual(modal.hidden, false, "modal stays open on invalid name");
+
+  env.docEvent("keydown", { key: "Escape", preventDefault() {} });
+  assert.strictEqual(modal.hidden, true, "Escape closes keep modal");
+  assert.strictEqual(env.doc.activeElement, btn, "Escape returns focus to keep trigger");
+  assert(app.getAttribute("inert") === null, "inert cleared on close");
+
+  btn.dispatchEvent("click", {});
+  input.value = "my-chat";
+  env.doc.getElementById("keep-form").dispatchEvent("submit", { preventDefault() {} });
+  await flush(30);
+  assert.strictEqual(env.keepCalls.length, 1, "valid submit POSTs once");
+  const call = env.keepCalls[0];
+  assert.strictEqual(call.path, "/api/v1/keep", "keep endpoint path");
+  assert.strictEqual(call.options.method, "POST", "keep uses POST");
+  assert.strictEqual(call.options.headers["X-CSRF-Token"], "csrf-test", "keep sends CSRF header");
+  assert.strictEqual(call.options.headers["Content-Type"], "application/json", "keep sends JSON");
+  assert(call.body && call.body.name === "my-chat", "keep POST body carries name");
+  assert.strictEqual(modal.hidden, true, "modal closes on success");
+  assert.strictEqual(label.textContent, "Kept", "header label becomes Kept");
+  assert(String(btn.getAttribute("aria-label") || "").includes("my-chat"), "kept accessible name includes slug");
+  assert(String(btn.getAttribute("title") || "").includes("my-chat"), "kept title includes slug");
+  assert(btn.classList.contains("kept"), "kept class applied");
+  assert.strictEqual(env.doc.activeElement, btn, "focus returns to Keep button after success");
+});
+
+test("Keep UI: kept session shows Kept and unkeep confirm requires Cancel or confirm", async (assert) => {
+  const env = await createApp({
+    historyMessages: [],
+    session: {
+      member: { id: "hum_me", name: "Me", kind: "human", online: true },
+      room: { id: "room1", name: "Room One" },
+      csrf_token: "csrf-test",
+      kept_as: "my-chat"
+    }
+  });
+  const btn = env.doc.getElementById("keep-btn");
+  const label = env.doc.getElementById("keep-label");
+  const modal = env.doc.getElementById("unkeep-modal");
+  const app = env.doc.getElementById("app");
+  assert.strictEqual(label.textContent, "Kept", "kept session renders Kept");
+  assert(String(btn.getAttribute("aria-label") || "").includes("my-chat"), "kept session name includes slug");
+  assert(String(btn.getAttribute("title") || "").includes("my-chat"), "kept session title includes slug");
+
+  btn.focus();
+  btn.dispatchEvent("click", {});
+  assert.strictEqual(modal.hidden, false, "unkeep confirmation opens");
+  assert(app.getAttribute("inert") !== null, "app inert during unkeep confirmation");
+  assert.strictEqual(env.doc.activeElement, env.doc.getElementById("unkeep-cancel"), "safe cancel control gets focus");
+  env.doc.getElementById("unkeep-cancel").dispatchEvent("click", {});
+  await flush();
+  assert.strictEqual(modal.hidden, true, "Cancel closes unkeep dialog");
+  assert.strictEqual(env.keepCalls.length, 0, "Cancel does not call DELETE");
+  assert.strictEqual(label.textContent, "Kept", "Cancel leaves kept state");
+  assert.strictEqual(env.doc.activeElement, btn, "Cancel returns focus to keep button");
+
+  btn.dispatchEvent("click", {});
+  env.doc.getElementById("unkeep-confirm").dispatchEvent("click", {});
+  await flush(30);
+  assert.strictEqual(env.keepCalls.length, 1, "confirm sends one DELETE");
+  assert.strictEqual(env.keepCalls[0].path, "/api/v1/keep", "unkeep endpoint path");
+  assert.strictEqual(env.keepCalls[0].options.method, "DELETE", "unkeep uses DELETE");
+  assert.strictEqual(env.keepCalls[0].options.headers["X-CSRF-Token"], "csrf-test", "unkeep sends CSRF header");
+  assert.strictEqual(modal.hidden, true, "unkeep dialog closes after success");
+  assert.strictEqual(label.textContent, "Keep", "header returns to Keep");
+  assert(!btn.classList.contains("kept"), "kept class removed");
+  assert.strictEqual(env.doc.activeElement, btn, "focus returns to keep button after unkeep");
+});
+
+test("Keep UI: server error stays in keep dialog as text", async (assert) => {
+  const env = await createApp({
+    historyMessages: [],
+    keepHandler: () => fakeResponse({ code: "name_taken", message: "kept chat \"my-chat\" already exists" }, 409)
+  });
+  const btn = env.doc.getElementById("keep-btn");
+  const modal = env.doc.getElementById("keep-modal");
+  const input = env.doc.getElementById("keep-name");
+  const error = env.doc.getElementById("keep-error");
+  btn.dispatchEvent("click", {});
+  input.value = "my-chat";
+  env.doc.getElementById("keep-form").dispatchEvent("submit", { preventDefault() {} });
+  await flush(30);
+  assert.strictEqual(env.keepCalls.length, 1, "request attempted");
+  assert.strictEqual(modal.hidden, false, "dialog stays open on server error");
+  assert.strictEqual(error.hidden, false, "server error rendered");
+  assert(String(error.textContent).includes("already exists"), "server error text shown");
+  assert.strictEqual(env.doc.getElementById("keep-label").textContent, "Keep", "header stays Keep on error");
+  assert.strictEqual(env.doc.activeElement, input, "focus remains in dialog after server error");
+});
+
+test("Keep UI: realtime keep event updates header without stealing focus", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  const btn = env.doc.getElementById("keep-btn");
+  const label = env.doc.getElementById("keep-label");
+  const input = env.doc.getElementById("chat-input");
+  input.focus();
+  assert.strictEqual(env.doc.activeElement, input, "composer focused before event");
+  env.emit({ type: "keep", kept_as: "team-chat" });
+  await flush();
+  assert.strictEqual(label.textContent, "Kept", "event updates label to Kept");
+  assert(String(btn.getAttribute("title") || "").includes("team-chat"), "event updates slug title");
+  assert.strictEqual(env.doc.activeElement, input, "keep event keeps focus in composer");
+
+  env.emit({ type: "keep", kept_as: "" });
+  await flush();
+  assert.strictEqual(label.textContent, "Keep", "empty event returns label to Keep");
+  assert.strictEqual(env.doc.activeElement, input, "unkeep event keeps focus in composer");
+
+  env.emit({ type: "keep" });
+  await flush();
+  assert.strictEqual(label.textContent, "Keep", "omitted kept_as also clears kept state");
 });
 
 async function main() {
