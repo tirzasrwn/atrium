@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -50,6 +51,7 @@ func newRoom(t *testing.T) *roomFixture {
 		Room:           simple.Room{ID: testRoomID, Name: testRoomName, CreatedAt: time.Now()},
 		HumanTokenHash: security.HashToken(human),
 		AgentTokenHash: security.HashToken(agent),
+		StatePath:      filepath.Join(t.TempDir(), "state.json"),
 	}
 	svc, err := simple.New(cfg)
 	if err != nil {
