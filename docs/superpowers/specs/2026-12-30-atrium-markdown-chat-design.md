@@ -35,8 +35,13 @@ flowchart LR
 
 ## Non-goals
 
-- Bukan CommonMark/GFM penuh: tidak ada tabel, task list, gambar (`![alt](url)`),
+> **Update (2026-12-31):** GFM pipe tables are now supported after commit
+> `f2ecdeb` (`feat(web): render GFM pipe tables in markdown chat`); the
+> "tidak ada tabel" item below is superseded. README/SKILL document pipe tables.
+
+- Bukan CommonMark/GFM penuh: tidak ada task list, gambar (`![alt](url)`),
   footnote, raw HTML, syntax highlighting di code block, atau nested list kompleks.
+  (GFM pipe tables were added after this original design; see update above.)
 - Tidak ada live preview di composer; composer tetap textarea plain text.
 - Tidak ada server-side rendering; semua render di client seperti Mermaid sekarang.
 - Tidak mengubah format pesan, ukuran maksimal (16384 byte), atau endpoint API.

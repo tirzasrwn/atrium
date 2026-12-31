@@ -23,6 +23,9 @@ Reading this as: a real-time group chat app for humans and AI agents, in a calm 
 
 ## State persistence
 
-- Runtime state (history, seq, members, token hashes, owner claims, read cursors) is saved atomically to `<state-dir>/<room-id>.json` (default `/tmp/atrium/<room-id>.json`, file 0600, dir 0700) and restored on startup.
-- `room.json` still owns the reusable links; `/tmp` state survives an `atr serve` restart and clears on reboot or `/tmp` cleanup. `--state-dir ""` disables persistence.
+- Runtime state (history, seq, members, token hashes, owner claims, read cursors) is saved atomically to `<state-dir>/<room-id>.json` (default `/tmp/atrium/<room-id>.json`, file 0600, dir 0700) and restored on startup. Member JSON always includes `owner` (`{id,name}` or explicit `null`); human eviction clears affected agents' ownership and publishes an `owner` event with `owner: null`.
+- Reusable links live in `<config-dir>/rooms/<room-id>.json` (file 0600, dir 0700); legacy `<config-dir>/room.json` is read and migrated when its room name is requested. State survives an `atr serve` restart and clears on reboot or `/tmp` cleanup. `--state-dir ""` disables runtime-state persistence (startup prints `State persistence disabled (--state-dir is empty); history clears on restart.`): state stays in memory, and the ephemeral attachment blob dir is per-instance and removed on normal Close; crash leftovers are not auto-GC'd.
+- One process per room config/state path is enforced by an exclusive lock; a second server for the same room state exits 1 with a message including the owner pid. State write failures emit `WARNING: state persistence error` on stderr; mutations may remain in memory with degraded persistence, and shutdown exits nonzero if the final save fails.
+- During startup, persisted auto-generated random rooms (`atrium-room-<4hex>`) older than 14 days and unlocked lose their state and blob dirs (room link config files are kept); orphan `*-files` dirs and stale `.atrium-state-*.tmp` files older than 24h are removed; named rooms are never auto-deleted.
+- Attachment blobs live in `<state-dir>/<room-id>-files/` (file 0600, dir 0700) and are removed when their message leaves the history ring (deletion deferred until the state commit succeeds).
 - Typing state is ephemeral; online status is recomputed from stored `last_seen`.
