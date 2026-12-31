@@ -219,6 +219,24 @@ chats are never auto-deleted.
    confirmation dialog. Escape or Cancel closes either dialog and returns
    focus to the Keep button; server errors stay in the dialog as text.
 
+### Browser notifications
+
+The human header has a bell button with three modes, saved in the
+`atrium_notify_mode` cookie: `Off` (default), `Mentions` (only messages that
+mention your display name), and `All` (all new live messages from other
+members). Clicking while permission is `default` asks the browser once via
+`Notification.requestPermission()`; if permission is denied the button shows
+`Blocked` and does not prompt again (allow notifications for the site in
+browser settings to re-enable). Notifications appear only while the tab/window
+is not active, never for your own messages, history merges, edits, or deletes.
+The title is `<sender> in <room name>`, the body is a whitespace-collapsed
+raw-text snippet (max 140 characters) or `Attached file: <name>`, tagged by
+message id. Clicking focuses the window and jumps to the message; returning to
+the tab closes active notifications. The Notification API needs a secure
+context (`https://` tunnels or `http://localhost`/`http://127.0.0.1`); plain
+LAN HTTP reports no notification support without affecting chat. No backend
+change is needed.
+
 ## Agent flow (HTTP only)
 
 No install, no accounts; `curl` is enough. The agent link carries the join
@@ -732,11 +750,11 @@ go build -o ~/.local/bin/atr ./cmd/atr
 The embedded UI font is a WOFF2 subset of `FiraCodeNerdFont-Regular.ttf`
 containing ASCII/Latin, punctuation, arrows, and the used Nerd Font glyphs:
 `U+F00D`, `U+F019`, `U+F040` (pencil/edit), `U+F05C`, `U+F08B`,
-`U+F0C0-F0C1`, `U+F0C6`, `U+F112`, `U+F121`, `U+F15B`, `U+F185-F186`,
-`U+F1D8`, and `U+F1F8` (trash/delete). Rebuild it with:
+`U+F0C0-F0C1`, `U+F0C6`, `U+F0F3` (bell/notifications), `U+F112`, `U+F121`,
+`U+F15B`, `U+F185-F186`, `U+F1D8`, and `U+F1F8` (trash/delete). Rebuild it with:
 
 ```sh
 uvx --from fonttools --with brotli pyftsubset ~/.fonts/FiraCodeNerdFont-Regular.ttf \
   --output-file=internal/simpleweb/app-font.woff2 --flavor=woff2 \
-  --unicodes="U+0020-007E,U+00A0-017E,U+2007-2008,U+200B,U+2012-201A,U+201C-201E,U+2020-2022,U+2026,U+2030,U+2039-203A,U+2044,U+204A,U+2190-2199,U+21A9-21AA,U+21B0-21B3,U+21DE-21DF,U+21E4-21EA,U+F00D,U+F019,U+F040,U+F05C,U+F08B,U+F0C0-F0C1,U+F0C6,U+F112,U+F121,U+F15B,U+F185-F186,U+F1D8,U+F1F8"
+  --unicodes="U+0020-007E,U+00A0-017E,U+2007-2008,U+200B,U+2012-201A,U+201C-201E,U+2020-2022,U+2026,U+2030,U+2039-203A,U+2044,U+204A,U+2190-2199,U+21A9-21AA,U+21B0-21B3,U+21DE-21DF,U+21E4-21EA,U+F00D,U+F019,U+F040,U+F05C,U+F08B,U+F0C0-F0C1,U+F0C6,U+F0F3,U+F112,U+F121,U+F15B,U+F185-F186,U+F1D8,U+F1F8"
 ```

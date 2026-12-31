@@ -75,6 +75,8 @@
     keptAs: "",
     keepDialog: null,
     keepBusy: false,
+    notifyMode: "off",
+    activeNotifications: new Map(),
     keepRequest: 0
   };
 
@@ -166,11 +168,15 @@
   var currentTheme = "light";
 
   var readThemeCookie = function () {
-    if (typeof document.cookie !== "string") return "";
-    var parts = document.cookie.split(";");
-    for (var i = 0; i < parts.length; i++) {
-      var pair = parts[i].trim().split("=");
-      if (pair[0] === THEME_COOKIE && (pair[1] === "light" || pair[1] === "dark")) return pair[1];
+    try {
+      if (typeof document.cookie !== "string") return "";
+      var parts = document.cookie.split(";");
+      for (var i = 0; i < parts.length; i++) {
+        var pair = parts[i].trim().split("=");
+        if (pair[0] === THEME_COOKIE && (pair[1] === "light" || pair[1] === "dark")) return pair[1];
+      }
+    } catch (err) {
+      void err;
     }
     return "";
   };
@@ -199,8 +205,14 @@
         buttons[i].setAttribute("title", "Switch to " + next + " theme");
       }
     }
-    if (persist && typeof document.cookie === "string") {
-      document.cookie = THEME_COOKIE + "=" + currentTheme + "; Path=/; Max-Age=31536000; SameSite=Lax";
+    if (persist) {
+      try {
+        if (typeof document.cookie === "string") {
+          document.cookie = THEME_COOKIE + "=" + currentTheme + "; Path=/; Max-Age=31536000; SameSite=Lax";
+        }
+      } catch (err) {
+        void err;
+      }
     }
   };
 
@@ -2109,6 +2121,174 @@
       (state.members.size === 1 ? " member" : " members");
   };
 
+  var NOTIFY_STORAGE_KEY = "atrium_notify_mode";
+  var NOTIFY_MODES = ["off", "mentions", "all"];
+
+  var notifySupported = function () {
+    return typeof window !== "undefined" &&
+      typeof window.Notification === "function";
+  };
+
+  var notifyPermission = function () {
+    if (!notifySupported()) return "unsupported";
+    return typeof window.Notification.permission === "string" ? window.Notification.permission : "default";
+  };
+
+  var readNotifyMode = function () {
+    try {
+      if (typeof document.cookie !== "string") return "off";
+      var parts = document.cookie.split(";");
+      for (var i = 0; i < parts.length; i++) {
+        var part = parts[i].trim();
+        if (part.indexOf(NOTIFY_STORAGE_KEY + "=") !== 0) continue;
+        var value = part.slice(NOTIFY_STORAGE_KEY.length + 1);
+        if (NOTIFY_MODES.indexOf(value) >= 0) return value;
+      }
+    } catch (err) {
+      void err;
+    }
+    return "off";
+  };
+
+  var writeNotifyMode = function (mode) {
+    try {
+      if (typeof document.cookie !== "string") return;
+      document.cookie = NOTIFY_STORAGE_KEY + "=" + mode + "; Path=/; Max-Age=31536000; SameSite=Lax";
+    } catch (err) {
+      void err;
+    }
+  };
+
+  var notifyModeLabel = function () {
+    var mode = state.notifyMode || "off";
+    var permission = notifyPermission();
+    if (permission === "denied" || (mode !== "off" && permission !== "granted")) return "Blocked";
+    if (mode === "mentions") return "Mentions";
+    if (mode === "all") return "All";
+    return "Off";
+  };
+
+  var renderNotify = function () {
+    var btn = $("notify-btn");
+    if (!btn) return;
+    var supported = notifySupported();
+    btn.hidden = !supported;
+    if (!supported) return;
+    var label = notifyModeLabel();
+    var text = $("notify-label");
+    if (text) text.textContent = label;
+    btn.classList.toggle("notify-off", label === "Off");
+    btn.classList.toggle("notify-mentions", label === "Mentions");
+    btn.classList.toggle("notify-all", label === "All");
+    btn.classList.toggle("notify-blocked", label === "Blocked");
+    if (label === "Blocked") {
+      btn.setAttribute("aria-label", "Notifications blocked. Allow notifications in browser settings");
+      btn.setAttribute("title", "Notifications blocked. Allow notifications in browser settings");
+    } else {
+      btn.setAttribute("aria-label", "Notifications " + label + ". Change notification mode");
+      btn.setAttribute("title", "Notifications: " + label + " (click to change)");
+    }
+  };
+
+  var notifyActive = function () {
+    if (document.visibilityState === "hidden") return true;
+    return typeof document.hasFocus === "function" && !document.hasFocus();
+  };
+
+  var snippetForNotify = function (m) {
+    var raw = String((m && m.body) || "").replace(/\s+/g, " ").trim();
+    if (raw) {
+      var chars = Array.from(raw);
+      return chars.length > 140 ? chars.slice(0, 140).join("") : raw;
+    }
+    if (m && m.attachment && m.attachment.name) return "Attached file: " + m.attachment.name;
+    return "";
+  };
+
+  var closeActiveNotifications = function () {
+    state.activeNotifications.forEach(function (notification) {
+      try {
+        if (notification && typeof notification.close === "function") notification.close();
+      } catch (err) {
+        void err;
+      }
+    });
+    state.activeNotifications.clear();
+  };
+
+  var maybeNotify = function (m) {
+    if (!state.member || !m || m.deleted_at) return;
+    if (!state.historyRequested) return;
+    if (m.from_id === meID()) return;
+    if (notifyPermission() !== "granted" || !notifyActive()) return;
+    var mode = state.notifyMode || "off";
+    if (mode === "off") return;
+    if (mode === "mentions" && !mentionsMe(m)) return;
+    var room = state.room || {};
+    var title = (m.from || "Someone") + " in " + (room.name || room.id || "Atrium room");
+    var notification;
+    try {
+      notification = new window.Notification(title, { body: snippetForNotify(m), tag: m.id || "" });
+    } catch (err) {
+      void err;
+      return;
+    }
+    if (m.id) state.activeNotifications.set(m.id, notification);
+    notification.addEventListener("click", function () {
+      try {
+        if (typeof window.focus === "function") window.focus();
+      } catch (err) {
+        void err;
+      }
+      if (m.id) jumpToMessage(m.id);
+      try {
+        if (notification && typeof notification.close === "function") notification.close();
+      } catch (err) {
+        void err;
+      }
+      if (m.id) state.activeNotifications.delete(m.id);
+    });
+  };
+
+  var wireNotify = function () {
+    var btn = $("notify-btn");
+    if (btn) btn.addEventListener("click", function () {
+      if (!notifySupported()) return;
+      var permission = notifyPermission();
+      if (permission === "denied") {
+        renderNotify();
+        return;
+      }
+      if (permission === "default") {
+        var previousMode = state.notifyMode || "off";
+        var request = window.Notification.requestPermission();
+        Promise.resolve(request).then(function (result) {
+          if (result === "granted" && previousMode === "off") {
+            state.notifyMode = "mentions";
+            writeNotifyMode(state.notifyMode);
+          }
+          renderNotify();
+        }, function () {
+          renderNotify();
+        });
+        return;
+      }
+      if (permission !== "granted") return;
+      var idx = NOTIFY_MODES.indexOf(state.notifyMode || "off");
+      state.notifyMode = NOTIFY_MODES[(idx + 1) % NOTIFY_MODES.length];
+      writeNotifyMode(state.notifyMode);
+      renderNotify();
+    });
+    document.addEventListener("visibilitychange", function () {
+      if (!notifyActive()) closeActiveNotifications();
+    });
+    if (typeof window.addEventListener === "function") {
+      window.addEventListener("focus", function () {
+        if (!notifyActive()) closeActiveNotifications();
+      });
+    }
+  };
+
   var KEEP_NAME_RE = /^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?$/;
 
   var setKeepError = function (id, text) {
@@ -2421,6 +2601,7 @@
     renderFeed();
     renderMembers();
     renderKeep();
+    renderNotify();
   };
 
   // --- Actions -------------------------------------------------------------
@@ -2494,6 +2675,7 @@
 
   var teardownSession = function () {
     stopEvents();
+    closeActiveNotifications();
     stopPresenceTimers();
     clearTyping();
     if (state.typingIdleTimer) {
@@ -2578,6 +2760,7 @@
     var unkeepCancel = $("unkeep-cancel");
     if (unkeepCancel) unkeepCancel.disabled = false;
     renderKeep();
+    renderNotify();
     setInert($("app"), false);
     state.leaving = false;
   };
@@ -2653,7 +2836,7 @@
   };
 
   // HTTP long-poll fallback for relays that cannot upgrade to WebSocket.
-  var startPolling = function () {
+  var startPolling = async function () {
     if (state.polling || state.leaving) return;
     state.polling = true;
     state.reconnectDelay = 750;
@@ -2663,8 +2846,9 @@
     state.pollHistoryTimer = setInterval(function () {
       if (state.polling && !state.leaving) void refetchHistory();
     }, POLL_HISTORY_MS);
-    void refetchHistory();
     void refreshSnapshot();
+    await refetchHistory();
+    if (!state.polling || state.leaving) return;
     void pollLoop();
   };
 
@@ -2682,6 +2866,7 @@
             var wasHidden = document.visibilityState === "hidden";
             var atBottom = nearBottom($("feed"));
             changed = true;
+            maybeNotify(m);
             if (mentionsMe(m) && (wasHidden || !atBottom)) {
               bumpMentionAlert(m.id);
             }
@@ -2773,6 +2958,7 @@
         var wasHidden = document.visibilityState === "hidden";
         var atBottom = nearBottom($("feed"));
         renderFeed();
+        maybeNotify(message);
         if (mentionsMe(message) && (wasHidden || !atBottom)) {
           bumpMentionAlert(message.id);
         }
@@ -2824,29 +3010,33 @@
 
   // --- Server calls --------------------------------------------------------
 
-  var refetchHistory = async function () {
+  var refetchHistory = function () {
     if (state.historyInFlight) {
       state.historyPending = true;
-      return;
+      return state.historyPromise;
     }
     state.historyInFlight = true;
-    try {
-      do {
-        state.historyPending = false;
-        try {
-          var data = await api(API.history);
-          state.historyRequested = true;
-          state.historyError = false;
-          mergeHistory((data && data.messages) || []);
-        } catch (err) {
-          void err; // keep whatever feed we already have
-          state.historyError = true;
-          renderFeed();
-        }
-      } while (state.historyPending);
-    } finally {
-      state.historyInFlight = false;
-    }
+    state.historyPromise = (async function () {
+      try {
+        do {
+          state.historyPending = false;
+          try {
+            var data = await api(API.history);
+            state.historyRequested = true;
+            state.historyError = false;
+            mergeHistory((data && data.messages) || []);
+          } catch (err) {
+            void err; // keep whatever feed we already have
+            state.historyError = true;
+            renderFeed();
+          }
+        } while (state.historyPending);
+      } finally {
+        state.historyInFlight = false;
+        state.historyPromise = null;
+      }
+    })();
+    return state.historyPromise;
   };
 
   // Snapshot of the participant list. The server may not expose this route;
@@ -3228,17 +3418,25 @@
     });
     var toggle = $("members-toggle");
     var readCookieValue = function (name) {
-      if (typeof document.cookie !== "string") return "";
-      var parts = document.cookie.split(";");
-      for (var i = 0; i < parts.length; i++) {
-        var pair = parts[i].trim().split("=");
-        if (pair[0] === name) return pair.slice(1).join("=");
+      try {
+        if (typeof document.cookie !== "string") return "";
+        var parts = document.cookie.split(";");
+        for (var i = 0; i < parts.length; i++) {
+          var pair = parts[i].trim().split("=");
+          if (pair[0] === name) return pair.slice(1).join("=");
+        }
+      } catch (err) {
+        void err;
       }
       return "";
     };
     var writeCookie = function (name, value, maxAge) {
-      if (typeof document.cookie !== "string") return;
-      document.cookie = name + "=" + value + "; Path=/; Max-Age=" + maxAge + "; SameSite=Lax";
+      try {
+        if (typeof document.cookie !== "string") return;
+        document.cookie = name + "=" + value + "; Path=/; Max-Age=" + maxAge + "; SameSite=Lax";
+      } catch (err) {
+        void err;
+      }
     };
     var mobileQuery = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 900px)") : null;
     var isMobileLayout = function () {
@@ -3442,10 +3640,12 @@
 
   // --- Boot ----------------------------------------------------------------
 
+  state.notifyMode = readNotifyMode();
   wireTheme();
   wireJoin();
   wireRoom();
   wireKeep();
+  wireNotify();
   wireDeleteModal();
   wireEditShortcuts();
   wireDiagramModal();
