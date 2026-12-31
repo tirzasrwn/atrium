@@ -649,7 +649,7 @@ func (s *Service) PostMessageReply(member Member, body, clientID, replyTo string
 	}
 	if clientID != "" {
 		if prev, ok := s.idempotency[member.ID][clientID]; ok {
-			return prev, nil
+			return copyMessage(prev), nil
 		}
 	}
 	replyRef, err := s.replySnapshotLocked(replyTo)
@@ -678,14 +678,14 @@ func (s *Service) PostMessageReply(member Member, body, clientID, replyTo string
 			byMember = map[string]Message{}
 			s.idempotency[member.ID] = byMember
 		}
-		byMember[clientID] = msg
+		byMember[clientID] = copyMessage(msg)
 	}
-	msgCopy := msg
+	msgCopy := copyMessage(msg)
 	s.publishLocked(Event{Type: EventMessage, Seq: msg.Seq, Message: &msgCopy})
 	s.bumpWaitersLocked()
 	s.markStateDirtyLocked()
 	dirty = true
-	return msg, nil
+	return copyMessage(msg), nil
 }
 
 // EditMessage updates the body of an author's own message. The message keeps
@@ -693,12 +693,6 @@ func (s *Service) PostMessageReply(member Member, body, clientID, replyTo string
 // snapshots pointing at it are updated to the new body.
 func (s *Service) EditMessage(actor Member, id, body string) (Message, error) {
 	body = strings.TrimSpace(body)
-	if len(body) == 0 {
-		return Message{}, model.E(model.CodeBadRequest, "message body is required")
-	}
-	if len(body) > maxBodyBytes {
-		return Message{}, model.E(model.CodeBadRequest, "message body is too large (max %d bytes)", maxBodyBytes)
-	}
 	s.mu.Lock()
 	dirty := false
 	defer func() {
@@ -730,6 +724,12 @@ func (s *Service) EditMessage(actor Member, id, body string) (Message, error) {
 	}
 	if msg.DeletedAt != nil {
 		return Message{}, model.E(model.CodeMessageDeleted, "message was deleted")
+	}
+	if len(body) == 0 {
+		return Message{}, model.E(model.CodeBadRequest, "message body is required")
+	}
+	if len(body) > maxBodyBytes {
+		return Message{}, model.E(model.CodeBadRequest, "message body is too large (max %d bytes)", maxBodyBytes)
 	}
 	nowT := s.now()
 	msg.Body = body
@@ -855,7 +855,7 @@ func (s *Service) ListMessages(filter ListFilter) ([]Message, error) {
 		if filter.Before > 0 && m.Seq >= filter.Before {
 			continue
 		}
-		out = append(out, m)
+		out = append(out, copyMessage(m))
 	}
 	if len(out) > limit {
 		out = out[len(out)-limit:]
@@ -993,7 +993,7 @@ func (s *Service) WaitContext(ctx context.Context, member Member, timeout time.D
 			if sinceOverride == nil && st.member.Kind == KindAgent && m.FromID == st.member.ID {
 				continue
 			}
-			out = append(out, m)
+			out = append(out, copyMessage(m))
 		}
 		if maxSeq > highest {
 			highest = maxSeq

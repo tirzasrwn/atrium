@@ -254,7 +254,7 @@ func (s *Service) PostFileMessage(member Member, body, clientID, replyTo, fileNa
 	if clientID != "" {
 		if prev, ok := s.idempotency[member.ID][clientID]; ok {
 			s.mu.Unlock()
-			return prev, nil
+			return copyMessage(prev), nil
 		}
 	}
 	if _, err := s.replySnapshotLocked(replyTo); err != nil {
@@ -326,7 +326,7 @@ func (s *Service) PostFileMessage(member Member, body, clientID, replyTo, fileNa
 			}
 			s.mu.Unlock()
 			s.removeBlobCurrent(id)
-			return prev, nil
+			return copyMessage(prev), nil
 		}
 	}
 	replyRef, err := s.replySnapshotLocked(replyTo)
@@ -373,15 +373,16 @@ func (s *Service) PostFileMessage(member Member, body, clientID, replyTo, fileNa
 			byMember = map[string]Message{}
 			s.idempotency[member.ID] = byMember
 		}
-		byMember[clientID] = msg
+		byMember[clientID] = copyMessage(msg)
 	}
-	msgCopy := msg
+	msgCopy := copyMessage(msg)
 	s.publishLocked(Event{Type: EventMessage, Seq: msg.Seq, Message: &msgCopy})
 	s.bumpWaitersLocked()
 	s.markStateDirtyLocked()
+	out := copyMessage(msg)
 	s.mu.Unlock()
 	_ = s.flushState(false)
-	return msg, nil
+	return out, nil
 }
 
 // OpenAttachment returns metadata and an open file handle for an attachment

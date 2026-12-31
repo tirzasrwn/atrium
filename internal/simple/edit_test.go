@@ -3,9 +3,11 @@ package simple
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -457,6 +459,150 @@ func firstAgent(s *Service, name string) (Member, error) {
 	return m, err
 }
 
+func TestDeleteMessageRejectsClaimedOwner(t *testing.T) {
+	s, _ := testService(t, nil)
+	alice := joinHumans(t, s, "alice")[0]
+	bot := joinAgents(t, s, "bot")[0]
+	if _, err := s.Claim(alice, bot.ID); err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	msg, err := s.PostMessage(bot, "agent message", "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeleteMessage(alice, msg.ID); errCode(t, err) != model.CodeForbidden {
+		t.Fatalf("claimed owner delete err = %v, want forbidden", err)
+	}
+	if _, err := s.DeleteMessage(bot, msg.ID); err != nil {
+		t.Fatalf("agent delete own message: %v", err)
+	}
+}
+
+func TestEditAuthorizationPrecedence(t *testing.T) {
+	s, _ := testService(t, nil)
+	people := joinHumans(t, s, "alice", "bob")
+	alice, bob := people[0], people[1]
+	bot := joinAgents(t, s, "bot")[0]
+	if _, err := s.Claim(alice, bot.ID); err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	aliceMsg, err := s.PostMessage(alice, "alice original", "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	botMsg, err := s.PostMessage(bot, "bot original", "c2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalidBodies := []string{"", "   ", strings.Repeat("x", maxBodyBytes+1)}
+	for _, body := range invalidBodies {
+		if _, err := s.EditMessage(bob, aliceMsg.ID, body); errCode(t, err) != model.CodeForbidden {
+			t.Fatalf("non-author invalid body %q err = %v, want forbidden", body, err)
+		}
+		if _, err := s.EditMessage(alice, botMsg.ID, body); errCode(t, err) != model.CodeForbidden {
+			t.Fatalf("claimed owner invalid body %q err = %v, want forbidden", body, err)
+		}
+		if _, err := s.EditMessage(alice, "m_unknown", body); errCode(t, err) != model.CodeNotFound {
+			t.Fatalf("unknown invalid body %q err = %v, want not_found", body, err)
+		}
+	}
+	if _, err := s.DeleteMessage(alice, aliceMsg.ID); err != nil {
+		t.Fatalf("DeleteMessage: %v", err)
+	}
+	for _, body := range invalidBodies {
+		if _, err := s.EditMessage(alice, aliceMsg.ID, body); errCode(t, err) != model.CodeMessageDeleted {
+			t.Fatalf("deleted invalid body %q err = %v, want message_deleted", body, err)
+		}
+	}
+	ownMsg, err := s.PostMessage(alice, "own second", "c3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EditMessage(alice, ownMsg.ID, "   "); errCode(t, err) != model.CodeBadRequest {
+		t.Fatalf("author own invalid body err = %v, want bad_request", err)
+	}
+	_ = botMsg
+}
+
+func TestConcurrentListWaitAndEditDeleteReplySnapshots(t *testing.T) {
+	s, _ := testService(t, nil)
+	people := joinHumans(t, s, "alice", "bob")
+	alice, bob := people[0], people[1]
+	parents := make([]Message, 0, 2)
+	for i := 0; i < 2; i++ {
+		parent, err := s.PostFileMessage(alice, fmt.Sprintf("parent %d", i), fmt.Sprintf("p%d", i), "", fmt.Sprintf("f%d.txt", i), []byte("file bytes"))
+		if err != nil {
+			t.Fatalf("PostFileMessage %d: %v", i, err)
+		}
+		parents = append(parents, parent)
+		if _, err := s.PostMessageReply(bob, fmt.Sprintf("reply %d", i), fmt.Sprintf("r%d", i), parent.ID); err != nil {
+			t.Fatalf("PostMessageReply %d: %v", i, err)
+		}
+	}
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	readMessages := func(msgs []Message) {
+		for _, m := range msgs {
+			_ = m.Body
+			if m.ReplyTo != nil {
+				_ = m.ReplyTo.Body
+				_ = m.ReplyTo.Deleted
+				if m.ReplyTo.Attachment != nil {
+					_ = m.ReplyTo.Attachment.Name
+					_ = m.ReplyTo.Attachment.ID
+				}
+			}
+		}
+	}
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				msgs, err := s.ListMessages(ListFilter{Limit: 100})
+				if err != nil {
+					return
+				}
+				readMessages(msgs)
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		zero := int64(0)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			msgs, err := s.Wait(alice, time.Second, &zero)
+			if err != nil {
+				return
+			}
+			readMessages(msgs)
+		}
+	}()
+	for i, parent := range parents {
+		for j := 0; j < 120; j++ {
+			if _, err := s.EditMessage(alice, parent.ID, fmt.Sprintf("edited %d %d", i, j)); err != nil {
+				t.Fatalf("EditMessage %d/%d: %v", i, j, err)
+			}
+		}
+		if _, err := s.DeleteMessage(alice, parent.ID); err != nil {
+			t.Fatalf("DeleteMessage %d: %v", i, err)
+		}
+	}
+	close(done)
+	wg.Wait()
+}
+
 func TestStateLoadRejectsInvalidEditDeleteFields(t *testing.T) {
 	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 	edited := now.Add(time.Minute)
@@ -485,6 +631,15 @@ func TestStateLoadRejectsInvalidEditDeleteFields(t *testing.T) {
 			m.Body = ""
 			earlier := now.Add(-time.Second)
 			m.DeletedAt = &earlier
+		}},
+		{"deleted reply snapshot with body", func(m *Message) {
+			m.ReplyTo = &ReplyRef{ID: "m_parent", From: "alice", FromKind: "human", Body: "stale", Deleted: true}
+		}},
+		{"deleted reply snapshot with attachment", func(m *Message) {
+			m.ReplyTo = &ReplyRef{
+				ID: "m_parent", From: "alice", FromKind: "human", Deleted: true,
+				Attachment: &Attachment{ID: "f_ok", Name: "x.txt", Size: 5, MIME: "text/plain"},
+			}
 		}},
 	}
 	for _, tc := range cases {

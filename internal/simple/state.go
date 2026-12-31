@@ -315,7 +315,7 @@ func (s *Service) loadStateLocked(path string) error {
 			byMember = map[string]Message{}
 			s.idempotency[m.FromID] = byMember
 		}
-		byMember[m.ClientID] = m
+		byMember[m.ClientID] = copyMessage(m)
 	}
 	return nil
 }
