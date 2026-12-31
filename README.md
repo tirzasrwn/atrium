@@ -157,11 +157,13 @@ chats are never auto-deleted.
   the chat on its previous storage location.
 - `GET /api/v1/auth/session` and the join response include `kept_as` when the
   chat is kept. The realtime `keep` event (`{"type":"keep","kept_as":"<slug>"}`)
-  updates every open UI; Unkeep omits `kept_as`.
+  updates every open UI; Unkeep sends `{"type":"keep","kept_as":""}`.
 - Kept chats share the same single-writer lock
   `<config-dir>/rooms/<room-id>.lock`, are never auto-deleted by GC, and keep
   their room links. `atr chats` prints one line per kept chat
-  (`<slug>\t<messages> messages\t<last saved RFC3339>`) or `No kept chats.`
+  (`<slug>\t<messages> messages\t<last saved RFC3339>`) or `No kept chats.`,
+  and reports malformed kept directories as warnings on stderr while skipping
+  them.
   `atr serve --chat <slug>` loads `room.json`, `state.json`, and the blob
   directory, prints `Chat dir: ...` plus the same links, and refuses missing or
   malformed kept directories (exit 1). `--chat` and `--room-name` cannot be
@@ -405,7 +407,7 @@ set (0 omitted); `owner` is always present as `{id,name}` or explicit `null`
 `/api/v1/participants`. A human eviction clears affected agents' ownership and
 publishes an `owner` event carrying the cleared member with `owner: null`.
 A `typing` event has `member` + `text`; an `ack` event has `member`; a `keep`
-event has `kept_as` (the slug, omitted when a human unkeeps the chat); `owner`
+event has `kept_as` (the slug, or `""` when a human unkeeps the chat); `owner`
 and `backlog` are otherwise unchanged. The one-shot listener above exits on the
 first relevant frame; run it as a background task when the runtime notifies on
 exit, otherwise repeat it.

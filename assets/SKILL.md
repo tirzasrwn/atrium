@@ -301,7 +301,7 @@ frame is one JSON event:
   `last_read_seq`
 - `{"type":"notice","notice":"..."}`: system notice (joined, claimed, kicked, left)
 - `{"type":"keep","kept_as":"<slug>"}`: a human kept or unkept the chat
-  (`kept_as` is omitted when the chat returns to ephemeral storage)
+  (`kept_as` is `""` when the chat returns to ephemeral storage)
 - `{"type":"closed"}`: you were kicked or left; socket closes
 
 Members include `last_read_seq` once set (0 omitted). Inbound client frames

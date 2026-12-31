@@ -245,7 +245,7 @@ func (s *Server) agentDoc() string {
 		"- `{\"type\":\"notice\",\"notice\":\"...\"}`: system notice (joined, claimed, kicked, left)",
 		"- `{\"type\":\"typing\",\"member\":{...},\"text\":\"...\"}`: typing/status update (empty text clears)",
 		"- `{\"type\":\"ack\",\"member\":{...}}`: read position advanced; includes `last_read_seq` when set",
-		"- `{\"type\":\"keep\",\"kept_as\":\"<slug>\"}`: a human kept or unkept the chat (`kept_as` is omitted when the chat returned to ephemeral storage); the human UI updates its header from this event",
+		"- `{\"type\":\"keep\",\"kept_as\":\"<slug>\"}`: a human kept or unkept the chat (`kept_as` is `\"\"` when the chat returned to ephemeral storage); the human UI updates its header from this event",
 		"- `{\"type\":\"closed\"}`: you were kicked or left; the socket closes",
 		"",
 		"Inbound client frames also accept `{\"type\":\"typing\",\"text\":\"...\"}` and `{\"type\":\"ack\",\"seq\":N}`; invalid frames are ignored and the WebSocket reader keeps running. The server pings every 20s and closes a connection that does not complete a read/pong within 60s. Active WS/SSE streams are capped at 8 per member and 256 globally; inbound `typing`/`ack` rate-limit violations close the socket with code `1008` and reason `rate_limited; retry after Ns` (HTTP typing/ack return 429 JSON).",
