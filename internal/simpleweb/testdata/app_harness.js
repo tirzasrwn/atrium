@@ -1209,6 +1209,95 @@ test("UI-03: mermaid modal has visible controls, traps focus, and inerts backgro
   assert.strictEqual(env.doc.activeElement, trigger, "focus returns to diagram trigger");
 });
 
+test("UI-03: modal source pane consumes wheel/pointer events and joins focus trap", async (assert) => {
+  const mermaidMock = {
+    initialize() {},
+    render(id, src) { return Promise.resolve({ svg: '<svg data-src="' + src + '"></svg>' }); }
+  };
+  const env = await createApp({
+    mermaid: mermaidMock,
+    historyMessages: [{
+      id: "m1", seq: 1, from_id: "hum_a", from: "Alice", from_kind: "human",
+      body: "```mermaid\nflowchart LR\n A-->B\n```", created_at: "2026-12-18T00:00:01Z"
+    }]
+  });
+  await flush(50);
+  const feed = env.doc.getElementById("feed");
+  feed.querySelectorAll(".mermaid-diagram")[0].dispatchEvent("click", {});
+  await flush(20);
+  const overlay = env.doc.getElementById("diagram-modal");
+  const sourcePre = env.doc.getElementById("diagram-modal-source");
+  const sourceBtn = env.doc.getElementById("diagram-source-toggle");
+  const zoomCanvas = env.doc.getElementById("diagram-zoom");
+  sourceBtn.dispatchEvent("click", {});
+  assert.strictEqual(sourcePre.hidden, false, "source pane is visible");
+
+  // Wheel over source must scroll natively, not zoom or preventDefault.
+  let prevented = false;
+  overlay.dispatchEvent("wheel", { target: sourcePre, deltaY: -1, preventDefault() { prevented = true; } });
+  assert(!prevented, "wheel over source pane must not be prevented");
+  assert.strictEqual(zoomCanvas.style.transform, "translate(0px, 0px) scale(1)", "wheel over source pane must not zoom");
+
+  // Wheel over canvas still zooms.
+  overlay.dispatchEvent("wheel", { target: zoomCanvas, deltaY: -1, preventDefault() {} });
+  assert.strictEqual(zoomCanvas.style.transform, "translate(0px, 0px) scale(1.25)", "wheel over canvas still zooms");
+  overlay.dispatchEvent("wheel", { target: zoomCanvas, deltaY: 1, preventDefault() {} });
+  assert.strictEqual(zoomCanvas.style.transform, "translate(0px, 0px) scale(1)", "zoom restored to 1");
+
+  // Pointerdown over source must not begin canvas dragging or preventDefault.
+  prevented = false;
+  overlay.dispatchEvent("pointerdown", {
+    target: sourcePre, button: 0, clientX: 10, clientY: 10,
+    preventDefault() { prevented = true; }
+  });
+  assert(!prevented, "pointerdown over source pane must not be prevented");
+  assert(!overlay.classList.contains("dragging"), "pointerdown over source pane must not start dragging");
+
+  // Source pane is in the modal focus trap order when visible.
+  sourceBtn.focus();
+  env.docEvent("keydown", { key: "Tab", shiftKey: false, preventDefault() {} });
+  assert.strictEqual(env.doc.activeElement, sourcePre, "Tab moves from source button to source pane");
+  sourcePre.focus();
+  env.docEvent("keydown", { key: "Tab", shiftKey: false, preventDefault() {} });
+  assert.strictEqual(env.doc.activeElement, env.doc.getElementById("diagram-close"), "Tab wraps from source pane to close");
+  env.doc.getElementById("diagram-close").focus();
+  env.docEvent("keydown", { key: "Tab", shiftKey: true, preventDefault() {} });
+  assert.strictEqual(env.doc.activeElement, sourcePre, "Shift+Tab wraps from close to source pane");
+});
+
+test("UI-03: modal focus restores to live diagram trigger after feed re-render", async (assert) => {
+  const mermaidMock = {
+    initialize() {},
+    render(id, src) { return Promise.resolve({ svg: '<svg data-src="' + src + '"></svg>' }); }
+  };
+  const env = await createApp({
+    mermaid: mermaidMock,
+    historyMessages: [{
+      id: "m1", seq: 1, from_id: "hum_a", from: "Alice", from_kind: "human",
+      body: "```mermaid\nflowchart LR\n A-->B\n```", created_at: "2026-12-18T00:00:01Z"
+    }]
+  });
+  await flush(50);
+  const feed = env.doc.getElementById("feed");
+  const oldTrigger = feed.querySelectorAll(".mermaid-diagram")[0];
+  oldTrigger.dispatchEvent("click", {});
+  await flush(20);
+  env.emit(msg("m2", 2, "hum_b", "Bob", "c2", "message while modal open"));
+  await flush(50);
+  const liveTrigger = feed.querySelectorAll(".mermaid-diagram")[0];
+  assert(!!liveTrigger && liveTrigger !== oldTrigger, "feed re-render replaces the diagram trigger");
+  env.doc.getElementById("diagram-close").dispatchEvent("click", {});
+  assert.strictEqual(env.doc.activeElement, liveTrigger, "focus restores to live diagram trigger after re-render");
+  assert(env.doc.activeElement !== oldTrigger, "detached trigger is not focused");
+
+  // Sensible fallback when every live diagram is gone.
+  liveTrigger.dispatchEvent("click", {});
+  await flush(20);
+  feed.replaceChildren();
+  env.doc.getElementById("diagram-close").dispatchEvent("click", {});
+  assert.strictEqual(env.doc.activeElement, env.doc.getElementById("chat-input"), "fallback focuses visible composer when no diagram remains");
+});
+
 test("UI-08/UI-14: mobile members sheet traps focus, inerts background, and resizes resync ARIA", async (assert) => {
   const participants = [
     { id: "hum_me", name: "Me", kind: "human", online: true },
