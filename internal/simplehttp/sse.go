@@ -36,8 +36,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		writeError(w, http.ErrNotSupported)
 		return
 	}
@@ -59,10 +58,15 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
 
 	stream := newSSEStream(w, s.sseWriteTimeout)
 	defer func() { _ = stream.rc.SetWriteDeadline(time.Time{}) }()
+	if s.sseWriteTimeout > 0 {
+		_ = stream.rc.SetWriteDeadline(time.Now().Add(s.sseWriteTimeout))
+	}
+	if err := stream.rc.Flush(); err != nil {
+		return
+	}
 	writeEvent := func(v any) error {
 		data, err := json.Marshal(v)
 		if err != nil {
