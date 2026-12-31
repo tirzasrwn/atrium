@@ -587,9 +587,46 @@
   ];
   var zoomState = { zoom: 1, x: 0, y: 0, drag: null };
   var modalControls = function () {
-    return MODAL_CONTROL_IDS.map(function (id) { return $(id); }).filter(function (node) {
+    var controls = MODAL_CONTROL_IDS.map(function (id) { return $(id); }).filter(function (node) {
       return !!node && !node.disabled && !node.hidden;
     });
+    var sourcePre = $("diagram-modal-source");
+    if (sourcePre && !sourcePre.hidden) controls.push(sourcePre);
+    return controls;
+  };
+  var isModalSourceTarget = function (target) {
+    if (!target) return false;
+    var sourcePre = $("diagram-modal-source");
+    if (!sourcePre) return false;
+    if (target === sourcePre) return true;
+    if (typeof sourcePre.contains === "function" && sourcePre.contains(target)) return true;
+    return !!(target.closest && target.closest(".diagram-source-modal"));
+  };
+  var triggerIdentity = function (trigger) {
+    if (!trigger || !trigger.getAttribute) return null;
+    return {
+      mid: trigger.getAttribute("data-mid") || "",
+      index: trigger.getAttribute("data-diagram-index") || "0"
+    };
+  };
+  var liveDiagramTrigger = function (identity) {
+    var feed = $("feed");
+    if (!feed || typeof feed.querySelectorAll !== "function") return null;
+    var nodes = feed.querySelectorAll(".mermaid-diagram");
+    if (identity) {
+      for (var i = 0; i < nodes.length; i++) {
+        var node = nodes[i];
+        if (!node || node.hidden) continue;
+        if ((node.getAttribute("data-mid") || "") === identity.mid &&
+            (node.getAttribute("data-diagram-index") || "0") === identity.index) {
+          return node;
+        }
+      }
+    }
+    for (var j = 0; j < nodes.length; j++) {
+      if (nodes[j] && !nodes[j].hidden) return nodes[j];
+    }
+    return null;
   };
   var syncModalSource = function (expanded) {
     var sourcePre = $("diagram-modal-source");
@@ -633,10 +670,17 @@
   };
 
   var restoreModalFocus = function () {
-    var trigger = state.modalTrigger;
+    var identity = state.modalTrigger;
     state.modalTrigger = null;
     state.modalSource = null;
-    if (trigger && typeof trigger.focus === "function") trigger.focus();
+    var target = liveDiagramTrigger(identity);
+    if (!target) {
+      var composer = $("chat-input");
+      var chatForm = $("chat-form");
+      if (composer && !composer.hidden && (!chatForm || !chatForm.hidden)) target = composer;
+    }
+    if (!target) target = $("members-toggle");
+    if (target && typeof target.focus === "function") target.focus();
   };
 
   var renderModalDiagram = function () {
@@ -665,7 +709,7 @@
     var overlay = $("diagram-modal");
     if (!overlay) return;
     state.modalSource = source;
-    state.modalTrigger = trigger || null;
+    state.modalTrigger = triggerIdentity(trigger);
     zoomState.zoom = 1;
     zoomState.x = 0;
     zoomState.y = 0;
@@ -698,11 +742,13 @@
       if (ev.target === overlay) closeDiagramModal();
     });
     overlay.addEventListener("wheel", function (ev) {
+      if (isModalSourceTarget(ev.target)) return;
       if (ev.preventDefault) ev.preventDefault();
       stepZoom(ev.deltaY < 0 ? 1 : -1);
     }, { passive: false });
     overlay.addEventListener("pointerdown", function (ev) {
       if (ev.target === overlay || ev.button !== 0) return;
+      if (isModalSourceTarget(ev.target)) return;
       if (ev.target && typeof ev.target.closest === "function" && ev.target.closest(".diagram-toolbar")) return;
       zoomState.drag = { x: ev.clientX, y: ev.clientY, left: zoomState.x, top: zoomState.y };
       overlay.classList.add("dragging");
@@ -756,6 +802,7 @@
         closeDiagramModal();
         return;
       }
+      if (isModalSourceTarget(ev.target)) return;
       var handled = true;
       switch (ev.key) {
         case "+": case "=": stepZoom(1); break;
@@ -772,13 +819,15 @@
     });
   };
 
-  var renderMermaidInto = function (viewport, source) {
+  var renderMermaidInto = function (viewport, source, mid, diagramIndex) {
     var key = currentTheme + "\n" + source;
     var showSvg = function (svg) {
       var btn = el("button", "mermaid-diagram");
       btn.type = "button";
       btn.setAttribute("aria-label", "Open Mermaid diagram");
       btn.setAttribute("title", "Open diagram");
+      btn.setAttribute("data-mid", mid || "");
+      btn.setAttribute("data-diagram-index", String(diagramIndex == null ? 0 : diagramIndex));
       try { insertSvg(btn, svg); } catch (err) { showMermaidFallback(viewport, source, err); return; }
       btn.addEventListener("click", function () { openDiagramModal(source, btn); });
       viewport.replaceChildren(btn);
@@ -794,7 +843,7 @@
     });
   };
 
-  var mermaidBlock = function (source) {
+  var mermaidBlock = function (source, mid, diagramIndex) {
     var figure = el("figure", "mermaid-block");
     var viewport = el("div", "mermaid-viewport");
     var sourcePre = el("pre", "mermaid-source", source);
@@ -819,7 +868,7 @@
     figure.appendChild(viewport);
     figure.appendChild(actions);
     figure.appendChild(sourcePre);
-    renderMermaidInto(viewport, source);
+    renderMermaidInto(viewport, source, mid, diagramIndex);
     return figure;
   };
 
@@ -1161,7 +1210,7 @@
     }
   };
 
-  var renderMessageBody = function (container, body) {
+  var renderMessageBody = function (container, body, mid) {
     var segments = parseMermaidSegments(body);
     var hasMermaid = false;
     for (var i = 0; i < segments.length; i++) {
@@ -1171,10 +1220,11 @@
       renderMarkdown(container, body);
       return false;
     }
+    var diagramIndex = 0;
     for (var j = 0; j < segments.length; j++) {
       var seg = segments[j];
       if (seg.kind === "mermaid") {
-        container.appendChild(mermaidBlock(seg.source));
+        container.appendChild(mermaidBlock(seg.source, mid, diagramIndex++));
         continue;
       }
       if (!seg.text) continue;
@@ -1310,7 +1360,7 @@
       wrap.appendChild(quote);
     }
     var body = el("div", "msg-body");
-    if (renderMessageBody(body, m.body || "")) {
+    if (renderMessageBody(body, m.body || "", m.id || "")) {
       wrap.classList.add("msg-mermaid");
       body.classList.add("has-mermaid");
     }
