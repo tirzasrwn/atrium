@@ -1270,6 +1270,26 @@ test("UI-08/UI-14: mobile members sheet traps focus, inerts background, and resi
   assert(panel.getAttribute("role") === null && panel.getAttribute("aria-modal") === null, "resize to desktop clears dialog attrs");
 });
 
+test("UI-14: leaving while mobile sheet is open cleans sheet and resyncs toggle", async (assert) => {
+  const env = await createApp({ mobile: true, historyMessages: [] });
+  await flush(30);
+  const toggle = env.doc.getElementById("members-toggle");
+  const body = env.doc.body;
+  toggle.dispatchEvent("click", {});
+  await flush();
+  assert(body.classList.contains("members-open"), "sheet open before leave");
+  env.doc.getElementById("leave-btn").dispatchEvent("click", {});
+  await flush(40);
+  assert.strictEqual(env.doc.getElementById("join-view").hidden, false, "leave shows join view");
+  assert(!body.classList.contains("members-open"), "leave removes members-open");
+  assert.strictEqual(env.doc.getElementById("members-panel").getAttribute("role"), null, "leave removes dialog role");
+  assert.strictEqual(env.doc.getElementById("topbar").getAttribute("inert"), null, "leave clears topbar inert");
+  assert.strictEqual(env.doc.getElementById("chat").getAttribute("inert"), null, "leave clears chat inert");
+  assert.strictEqual(toggle.getAttribute("aria-expanded"), "false", "leave resets mobile toggle expanded");
+  assert.strictEqual(toggle.getAttribute("aria-label"), "Show members", "leave resets mobile toggle label");
+  assert.strictEqual(toggle.getAttribute("title"), "Show members", "leave resets mobile toggle title");
+});
+
 test("UI-09: dismissing reply bar or file chip moves focus to composer or attach button", async (assert) => {
   const env = await createApp({
     historyMessages: [{

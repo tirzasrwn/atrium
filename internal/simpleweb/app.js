@@ -1570,6 +1570,14 @@
     }
     setInert($("topbar"), false);
     setInert($("chat"), false);
+    var membersToggle = $("members-toggle");
+    if (membersToggle) {
+      var mobileNow = typeof window.matchMedia === "function" && window.matchMedia("(max-width: 900px)").matches;
+      var expandedNow = mobileNow ? false : !document.body.classList.contains("members-hidden");
+      membersToggle.setAttribute("aria-expanded", expandedNow ? "true" : "false");
+      membersToggle.setAttribute("aria-label", expandedNow ? "Hide members" : "Show members");
+      membersToggle.setAttribute("title", expandedNow ? "Hide members" : "Show members");
+    }
     var modal = $("diagram-modal");
     if (modal && !modal.hidden) {
       modal.hidden = true;
