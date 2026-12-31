@@ -80,17 +80,33 @@ function makeElement(tag, id, doc) {
     blur() {},
     click() { node.dispatchEvent("click", {}); },
     scrollIntoView() {},
+    contains(other) {
+      let cur = other;
+      while (cur) {
+        if (cur === node) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    },
     setSelectionRange(start, end) {
       node.selectionStart = start;
       node.selectionEnd = end == null ? start : end;
     },
     querySelectorAll(sel) {
       const out = [];
-      const want = sel.startsWith(".") ? sel.slice(1) : null;
+      const selectors = String(sel || "").split(",").map((s) => s.trim()).filter(Boolean);
+      const matches = (c, selector) => {
+        const m = /^([a-zA-Z0-9-]*)(?:\.([a-zA-Z0-9_-]+))?(?:#([a-zA-Z0-9_-]+))?$/.exec(selector);
+        if (!m) return false;
+        if (m[1] && String(c.tagName || "").toUpperCase() !== m[1].toUpperCase()) return false;
+        if (m[2] && !String(c.className || "").split(/\s+/).includes(m[2])) return false;
+        if (m[3] && c.id !== m[3] && (!c.attributes || c.attributes.id !== m[3])) return false;
+        return true;
+      };
       (function walk(n) {
         (n.children || []).forEach((c) => {
           if (!c || c.nodeType !== 1) return;
-          if (want && String(c.className || "").split(/\s+/).includes(want)) out.push(c);
+          if (selectors.some((s) => matches(c, s))) out.push(c);
           walk(c);
         });
       })(node);
@@ -174,7 +190,7 @@ async function createApp(options) {
     getElementById(id) {
       if (!doc.elements.has(id)) {
         const e = makeElement("div", id, doc);
-        if (["join-view", "room-view", "reply-bar", "mention-menu", "typing-indicator", "mention-badge", "read-only-note"].includes(id)) {
+        if (["join-view", "room-view", "reply-bar", "mention-menu", "typing-indicator", "mention-badge", "read-only-note", "diagram-modal"].includes(id)) {
           e.hidden = true;
         }
         if (id === "diagram-modal") {
@@ -211,6 +227,7 @@ async function createApp(options) {
     waitCalls: [],
     historyCalls: [],
     messageCalls: [],
+    leaveCalls: [],
     historyPlan: [],
     ws: null,
     timers: new Map(),
@@ -229,6 +246,7 @@ async function createApp(options) {
   function fakeFetch(path, fetchOptions) {
     env.fetchCalls.push({ path, options: fetchOptions });
     if (path === "/api/v1/auth/session") {
+      if (opts.sessionHandler) return Promise.resolve(opts.sessionHandler(env, path, fetchOptions));
       return Promise.resolve(fakeResponse(sessionData));
     }
     if (path === "/api/v1/join") {
@@ -236,6 +254,11 @@ async function createApp(options) {
     }
     if (path === "/api/v1/participants") {
       return Promise.resolve(fakeResponse({ members: participants }));
+    }
+    if (path === "/api/v1/leave") {
+      env.leaveCalls.push({ path, options: fetchOptions });
+      if (opts.leaveHandler) return Promise.resolve(opts.leaveHandler(env, path, fetchOptions));
+      return Promise.resolve(fakeResponse({ ok: true }));
     }
     if (path.indexOf("/api/v1/wait") === 0) {
       env.waitCalls.push({ path, options: fetchOptions });
@@ -276,14 +299,43 @@ async function createApp(options) {
     return ws;
   }
 
+  const mediaQueries = Object.create(null);
+  function getMediaQuery(query) {
+    if (!mediaQueries[query]) {
+      mediaQueries[query] = {
+        media: query,
+        matches: String(query).indexOf("900px") >= 0 ? !!opts.mobile : false,
+        listeners: [],
+        addEventListener(type, fn) { if (type === "change") this.listeners.push(fn); },
+        removeEventListener(type, fn) {
+          if (type !== "change") return;
+          const i = this.listeners.indexOf(fn);
+          if (i >= 0) this.listeners.splice(i, 1);
+        },
+        addListener(fn) { this.listeners.push(fn); },
+        removeListener(fn) {
+          const i = this.listeners.indexOf(fn);
+          if (i >= 0) this.listeners.splice(i, 1);
+        }
+      };
+    }
+    return mediaQueries[query];
+  }
   const windowObj = {
     crypto: {},
     addEventListener(type, fn) { (winListeners[type] || (winListeners[type] = [])).push(fn); },
     confirm() { return true; },
-    matchMedia(query) {
-      return { matches: !!(opts.mobile && String(query).indexOf("900px") >= 0) };
-    },
+    matchMedia(query) { return getMediaQuery(query); },
     mermaid: opts.mermaid || null
+  };
+  env.setMobile = function (value) {
+    opts.mobile = !!value;
+    Object.keys(mediaQueries).forEach((query) => {
+      if (query.indexOf("900px") < 0) return;
+      const mq = mediaQueries[query];
+      mq.matches = opts.mobile;
+      mq.listeners.slice().forEach((fn) => fn({ matches: opts.mobile, media: query }));
+    });
   };
 
   function FakeFormData() {
@@ -312,6 +364,7 @@ async function createApp(options) {
     crypto: windowObj.crypto,
     FormData: FakeFormData,
     DOMParser: FakeDOMParser,
+    TextEncoder,
     setTimeout(fn, delay) {
       const id = env.nextTimer++;
       env.timers.set(id, { fn, delay });
@@ -392,19 +445,28 @@ test("UI-1: same client_id from different members is kept (history and live)", a
   assert.strictEqual(env.feedMessages().length, 3, "all three distinct messages should be in the feed");
 });
 
-test("UI-1: message id dedupe and per-sender client_id dedupe remain", async (assert) => {
+test("UI-1: message id dedupe remains and different senders may reuse client_id", async (assert) => {
   const env = await createApp({ historyMessages: [] });
   env.emit(msg("m1", 1, "hum_a", "Alice", "cid-1", "first"));
-  env.emit(msg("m2", 2, "hum_a", "Alice", "cid-1", "same sender same client id"));
-  env.emit(msg("m1", 3, "hum_b", "Bob", "cid-2", "same message id replay"));
+  env.emit(msg("m1", 2, "hum_a", "Alice", "cid-1", "same message id replay"));
   env.emit(msg("m3", 4, "hum_b", "Bob", "cid-1", "other sender same client id"));
   await flush();
   const feed = env.feedText();
   assert(feed.includes("first"), "first message should render");
-  assert(!feed.includes("same sender same client id"), "same sender + same client_id should be deduped");
   assert(!feed.includes("same message id replay"), "duplicate message id should be deduped");
   assert(feed.includes("other sender same client id"), "different sender + same client_id should be kept");
   assert.strictEqual(env.feedMessages().length, 2, "only two distinct messages should render");
+});
+
+test("CORE-07: a new server message id reusing an aged client_id is rendered", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  env.emit(msg("m1", 1, "hum_a", "Alice", "cid-reuse", "first"));
+  env.emit(msg("m2", 3, "hum_a", "Alice", "cid-reuse", "legitimate reuse after eviction"));
+  await flush();
+  const feed = env.feedText();
+  assert(feed.includes("first"), "first message should render");
+  assert(feed.includes("legitimate reuse after eviction"), "new server message id with a reused client_id must render");
+  assert.strictEqual(env.feedMessages().length, 2, "both distinct server messages should be visible");
 });
 
 test("UI-2: live seq gap triggers history refetch; contiguous seq does not", async (assert) => {
@@ -669,12 +731,19 @@ test("MD-block: paragraphs and line breaks", async (assert) => {
 
 test("MD-block: headings lists blockquote hr", async (assert) => {
   const env = await createApp({ historyMessages: [] });
-  env.emit(msg("mb2", 1, "hum_a", "Alice", "cb2", "# Title\n\n- a\n- b\n\n1. one\n2. two\n\n> quoted\n\n---"));
+  env.emit(msg("mb2", 1, "hum_a", "Alice", "cb2", "# Title\n\n### Sub\n\n- a\n- b\n\n1. one\n2. two\n\n> quoted\n\n---"));
   await flush();
   const body = lastMsgBody(env);
-  const h1 = byTag(body, "H1");
-  assert.strictEqual(h1.length, 1, "should render H1");
-  assert.strictEqual(textOf(h1[0]), "Title", "H1 text");
+  ["H1", "H2", "H3", "H4", "H5", "H6"].forEach((tag) => {
+    assert.strictEqual(byTag(body, tag).length, 0, "message markdown must not emit " + tag);
+  });
+  const headings = findAll(body, (n) => n.nodeType === 1 &&
+    String(n.className || "").split(/\s+/).includes("md-heading"));
+  assert.strictEqual(headings.length, 2, "should render two styled markdown heading blocks");
+  assert.strictEqual(textOf(headings[0]), "Title", "first heading text");
+  assert(String(headings[0].className).split(/\s+/).includes("md-h1"), "first heading keeps h1 visual class");
+  assert.strictEqual(textOf(headings[1]), "Sub", "second heading text");
+  assert(String(headings[1].className).split(/\s+/).includes("md-h3"), "second heading keeps h3 visual class");
   const ul = byTag(body, "UL");
   assert.strictEqual(ul.length, 1, "should render UL");
   const uls = byTag(ul[0], "LI").map(textOf);
@@ -894,13 +963,14 @@ test("file: caption markdown plus attachment and reply snippet fallback", async 
   assert.strictEqual(feed.querySelectorAll(".attachment").length, 2, "file-only and caption messages render attachment cards");
   const quotes = findAll(feed, (n) => n.nodeType === 1 &&
     String(n.className || "").split(/\s+/).includes("reply-quote-body"));
-  assert(quotes.some((n) => textOf(n).includes("📎 report final.pdf")), "reply quote falls back to attachment name");
+  assert(quotes.some((n) => textOf(n).includes("Attachment: report final.pdf")), "reply quote falls back to attachment name");
+  assert(!quotes.some((n) => textOf(n).includes("📎")), "reply quote must not use decorative emoji");
   // local reply bar also shows attachment snippet for a file-only message
   const replyBtns = findAll(feed, (n) => n.nodeType === 1 &&
     String(n.className || "").split(/\s+/).includes("reply-btn"));
   replyBtns[0].dispatchEvent("click", {});
   const snippetEl = env.doc.getElementById("reply-snippet");
-  assert(String(snippetEl.textContent).includes("📎 report final.pdf"), "reply bar snippet shows attachment name");
+  assert(String(snippetEl.textContent).includes("Attachment: report final.pdf"), "reply bar snippet shows attachment name");
 });
 
 test("file-composer: valid file chip, clear, and oversize/empty rejection", async (assert) => {
@@ -1076,6 +1146,366 @@ test("members panel: mobile toggle keeps bottom-sheet members-open behavior", as
   assert.strictEqual(toggle.getAttribute("aria-expanded"), "true", "mobile toggle expanded");
   toggle.dispatchEvent("click", {});
   assert(!body.classList.contains("members-open"), "mobile toggle closes sheet");
+});
+
+test("UI-03: mermaid modal has visible controls, traps focus, and inerts background", async (assert) => {
+  const mermaidMock = {
+    initialize() {},
+    render(id, src) { return Promise.resolve({ svg: '<svg data-src="' + src + '"></svg>' }); }
+  };
+  const env = await createApp({
+    mermaid: mermaidMock,
+    historyMessages: [{
+      id: "m1", seq: 1, from_id: "hum_a", from: "Alice", from_kind: "human",
+      body: "```mermaid\nflowchart LR\n A-->B\n```", created_at: "2026-12-18T00:00:01Z"
+    }]
+  });
+  await flush(50);
+  const feed = env.doc.getElementById("feed");
+  const trigger = feed.querySelectorAll(".mermaid-diagram")[0];
+  assert(!!trigger, "diagram trigger exists");
+  trigger.dispatchEvent("click", {});
+  await flush(20);
+  const overlay = env.doc.getElementById("diagram-modal");
+  const app = env.doc.getElementById("app");
+  const closeBtn = env.doc.getElementById("diagram-close");
+  const sourceBtn = env.doc.getElementById("diagram-source-toggle");
+  const sourcePre = env.doc.getElementById("diagram-modal-source");
+  assert.strictEqual(overlay.hidden, false, "overlay opens");
+  assert(app.getAttribute("inert") !== null, "background app becomes inert");
+  assert.strictEqual(app.getAttribute("aria-hidden"), "true", "background app is aria-hidden");
+  assert.strictEqual(env.doc.activeElement, closeBtn, "focus moves into modal close control");
+  assert(sourcePre.hidden, "modal source starts hidden");
+
+  env.doc.getElementById("diagram-zoom-in").dispatchEvent("click", {});
+  assert.strictEqual(env.doc.getElementById("diagram-zoom").style.transform, "translate(0px, 0px) scale(1.25)", "zoom-in control works");
+  env.doc.getElementById("diagram-zoom-out").dispatchEvent("click", {});
+  assert.strictEqual(env.doc.getElementById("diagram-zoom").style.transform, "translate(0px, 0px) scale(1)", "zoom-out control works");
+  env.doc.getElementById("diagram-zoom-in").dispatchEvent("click", {});
+  env.doc.getElementById("diagram-zoom-reset").dispatchEvent("click", {});
+  assert.strictEqual(env.doc.getElementById("diagram-zoom").style.transform, "translate(0px, 0px) scale(1)", "reset control works");
+
+  sourceBtn.dispatchEvent("click", {});
+  await flush();
+  assert.strictEqual(sourcePre.hidden, false, "modal source toggle shows source");
+  assert(String(sourcePre.textContent).includes("flowchart LR"), "modal source contains diagram source");
+  assert.strictEqual(sourceBtn.getAttribute("aria-expanded"), "true", "source button aria-expanded true");
+  assert.strictEqual(sourceBtn.getAttribute("aria-label"), "Hide Mermaid source", "source button label toggles");
+  sourceBtn.dispatchEvent("click", {});
+  assert.strictEqual(sourcePre.hidden, true, "source toggle hides source again");
+  assert.strictEqual(sourceBtn.getAttribute("aria-expanded"), "false", "source button aria-expanded false");
+
+  sourceBtn.focus();
+  env.docEvent("keydown", { key: "Tab", shiftKey: false, preventDefault() {} });
+  assert.strictEqual(env.doc.activeElement, closeBtn, "Tab wraps from last modal control to first");
+  closeBtn.focus();
+  env.docEvent("keydown", { key: "Tab", shiftKey: true, preventDefault() {} });
+  assert.strictEqual(env.doc.activeElement, sourceBtn, "Shift+Tab wraps from first modal control to last");
+
+  closeBtn.dispatchEvent("click", {});
+  assert.strictEqual(overlay.hidden, true, "close button closes modal");
+  assert(app.getAttribute("inert") === null, "inert removed on close");
+  assert(app.getAttribute("aria-hidden") === null, "aria-hidden removed on close");
+  assert.strictEqual(env.doc.activeElement, trigger, "focus returns to diagram trigger");
+});
+
+test("UI-08/UI-14: mobile members sheet traps focus, inerts background, and resizes resync ARIA", async (assert) => {
+  const participants = [
+    { id: "hum_me", name: "Me", kind: "human", online: true },
+    { id: "agt_b", name: "Bob", kind: "agent", online: true }
+  ];
+  const env = await createApp({ participants, historyMessages: [] });
+  await flush(30);
+  const toggle = env.doc.getElementById("members-toggle");
+  const body = env.doc.body;
+  const topbar = env.doc.getElementById("topbar");
+  const chat = env.doc.getElementById("chat");
+  const panel = env.doc.getElementById("members-panel");
+  assert.strictEqual(toggle.getAttribute("aria-expanded"), "true", "desktop starts expanded");
+
+  env.setMobile(true);
+  await flush();
+  assert(!body.classList.contains("members-open"), "mobile starts closed after resize");
+  assert.strictEqual(toggle.getAttribute("aria-expanded"), "false", "resize to mobile clears aria-expanded");
+  assert.strictEqual(toggle.getAttribute("aria-label"), "Show members", "resize to mobile updates label");
+  assert.strictEqual(toggle.getAttribute("title"), "Show members", "resize to mobile updates title");
+
+  toggle.dispatchEvent("click", {});
+  await flush();
+  assert(body.classList.contains("members-open"), "mobile toggle opens sheet");
+  assert.strictEqual(toggle.getAttribute("aria-expanded"), "true", "sheet open sets aria-expanded");
+  assert.strictEqual(panel.getAttribute("role"), "dialog", "open sheet has dialog role");
+  assert.strictEqual(panel.getAttribute("aria-modal"), "true", "open sheet has aria-modal");
+  assert(topbar.getAttribute("inert") !== null && chat.getAttribute("inert") !== null, "background is inert while sheet open");
+  assert.strictEqual(topbar.getAttribute("aria-hidden"), "true", "topbar aria-hidden while sheet open");
+  assert.strictEqual(env.doc.activeElement, env.doc.getElementById("members-close"), "sheet focus starts on close");
+
+  const listBtns = env.doc.getElementById("members-list").querySelectorAll("button");
+  assert(listBtns.length > 0, "member action buttons exist");
+  const lastBtn = listBtns[listBtns.length - 1];
+  lastBtn.focus();
+  env.docEvent("keydown", { key: "Tab", shiftKey: false, preventDefault() {} });
+  assert.strictEqual(env.doc.activeElement, env.doc.getElementById("members-close"), "Tab wraps to sheet close");
+  env.doc.getElementById("members-close").focus();
+  env.docEvent("keydown", { key: "Tab", shiftKey: true, preventDefault() {} });
+  assert.strictEqual(env.doc.activeElement, lastBtn, "Shift+Tab wraps to last sheet action");
+
+  env.docEvent("keydown", { key: "Escape", preventDefault() {} });
+  await flush();
+  assert(!body.classList.contains("members-open"), "Escape closes sheet");
+  assert.strictEqual(toggle.getAttribute("aria-expanded"), "false", "Escape updates aria-expanded");
+  assert.strictEqual(env.doc.activeElement, toggle, "Escape returns focus to toggle");
+  assert(topbar.getAttribute("inert") === null && chat.getAttribute("inert") === null, "inert removed after close");
+  assert(panel.getAttribute("role") === null && panel.getAttribute("aria-modal") === null, "dialog attrs removed after close");
+
+  toggle.dispatchEvent("click", {});
+  await flush();
+  assert(body.classList.contains("members-open"), "sheet reopens");
+  env.setMobile(false);
+  await flush();
+  assert(!body.classList.contains("members-open"), "resize to desktop closes mobile sheet state");
+  assert.strictEqual(toggle.getAttribute("aria-expanded"), "true", "resize to desktop restores expanded state");
+  assert.strictEqual(toggle.getAttribute("aria-label"), "Hide members", "resize to desktop restores hide label");
+  assert(topbar.getAttribute("inert") === null && chat.getAttribute("inert") === null, "resize to desktop clears inert");
+  assert(panel.getAttribute("role") === null && panel.getAttribute("aria-modal") === null, "resize to desktop clears dialog attrs");
+});
+
+test("UI-14: leaving while mobile sheet is open cleans sheet and resyncs toggle", async (assert) => {
+  const env = await createApp({ mobile: true, historyMessages: [] });
+  await flush(30);
+  const toggle = env.doc.getElementById("members-toggle");
+  const body = env.doc.body;
+  toggle.dispatchEvent("click", {});
+  await flush();
+  assert(body.classList.contains("members-open"), "sheet open before leave");
+  env.doc.getElementById("leave-btn").dispatchEvent("click", {});
+  await flush(40);
+  assert.strictEqual(env.doc.getElementById("join-view").hidden, false, "leave shows join view");
+  assert(!body.classList.contains("members-open"), "leave removes members-open");
+  assert.strictEqual(env.doc.getElementById("members-panel").getAttribute("role"), null, "leave removes dialog role");
+  assert.strictEqual(env.doc.getElementById("topbar").getAttribute("inert"), null, "leave clears topbar inert");
+  assert.strictEqual(env.doc.getElementById("chat").getAttribute("inert"), null, "leave clears chat inert");
+  assert.strictEqual(toggle.getAttribute("aria-expanded"), "false", "leave resets mobile toggle expanded");
+  assert.strictEqual(toggle.getAttribute("aria-label"), "Show members", "leave resets mobile toggle label");
+  assert.strictEqual(toggle.getAttribute("title"), "Show members", "leave resets mobile toggle title");
+});
+
+test("UI-09: dismissing reply bar or file chip moves focus to composer or attach button", async (assert) => {
+  const env = await createApp({
+    historyMessages: [{
+      id: "m1", seq: 1, from_id: "hum_a", from: "Alice", from_kind: "human",
+      body: "hello", created_at: "2026-12-18T00:00:01Z"
+    }]
+  });
+  await flush(30);
+  const feed = env.doc.getElementById("feed");
+  const replyBtn = feed.querySelectorAll(".reply-btn")[0];
+  replyBtn.dispatchEvent("click", {});
+  const replyCancel = env.doc.getElementById("reply-cancel");
+  replyCancel.focus();
+  replyCancel.dispatchEvent("click", {});
+  assert.strictEqual(env.doc.activeElement, env.doc.getElementById("chat-input"), "reply cancel returns focus to chat input");
+
+  const fi = env.doc.getElementById("file-input");
+  fi.files = [{ name: "small.txt", size: 12, type: "text/plain" }];
+  fi.dispatchEvent("change", {});
+  await flush();
+  const fileClear = env.doc.getElementById("file-clear");
+  fileClear.focus();
+  fileClear.dispatchEvent("click", {});
+  assert.strictEqual(env.doc.activeElement, env.doc.getElementById("attach-btn"), "file clear returns focus to attach button");
+});
+
+test("UI-13: mention listbox exposes option ids and aria-activedescendant", async (assert) => {
+  const env = await createApp({
+    historyMessages: [],
+    participants: [
+      { id: "hum_b", name: "Bob", kind: "human" },
+      { id: "hum_c", name: "Carol", kind: "human" }
+    ]
+  });
+  await flush(30);
+  const input = env.doc.getElementById("chat-input");
+  input.value = "@";
+  input.selectionStart = 1;
+  input.selectionEnd = 1;
+  input.dispatchEvent("input", {});
+  await flush();
+  const menu = env.doc.getElementById("mention-menu");
+  assert.strictEqual(menu.hidden, false, "mention menu opens");
+  assert.strictEqual(input.getAttribute("aria-expanded"), "true", "input expanded while open");
+  const options = menu.querySelectorAll("li");
+  assert.strictEqual(options.length, 2, "two mention options rendered");
+  const firstId = options[0].getAttribute("id");
+  const secondId = options[1].getAttribute("id");
+  assert(firstId && secondId && firstId !== secondId, "options have distinct ids");
+  assert.strictEqual(input.getAttribute("aria-activedescendant"), firstId, "active descendant points to first option");
+  input.dispatchEvent("keydown", { key: "ArrowDown", preventDefault() {} });
+  await flush();
+  const optionsAfter = menu.children;
+  assert.strictEqual(input.getAttribute("aria-activedescendant"), optionsAfter[1].getAttribute("id"), "active descendant updates on ArrowDown");
+  input.dispatchEvent("keydown", { key: "Escape", preventDefault() {} });
+  assert.strictEqual(menu.hidden, true, "Escape closes mention menu");
+  assert.strictEqual(input.getAttribute("aria-expanded"), "false", "aria-expanded false after close");
+  assert.strictEqual(input.getAttribute("aria-activedescendant"), null, "active descendant cleared after close");
+});
+
+test("UI-16: history error renders an actionable Retry button and shows loading while retrying", async (assert) => {
+  let attempt = 0;
+  let resolveRetry;
+  const env = await createApp({
+    autoOpen: false,
+    historyHandler: () => {
+      attempt += 1;
+      if (attempt === 1) return Promise.resolve(fakeResponse({ message: "boom" }, 500));
+      return new Promise((resolve) => { resolveRetry = resolve; });
+    }
+  });
+  await flush(30);
+  const feed = env.doc.getElementById("feed");
+  assert(env.feedText().includes("Could not load room history"), "first failure shows error copy");
+  const retryBtn = byTag(feed, "BUTTON").find((b) => textOf(b) === "Retry");
+  assert(!!retryBtn, "Retry button is present");
+  retryBtn.dispatchEvent("click", {});
+  await flush(5);
+  assert(env.feedText().includes("Loading messages..."), "retry switches to loading state");
+  resolveRetry(fakeResponse({
+    messages: [{
+      id: "m_retry", seq: 1, from_id: "hum_a", from: "Alice", from_kind: "human",
+      body: "loaded after retry", created_at: "2026-12-18T00:00:01Z"
+    }]
+  }));
+  await flush(30);
+  assert(env.feedText().includes("loaded after retry"), "retry success renders history");
+  assert(!env.feedText().includes("Could not load room history"), "error copy cleared after retry");
+});
+
+test("UI-19: client rejects message over 16384 UTF-8 bytes before fetching", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  const input = env.doc.getElementById("chat-input");
+  input.value = "😀".repeat(5000);
+  env.doc.getElementById("chat-form").dispatchEvent("submit", { preventDefault() {} });
+  await flush(30);
+  assert.strictEqual(env.messageCalls.length, 0, "oversize UTF-8 message must not call send API");
+  assert(env.feedText().includes("too large") && env.feedText().includes("16384 bytes"), "clear byte-limit feedback shown");
+  assert.strictEqual(input.value, "😀".repeat(5000), "input preserved after byte-limit rejection");
+});
+
+test("CORE-05: WebSocket open refreshes stale CSRF token", async (assert) => {
+  let sessionCalls = 0;
+  const env = await createApp({
+    autoOpen: false,
+    sessionHandler: () => {
+      sessionCalls += 1;
+      return fakeResponse({
+        member: { id: "hum_me", name: "Me", kind: "human", online: true },
+        room: { id: "room1", name: "Room One" },
+        csrf_token: sessionCalls === 1 ? "csrf-old" : "csrf-new"
+      });
+    }
+  });
+  await flush(30);
+  env.open();
+  await flush(40);
+  assert(sessionCalls >= 2, "WS onopen refreshes session");
+  env.doc.getElementById("chat-input").value = "after reconnect";
+  env.doc.getElementById("chat-form").dispatchEvent("submit", { preventDefault() {} });
+  await flush(30);
+  assert(env.messageCalls.length === 1, "message sent after reconnect");
+  assert.strictEqual(env.messageCalls[0].options.headers["X-CSRF-Token"], "csrf-new", "send uses refreshed CSRF");
+});
+
+test("CORE-05: csrf_failed response refreshes session and retries once", async (assert) => {
+  let sessionCalls = 0;
+  const env = await createApp({
+    autoOpen: false,
+    sessionHandler: () => {
+      sessionCalls += 1;
+      return fakeResponse({
+        member: { id: "hum_me", name: "Me", kind: "human", online: true },
+        room: { id: "room1", name: "Room One" },
+        csrf_token: sessionCalls === 1 ? "csrf-old" : "csrf-new"
+      });
+    },
+    messageHandler: (e, path, opts) => {
+      if (opts.headers["X-CSRF-Token"] === "csrf-old") {
+        return Promise.resolve(fakeResponse({ code: "csrf_failed", message: "stale csrf" }, 403));
+      }
+      return Promise.resolve(fakeResponse({
+        id: "m_csrf", seq: 2, client_id: "c", from_id: "hum_me", from: "Me", from_kind: "human",
+        body: "retried after csrf", created_at: "2026-12-18T00:00:02Z"
+      }));
+    }
+  });
+  await flush(30);
+  env.doc.getElementById("chat-input").value = "retry me";
+  env.doc.getElementById("chat-form").dispatchEvent("submit", { preventDefault() {} });
+  await flush(50);
+  assert.strictEqual(env.messageCalls.length, 2, "csrf_failed triggers exactly one retry");
+  assert.strictEqual(env.messageCalls[0].options.headers["X-CSRF-Token"], "csrf-old", "first attempt used old CSRF");
+  assert.strictEqual(env.messageCalls[1].options.headers["X-CSRF-Token"], "csrf-new", "retry used refreshed CSRF");
+  assert(env.feedText().includes("retried after csrf"), "retried message rendered");
+  assert(!env.feedText().includes("Send failed"), "no failure notice after successful retry");
+});
+
+test("CORE-05: failed leave does not clear local session", async (assert) => {
+  let fail = true;
+  const env = await createApp({
+    historyMessages: [],
+    leaveHandler: () => fail
+      ? fakeResponse({ code: "boom", message: "nope" }, 500)
+      : fakeResponse({ ok: true })
+  });
+  await flush(30);
+  env.doc.getElementById("leave-btn").dispatchEvent("click", {});
+  await flush(30);
+  assert.strictEqual(env.doc.getElementById("room-view").hidden, false, "failed leave keeps room view");
+  assert.strictEqual(env.doc.getElementById("join-view").hidden, true, "failed leave does not show join view");
+  assert(env.feedText().includes("Leave failed"), "failed leave shows feedback");
+  assert.strictEqual(env.leaveCalls.length, 1, "leave request attempted");
+  fail = false;
+  env.doc.getElementById("leave-btn").dispatchEvent("click", {});
+  await flush(30);
+  assert.strictEqual(env.leaveCalls.length, 2, "leave can be retried");
+  assert.strictEqual(env.doc.getElementById("join-view").hidden, false, "successful leave shows join view");
+  assert.strictEqual(env.doc.getElementById("room-view").hidden, true, "successful leave hides room view");
+});
+
+test("CORE-06: authoritative participants snapshot missing owner clears stale ownership", async (assert) => {
+  const participants = [
+    { id: "hum_me", name: "Me", kind: "human", online: true },
+    { id: "agt_b", name: "Bob", kind: "agent", online: true, owner: { id: "hum_a", name: "Alice" } }
+  ];
+  const env = await createApp({ participants, historyMessages: [] });
+  await flush(30);
+  const memberText = () => textOf(env.doc.getElementById("members-list"));
+  assert(memberText().includes("owned by Alice"), "owner initially shown");
+  participants[1] = { id: "agt_b", name: "Bob", kind: "agent", online: true };
+  env.docEvent("visibilitychange", {});
+  await flush(30);
+  assert(!memberText().includes("owned by Alice"), "omitted owner in snapshot clears stale owner");
+  assert(env.doc.getElementById("members-list").querySelectorAll(".claim-btn").length === 1, "claim button returns after owner clears");
+});
+
+test("CORE-06: owner event with missing or null owner clears stale ownership", async (assert) => {
+  const participants = [
+    { id: "hum_me", name: "Me", kind: "human", online: true },
+    { id: "agt_b", name: "Bob", kind: "agent", online: true, owner: { id: "hum_a", name: "Alice" } }
+  ];
+  const env = await createApp({ participants, historyMessages: [] });
+  await flush(30);
+  const memberText = () => textOf(env.doc.getElementById("members-list"));
+  assert(memberText().includes("owned by Alice"), "owner initially shown");
+  env.emit({ type: "owner", member: { id: "agt_b", name: "Bob", kind: "agent", online: true } });
+  await flush();
+  assert(!memberText().includes("owned by Alice"), "owner event missing owner clears stale owner");
+  assert(env.doc.getElementById("members-list").querySelectorAll(".claim-btn").length === 1, "claim button appears when owner clears");
+  env.emit({ type: "owner", member: { id: "agt_b", name: "Bob", kind: "agent", online: true, owner: { id: "hum_a", name: "Alice" } } });
+  await flush();
+  assert(memberText().includes("owned by Alice"), "owner event restores owner");
+  env.emit({ type: "owner", member: { id: "agt_b", name: "Bob", kind: "agent", online: true, owner: null } });
+  await flush();
+  assert(!memberText().includes("owned by Alice"), "owner event with null owner clears owner");
 });
 
 async function main() {

@@ -46,8 +46,10 @@ func TestIndexHTMLShell(t *testing.T) {
 	html := string(simpleweb.Index())
 	for _, sub := range []string{
 		"<meta charset=\"utf-8\">",
+		"<link rel=\"icon\" href=\"data:,\">",
 		"<link rel=\"stylesheet\" href=\"app.css\">",
 		"<script src=\"app.js\" defer></script>",
+		"<main class=\"join-main\">",
 		"id=\"join-form\"",
 		"id=\"name-input\"",
 		"id=\"join-btn\"",
@@ -55,8 +57,12 @@ func TestIndexHTMLShell(t *testing.T) {
 		"id=\"feed\"",
 		"id=\"chat-form\"",
 		"id=\"chat-input\"",
+		"role=\"combobox\"",
+		"aria-haspopup=\"listbox\"",
+		"aria-controls=\"mention-menu\"",
 		"id=\"send-btn\"",
 		"id=\"members-list\"",
+		"id=\"members-title\"",
 		"id=\"room-name\"",
 		"id=\"room-id\"",
 		"id=\"conn-status\"",
@@ -70,8 +76,21 @@ func TestIndexHTMLShell(t *testing.T) {
 		"data-theme-toggle",
 		"role=\"status\"",
 		"id=\"diagram-modal\"",
+		"aria-labelledby=\"diagram-modal-title\"",
+		"id=\"diagram-modal-title\"",
+		"id=\"diagram-toolbar\"",
+		"id=\"diagram-zoom-out\"",
+		"id=\"diagram-zoom-in\"",
+		"id=\"diagram-zoom-reset\"",
+		"id=\"diagram-source-toggle\"",
+		"id=\"diagram-close\"",
+		"id=\"diagram-modal-source\"",
 		"id=\"diagram-zoom\"",
-		"Type @ to mention · click Reply to quote · Enter to send · max 16384 bytes · Markdown supported · files ≤ 5 MiB",
+		"max 16384 bytes",
+		"id=\"input-hint\"",
+		"class=\"hint-desktop\"",
+		"class=\"hint-mobile\"",
+		"@ mention · Enter to send · Markdown · files ≤ 5 MiB",
 		"maxlength=\"16384\"",
 		"id=\"attach-btn\"",
 		"id=\"file-input\"",
@@ -142,9 +161,24 @@ func TestAppJSRequiredStrings(t *testing.T) {
 		"/app-mermaid.js",
 		"mermaid-block",
 		"diagram-modal",
+		"diagram-modal-source",
+		"diagram-source-toggle",
+		"diagram-close",
+		"diagram-zoom-in",
+		"diagram-zoom-out",
+		"diagram-zoom-reset",
 		"securityLevel",
 		"DOMParser",
 		"parseMermaidSegments",
+		"aria-activedescendant",
+		"mention-option-",
+		"Attachment: ",
+		"TextEncoder",
+		"16384",
+		"retry-btn",
+		"Leave failed",
+		"ownerAuthoritative",
+		"MAX_CLIENT_IDS",
 	} {
 		if !strings.Contains(js, sub) {
 			t.Errorf("app.js: missing %q", sub)
@@ -188,6 +222,16 @@ func TestNoForbiddenPatterns(t *testing.T) {
 	}
 }
 
+func TestChatUIAssetsNoForbiddenCopy(t *testing.T) {
+	all := string(simpleweb.Index()) + string(simpleweb.AppJS()) + string(simpleweb.AppCSS())
+	if strings.Contains(all, "\u2014") {
+		t.Errorf("chat UI assets must not contain em dash (U+2014)")
+	}
+	if strings.Contains(string(simpleweb.AppJS()), "\U0001F4CE") {
+		t.Errorf("app.js must not use decorative paperclip emoji")
+	}
+}
+
 func TestNoThirdPartyCDN(t *testing.T) {
 	html := string(simpleweb.Index())
 	if strings.Contains(html, "http://") || strings.Contains(html, "https://") {
@@ -206,6 +250,9 @@ func TestAppCSSLayoutAndTheme(t *testing.T) {
 	for _, sub := range []string{
 		"prefers-color-scheme",
 		"data-theme=\"dark\"",
+		"--link: #1550c8",
+		"--line-strong: #6c6f85",
+		"--mention-bg: #363a4f",
 		"#eff1f5",
 		"#24273a",
 		"FiraCode Nerd Font",
@@ -229,13 +276,15 @@ func TestAppCSSLayoutAndTheme(t *testing.T) {
 		".mermaid-block",
 		".mermaid-fallback",
 		".msg-body p",
-		".msg-body h1",
+		".msg-body .md-heading",
+		".msg-body .md-h1",
 		".msg-body ul",
 		".msg-body ol",
 		".msg-body blockquote",
 		".msg-body code",
 		".msg-body pre",
 		".msg-body a",
+		"color: var(--link)",
 		".msg-body hr",
 		".attachment",
 		".attachment-name",
@@ -246,11 +295,18 @@ func TestAppCSSLayoutAndTheme(t *testing.T) {
 		"body.members-hidden #members-panel",
 		"min-width: 901px",
 		".table-wrap",
+		".table-scroll-hint",
 		".msg-body table",
 		".msg-body th",
 		".msg-body td",
 		".diagram-overlay",
+		".diagram-toolbar",
+		".diagram-source-modal",
 		".diagram-zoom",
+		".hint-mobile",
+		"min-width: 44px",
+		"min-height: 44px",
+		"font-size: 16px",
 		":focus-visible",
 	} {
 		if !strings.Contains(css, sub) {
