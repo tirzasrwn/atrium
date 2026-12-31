@@ -33,6 +33,14 @@ const (
 	defaultMaxStreamsPerMember = 8
 	// defaultMaxStreamsTotal caps active WS/SSE streams across the server.
 	defaultMaxStreamsTotal = 256
+	// defaultWSPongWait is the WS read/pong deadline.
+	defaultWSPongWait = 60 * time.Second
+	// defaultWSPingPeriod is the interval between server WS pings.
+	defaultWSPingPeriod = 20 * time.Second
+	// defaultSSEWriteTimeout bounds each SSE write/flush.
+	defaultSSEWriteTimeout = 10 * time.Second
+	// defaultSSEHeartbeatInterval is the interval between SSE comment pings.
+	defaultSSEHeartbeatInterval = 15 * time.Second
 )
 
 // Config configures the HTTP layer.
@@ -60,6 +68,16 @@ type Config struct {
 	// MaxStreamsTotal limits active WS/SSE streams across the server; zero uses
 	// a default.
 	MaxStreamsTotal int
+	// WSPongWait is the maximum time without a pong before a WS is closed; zero
+	// uses a default.
+	WSPongWait time.Duration
+	// WSPingPeriod is the interval between server WS pings; zero uses a default.
+	WSPingPeriod time.Duration
+	// SSEWriteTimeout bounds each SSE write/flush; zero uses a default.
+	SSEWriteTimeout time.Duration
+	// SSEHeartbeatInterval is the interval between SSE comment heartbeats; zero
+	// uses a default.
+	SSEHeartbeatInterval time.Duration
 }
 
 // Server exposes the simple room HTTP handler.
@@ -73,6 +91,10 @@ type Server struct {
 	uploadSlots          chan struct{}
 	streams              *streamLimiter
 	limits               *rateLimiter
+	wsPongWait           time.Duration
+	wsPingPeriod         time.Duration
+	sseWriteTimeout      time.Duration
+	sseHeartbeatInterval time.Duration
 	pendingFn            func(memberID string) []simple.Message
 }
 
@@ -105,6 +127,25 @@ func New(cfg Config, svc *simple.Service) *Server {
 	if maxTotal <= 0 {
 		maxTotal = defaultMaxStreamsTotal
 	}
+	wsPongWait := cfg.WSPongWait
+	if wsPongWait <= 0 {
+		wsPongWait = defaultWSPongWait
+	}
+	wsPingPeriod := cfg.WSPingPeriod
+	if wsPingPeriod <= 0 {
+		wsPingPeriod = defaultWSPingPeriod
+	}
+	if wsPingPeriod >= wsPongWait {
+		wsPingPeriod = wsPongWait / 2
+	}
+	sseWriteTimeout := cfg.SSEWriteTimeout
+	if sseWriteTimeout <= 0 {
+		sseWriteTimeout = defaultSSEWriteTimeout
+	}
+	sseHeartbeat := cfg.SSEHeartbeatInterval
+	if sseHeartbeat <= 0 {
+		sseHeartbeat = defaultSSEHeartbeatInterval
+	}
 	s := &Server{
 		cfg:                  cfg,
 		svc:                  svc,
@@ -115,6 +156,10 @@ func New(cfg Config, svc *simple.Service) *Server {
 		uploadSlots:          make(chan struct{}, maxUploads),
 		streams:              newStreamLimiter(maxPerMember, maxTotal),
 		limits:               defaultRateLimiter(),
+		wsPongWait:           wsPongWait,
+		wsPingPeriod:         wsPingPeriod,
+		sseWriteTimeout:      sseWriteTimeout,
+		sseHeartbeatInterval: sseHeartbeat,
 	}
 	s.routes()
 	return s

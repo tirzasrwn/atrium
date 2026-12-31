@@ -129,11 +129,16 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer cancel()
 		conn.SetReadLimit(4096)
+		_ = conn.SetReadDeadline(time.Now().Add(s.wsPongWait))
+		conn.SetPongHandler(func(string) error {
+			return conn.SetReadDeadline(time.Now().Add(s.wsPongWait))
+		})
 		for {
 			msgType, data, err := conn.ReadMessage()
 			if err != nil {
 				return
 			}
+			_ = conn.SetReadDeadline(time.Now().Add(s.wsPongWait))
 			if msgType != websocket.TextMessage {
 				continue
 			}
@@ -152,7 +157,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	ping := time.NewTicker(20 * time.Second)
+	ping := time.NewTicker(s.wsPingPeriod)
 	defer ping.Stop()
 	for {
 		select {

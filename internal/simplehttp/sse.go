@@ -3,9 +3,30 @@ package simplehttp
 import (
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"atrium/internal/simple"
 )
+
+type sseStream struct {
+	w            http.ResponseWriter
+	rc           *http.ResponseController
+	writeTimeout time.Duration
+}
+
+func newSSEStream(w http.ResponseWriter, writeTimeout time.Duration) *sseStream {
+	return &sseStream{w: w, rc: http.NewResponseController(w), writeTimeout: writeTimeout}
+}
+
+func (s *sseStream) writeFrame(frame []byte) error {
+	if s.writeTimeout > 0 {
+		_ = s.rc.SetWriteDeadline(time.Now().Add(s.writeTimeout))
+	}
+	if _, err := s.w.Write(frame); err != nil {
+		return err
+	}
+	return s.rc.Flush()
+}
 
 // handleEvents is the SSE fallback for clients that cannot use WebSocket. It
 // streams the same JSON events as one `data: <json>\n\n` frame each.
@@ -40,16 +61,14 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
+	stream := newSSEStream(w, s.sseWriteTimeout)
+	defer func() { _ = stream.rc.SetWriteDeadline(time.Time{}) }()
 	writeEvent := func(v any) error {
 		data, err := json.Marshal(v)
 		if err != nil {
 			return err
 		}
-		if _, err := w.Write(append(append([]byte("data: "), data...), '\n', '\n')); err != nil {
-			return err
-		}
-		flusher.Flush()
-		return nil
+		return stream.writeFrame(append(append([]byte("data: "), data...), '\n', '\n'))
 	}
 
 	// Agents replay missed room messages once before live events; humans
@@ -74,10 +93,16 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	heartbeat := time.NewTicker(s.sseHeartbeatInterval)
+	defer heartbeat.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-heartbeat.C:
+			if err := stream.writeFrame([]byte(": ping\n\n")); err != nil {
+				return
+			}
 		case ev, open := <-events:
 			if !open {
 				return
