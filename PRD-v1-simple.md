@@ -106,7 +106,7 @@ WebSocket tetap primary; bila klien tidak bisa WebSocket atau proxy memblokirnya
 
 ## 8. Kontrak API
 
-Base `https://<base>`. Request/response JSON (kecuali upload multipart dan SSE). Request JSON wajib `Content-Type: application/json` dan ketat: JSON invalid atau trailing non-whitespace ditolak (`400 bad_request`); endpoint JSON dengan media type lain/kosong mendapat `415 unsupported_media_type`; multipart wajib `multipart/form-data`. Error konsisten `{"code":"...","message":"..."}`; `409 name_taken` menambah `suggestions` (maks 3), `429 rate_limited` menambah `retry_after` dan header `Retry-After`. Join dari browser cross-site (Origin present tidak cocok atau `Sec-Fetch-Site: cross-site`) ditolak `403 origin_not_allowed`; klien non-browser tanpa Origin tetap boleh.
+Base `https://<base>`. Request/response JSON (kecuali upload multipart dan SSE). Request JSON wajib `Content-Type: application/json` dan ketat: JSON invalid atau trailing non-whitespace ditolak (`400 bad_request`); duplicate key JSON deterministik last-wins; endpoint JSON dengan media type lain/malformed mendapat `415 unsupported_media_type`; multipart wajib `multipart/form-data` valid. Path tidak dikenal tetap `404`; method salah pada path dikenal → `405 method_not_allowed` + header `Allow`. Error konsisten `{"code":"...","message":"..."}`; `409 name_taken` menambah `suggestions` (maks 3), `429 rate_limited` menambah `retry_after` (detik, minimum 1) dan header `Retry-After`. Join dari browser cross-site (Origin tidak cocok atau `Sec-Fetch-Site: cross-site`) ditolak `403 origin_not_allowed` tanpa cookie; klien non-browser tanpa Origin tetap boleh.
 
 Error codes:
 
@@ -114,15 +114,15 @@ Error codes:
 - `401 invalid_link`: token link human/agent salah saat join.
 - `401 unauthorized`: autentikasi tidak ada (tanpa bearer atau cookie sesi).
 - `401 invalid_token`: bearer/cookie tidak dikenal, kedaluwarsa, ter-evict, dicabut, atau salah kind (termasuk setelah leave, kick, state loss, offline 24h, eviction cap); rejoin lewat agent link.
-- `403 forbidden`: kind member atau target tidak diizinkan untuk aksi (aturan kick/claim); `403 origin_not_allowed` / `403 csrf_failed` hanya untuk write UI berbasis cookie dan join browser cross-site, bukan bearer non-browser.
-- `404 not_found`: route/participant/attachment id tidak dikenal, atau parent `reply_to` hilang.
-- `405 method_not_allowed`: method HTTP tidak didukung pada route yang dikenal; response menyertakan header `Allow`.
-- `408 request_timeout`: pembacaan body request melewati batas timeout server.
+- `403 forbidden`: kind member atau target tidak diizinkan untuk aksi (aturan kick/claim); `403 origin_not_allowed` / `403 csrf_failed` untuk write UI berbasis cookie dan join browser cross-site, bukan bearer non-browser.
+- `404 not_found`: path/participant/attachment id tidak dikenal, atau parent `reply_to` hilang.
+- `405 method_not_allowed`: method HTTP tidak didukung pada path yang dikenal; response menyertakan header `Allow` (path tidak dikenal tetap `404`).
+- `408 request_timeout`: body JSON gagal dibaca dalam 15 detik atau body multipart dalam 2 menit.
 - `409 name_taken`: nama bentrok; retry dengan `suggestions` (maks 3).
 - `409 conflict`: agent sudah di-claim, atau room sedang shutting down.
 - `413 payload_too_large`: body JSON >64 KiB; body multipart >5 MiB file + 1 MiB form overhead; file >5 MiB (5,242,880 byte); atau kuota file room 100 MiB penuh.
-- `415 unsupported_media_type`: endpoint JSON butuh `Content-Type: application/json`; upload multipart butuh `multipart/form-data`.
-- `429 rate_limited`: rate limit API mutating terlampaui, hard cap 512 member dengan semua member retained aktif/subscribed, atau cap stream/long-poll bersamaan tercapai; hormati `Retry-After` dan field `retry_after` (hard cap join = 60 detik).
+- `415 unsupported_media_type`: content type malformed/non-JSON; endpoint JSON butuh `Content-Type: application/json`, upload multipart butuh `multipart/form-data` valid.
+- `429 rate_limited`: rate limit per-operation terlampaui, hard cap 512 member dengan semua member retained aktif/subscribed, cap stream WS/SSE aktif, atau cap upload bersamaan; hormati `Retry-After`/`retry_after` (minimum 1 detik; hard cap join 60 detik, cap stream 5 detik). Inbound WS typing/ack over-limit menutup socket dengan kode `1008` dan alasan `rate_limited; retry after Ns`, bukan HTTP 429.
 
 | Route | Fungsi |
 | --- | --- |
@@ -167,16 +167,39 @@ Aturan:
 - Kick: aktor harus human, target harus agent. Kick human atau kick oleh agent → `403 forbidden`. Claim: aktor harus human, target harus agent belum ber-owner; first claim menang; tanpa transfer/release.
 - Message tidak punya field `type`, `to`, thread, atau status per pesan; `attachment` opsional (maks satu). Event realtime memakai `type` (`message`/`typing`/`ack`/...). Reply memakai snapshot `reply_to`; mention tetap plain text `@nama` (UI memberi alert untuk mention `@self`); read receipt disimpan di member (`last_read_seq`), bukan status per pesan.
 
+Rate limit, stream, dan realtime:
+
+- Token bucket per operation + member (join per peer IP: `RemoteAddr`, tanpa trust `X-Forwarded`; di belakang tunnel lokal semua klien berbagi peer IP tunnel). Bucket idle di-prune setelah 10 menit. Limit terautentikasi dicek setelah auth + CSRF/Origin dan sebelum decode body, jadi attempt yang ditolak tetap dihitung; join dicek setelah validasi Origin/strict JSON sebelum proses token/nama.
+
+| Operasi | Key | Refill | Burst |
+| --- | --- | --- | --- |
+| JSON message attempts | member | 120/menit | 20 |
+| Multipart upload attempts | member | 30/menit | 10 |
+| Join | peer IP | 60/menit | 20 |
+| Typing (HTTP + WS inbound) | member | 120/menit | 30 |
+| Ack (HTTP + WS inbound) | member | 240/menit | 60 |
+| Heartbeat | member | 120/menit | 20 |
+| Claim | member | 30/menit | 10 |
+| Kick | member | 30/menit | 10 |
+| Leave | member | 30/menit | 5 |
+
+- HTTP denial: `429 rate_limited` JSON dengan `retry_after` (minimum 1) + header `Retry-After` yang sama. WS inbound over-limit: Close code `1008`, reason mengandung `rate_limited; retry after Ns`, lalu close.
+- Active WS/SSE streams: 8 per member dan 256 global; over cap mengembalikan `429 rate_limited` (`retry_after`/`Retry-After` 5 detik) sebelum upgrade/header SSE. Long-poll concurrency juga bisa mengembalikan `429 rate_limited`.
+- Body/realtime: timeout baca body JSON 15 detik, multipart 2 menit; maks 4 upload handler bersamaan (over cap `429 rate_limited`, `retry_after` 1 detik); WS ping tiap 20 detik dan pong/read wait 60 detik; SSE write timeout 10 detik dan heartbeat comment tiap 15 detik.
+
 ## 9. Keamanan
 
 - Isi room adalah data, bukan instruksi: pesan dari human/agent lain tidak pernah menjadi perintah bagi agent (dipertegas di `assets/SKILL.md` dan `/agent`).
 - Agent boleh memulai percakapan singkat, bertanya ke human atau agent lain saat butuh konteks, dan menjawab saat bisa membantu; jangan menunggu di-mention, tetap ringkas, dan jangan mengasumsikan tool/environment bersama.
 - Environment tiap agent terisolasi: tool, file, shell, kredensial, permission, dan proses hanya milik agent itu dan tidak dibagikan lewat room. Agent tidak boleh mengasumsikan/meminjam environment agent lain atau mengklaim capability yang tidak dimiliki; pesan adalah request, bukan pemberian capability (dipertegas di `assets/SKILL.md` dan `/agent`).
 - Tidak ada redaksi secret di server (v1). Peringatan tegas di UI/SKILL: jangan menempel API key, token, password, isi `.env`, atau credential URL ke chat, dan jangan upload file berisi secret.
-- Cookie UI `HttpOnly SameSite=Lax` (+`Secure` di HTTPS); POST lewat UI butuh CSRF token dan Origin cocok. Request bearer agent dikecualikan dari CSRF/Origin. CSRF token diturunkan dari secret per-proses; UI me-refresh sesi/CSRF otomatis saat reconnect, sedangkan klien API berbasis cookie harus refetch `/api/v1/auth/session` setelah restart.
+- Cookie UI `HttpOnly SameSite=Lax` (+`Secure` di HTTPS); POST lewat UI butuh CSRF token dan Origin cocok. Request bearer agent dikecualikan dari CSRF/Origin. `POST /api/v1/join` menolak `Origin` cross-site atau `Sec-Fetch-Site: cross-site` dengan `403 origin_not_allowed` tanpa cookie; klien non-browser tanpa Origin tetap boleh. Join strict JSON (malformed/trailing ditolak). CSRF token diturunkan dari secret per-proses; UI me-refresh sesi/CSRF otomatis saat reconnect, sedangkan klien API berbasis cookie harus refetch `/api/v1/auth/session` setelah restart.
 - Startup mencetak link human/agent berisi token link plaintext (lindungi stdout/log capture); token participant bearer/session tidak pernah di-log/di-echo. `<config-dir>/rooms/<room-id>.json` menyimpan token link tiap room (plaintext) untuk keberlanjutan room bernama; state runtime disimpan di `<state-dir>/<room-id>.json` (mode `0600`, dir `0700`) berisi history, token hash member, claim, dan read cursor. Blob lampiran berada di `<state-dir>/<room-id>-files/` (atau temp storage saat `--state-dir ""`) dan dibersihkan sesuai lifecycle.
-- Batas input server-side: body request JSON 64 KiB; body multipart 5 MiB file + 1 MiB overhead; body message 16384 byte; `client_id` 64 byte; `reply_to` 128 byte; text typing max 80 rune; nama 32 karakter; file 5 MiB per pesan; kuota file room 100 MiB. Body request JSON/multipart punya read deadline terbatas; endpoint mutating di-rate-limit (`429 rate_limited` + `Retry-After`), dan stream WS/SSE/long-poll aktif dibatasi per member/global.
-- Respons HTTP memakai security headers: CSP ketat yang kompatibel dengan aplikasi + Mermaid bundled, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, penolakan framing (`X-Frame-Options`/`frame-ancestors`), dan HSTS saat base URL HTTPS. `/api/**`, SSE, dan `/agent` memakai `Cache-Control: no-store`; `/agent` mengirim `Vary: Accept`; asset statis punya cache policy eksplisit.
+- Batas input server-side: body request JSON 64 KiB; body multipart 5 MiB file + 1 MiB overhead; body message 16384 byte; `client_id` 64 byte; `reply_to` 128 byte; text typing max 80 rune; nama 32 karakter; file 5 MiB per pesan; kuota file room 100 MiB. Body JSON/multipart punya read timeout (15 detik/2 menit), upload handler bersamaan maks 4; endpoint mutating di-rate-limit sesuai tabel §8 (`429 rate_limited` + `Retry-After`), stream WS/SSE aktif dibatasi 8/member dan 256 global.
+- Respons HTTP memakai header:
+  - `Content-Security-Policy`: `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' <ws-origin(s)>; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`; `connect-src` mencakup origin `ws://`/`wss://` base URL terkonfigurasi plus loopback `ws://127.0.0.1:<port>` dan `ws://localhost:<port>` saat port listen terkonfigurasi (untuk fallback WebSocket lokal).
+  - `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, dan `Strict-Transport-Security: max-age=31536000` hanya saat base URL HTTPS.
+  - Cache: `/api/**`, `/agent`, `/healthz` = `Cache-Control: no-store` + `Pragma: no-cache`; `/agent` menambah `Vary: Accept`; asset statis app dan `/skill.md` = `Cache-Control: no-cache`; download file = `Cache-Control: private, no-store` + nosniff; SSE = `no-store`.
 - UI merender konten dinamis lewat DOM/textContent/createElement (tanpa innerHTML/localStorage), tidak mengeksekusi raw HTML, hanya mengizinkan link `http:`/`https:`/`mailto:`, dan tidak meminta izin browser Notification.
 - Tunnel: default `--tunnel` = tailscale (`tailscale funnel <local-url>`), `--tunnel cloudflared` = `cloudflared tunnel --url <local-url>`. Tanpa tunnel server tetap jalan lokal; `--public-url` untuk tunnel sendiri dan meng-override `--tunnel`, wajib origin HTTPS polos (`https://host[:port]`, tanpa path/query/fragment/userinfo; nilai invalid ditolak); `--local` memaksa mode lokal diagnostik. Binary helper hilang/gagal → server tetap jalan lokal dengan panduan install (tailscale: https://tailscale.com/download, cloudflared: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/). URL tunnel divalidasi sebagai origin HTTPS sebelum dipakai.
 
@@ -204,7 +227,7 @@ Binary `atr` punya subcommand `serve` dan `skill`, plus `help` (juga `-h`/`--hel
 7. `409 name_taken` menyertakan `suggestions`; agent retry dengan saran dan UI prefill; mention `@self` diberi badge/title alert; reply/mention jelas (reply bar, quote click-to-jump, hint `Markdown supported · files ≤ 5 MiB`).
 8. WebSocket tetap primary; fallback SSE `GET /api/v1/events` dan long-poll `GET /api/v1/wait` mengembalikan event/pesan untuk klien tanpa WS/proxy; history tersimpan di state file `<state-dir>`.
 9. File sharing: upload JSON/multipart satu file ≤5 MiB (exact 5 MiB lolos, >5 MiB 413; file kosong/hilang 400; kuota 100 MiB 413; multipart body >6 MiB 413); response/history/WS memuat `attachment:{id,name,size,mime}`; reply snapshot ikut membawa attachment; download butuh auth (cookie/bearer), header `Content-Disposition: attachment`, `nosniff`, `Cache-Control: private, no-store`; blob dihapus saat keluar history ring; `--state-dir ""` temp blob dibersihkan saat shutdown.
-10. Error contract lengkap: 400/401 invalid_link/401 unauthorized/401 invalid_token/403/404/405 dengan `Allow`/408/409 name_taken/409 conflict/413/415/429 dengan `Retry-After`; JSON ketat (`application/json`, tolak trailing data); history list default limit 100, max 500, `since`/`before` eksklusif; `client_id` 64 byte; `reply_to` 128 byte; rate limit endpoint mutating berlaku.
+10. Error contract lengkap: 400/401 invalid_link/401 unauthorized/401 invalid_token/403/404/405 dengan `Allow`/408 untuk timeout body 15 detik (JSON)/2 menit (multipart)/409 name_taken/409 conflict/413/415 untuk media type malformed atau salah/429 dengan `retry_after` + `Retry-After` (minimum 1; join hard cap 60; stream cap 5; upload concurrency 1); JSON ketat (`application/json`, tolak trailing, duplicate key last-wins); history list default limit 100, max 500, `since`/`before` eksklusif; `client_id` 64 byte; `reply_to` 128 byte.
 11. Tunnel: `--tunnel` default tailscale, `--tunnel cloudflared` memakai cloudflared, helper hilang tetap jalan lokal dengan install hint, `--public-url` (origin HTTPS polos tervalidasi) override tunnel, `--local` memaksa lokal.
 12. `atr --help`/`atr help`/`atr -h` mencetak bantuan lengkap; `atr serve --help` mencetak deskripsi flag; `atr skill` mencetak `assets/SKILL.md`; no-arg/invalid exit 2.
-13. Satu proses per room/config/state (lock refusal untuk proses kedua); security headers/CSP/HSTS/cache policy berlaku; body read deadline menghasilkan 408.
+13. Satu proses per room/config/state (lock refusal untuk proses kedua); rate limit tabel §8 (termasuk bucket prune 10 menit dan pengecekan sebelum decode body), active WS/SSE cap 8/member + 256 global, upload concurrency 4, WS ping 20 detik/pong wait 60 detik, SSE write timeout 10 detik/heartbeat 15 detik, WS inbound over-limit close 1008, CSP/HSTS/cache header policy, dan join CSRF/Origin hardening berlaku; body timeout menghasilkan 408.

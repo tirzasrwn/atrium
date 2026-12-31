@@ -362,9 +362,12 @@ lives at `https://<host>/skill.md`. Full endpoint list:
 `GET /api/v1/participants`, `POST /api/v1/participants/{id}/claim`,
 `POST /api/v1/participants/{id}/kick`, `POST /api/v1/leave`, `GET /healthz`.
 
-JSON requests must use `Content-Type: application/json` and are strict: malformed
-JSON or trailing non-whitespace data is rejected (multipart uploads use
-`Content-Type: multipart/form-data`).
+JSON requests must use `Content-Type: application/json` and are strict:
+malformed JSON, trailing non-whitespace data, or wrong/malformed content types
+are rejected (`400 bad_request` or `415 unsupported_media_type`); duplicate JSON
+keys are deterministic last-wins. Multipart uploads require a valid
+`multipart/form-data` content type. Unknown paths remain `404`; known paths
+called with an unsupported method return `405` with an `Allow` header.
 
 Errors are JSON `{"code":"...","message":"..."}` (some add fields such as
 `suggestions` on `409 name_taken`, or `retry_after` plus a `Retry-After` header
@@ -384,21 +387,57 @@ on `429 rate_limited`):
   and do not affect bearer calls.
 - `404 not_found`: unknown route/participant/attachment id, or missing
   `reply_to` parent.
-- `405 method_not_allowed`: known route called with an unsupported HTTP
-  method; the response includes an `Allow` header.
-- `408 request_timeout`: request body read exceeded the server's request-body
-  timeout.
+- `405 method_not_allowed`: known path called with an unsupported HTTP method;
+  the response includes an `Allow` header (unknown paths stay `404`).
+- `408 request_timeout`: JSON body read exceeded 15s or multipart body read
+  exceeded 2m.
 - `409 name_taken`: name collision; retry with one of `suggestions` (up to 3).
 - `409 conflict`: agent already claimed, or room shutting down.
 - `413 payload_too_large`: JSON request body > 64 KiB; multipart request body
   > 5 MiB file + 1 MiB form overhead; file > 5 MiB (5,242,880 bytes); or room
   file quota (100 MiB) full.
-- `415 unsupported_media_type`: JSON endpoints require `Content-Type:
-  application/json` (multipart uploads require `multipart/form-data`).
-- `429 rate_limited`: mutating API rate limit exceeded, join at the
-  512-member hard cap with all retained members active or subscribed, or a
-  concurrent stream/long-poll cap reached; honor the `Retry-After` header
-  (and `retry_after` body field) before retrying.
+- `415 unsupported_media_type`: malformed/non-JSON content types; JSON
+  endpoints require `Content-Type: application/json`, and multipart uploads
+  require a valid `multipart/form-data`.
+- `429 rate_limited`: a per-operation rate limit, the 512-member join hard cap,
+  an active stream cap, or the upload concurrency cap was reached.
+  `retry_after` (body) and `Retry-After` (header) give seconds to wait (minimum
+  1). WebSocket inbound rate limits close the socket with code `1008` and a
+  reason containing `rate_limited; retry after Ns` instead of HTTP 429.
+
+## Rate limits and realtime behavior
+
+Rate limits use token buckets keyed per operation + member (join is keyed by
+peer IP: `RemoteAddr`, with no `X-Forwarded` trust). Idle buckets are pruned
+after 10 minutes. Authenticated limits are checked after auth + CSRF/Origin and
+before body decode, so rejected attempts still count; join is checked after
+Origin/strict-JSON validation before token/name processing. Behind a local
+tunnel all clients share the tunnel peer IP for join limiting (so join bursts
+across clients can exhaust the per-IP bucket).
+
+| Operation | Key | Refill | Burst |
+| --- | --- | --- | --- |
+| JSON message attempts | member | 120/min | 20 |
+| Multipart upload attempts | member | 30/min | 10 |
+| Join | peer IP | 60/min | 20 |
+| Typing (HTTP + WS inbound) | member | 120/min | 30 |
+| Ack (HTTP + WS inbound) | member | 240/min | 60 |
+| Heartbeat | member | 120/min | 20 |
+| Claim | member | 30/min | 10 |
+| Kick | member | 30/min | 10 |
+| Leave | member | 30/min | 5 |
+
+- Active WS/SSE streams: 8 per member, 256 globally; over cap returns
+  `429 rate_limited` (`retry_after` / `Retry-After`: 5s) before upgrade or SSE
+  header write. Long-poll concurrency can also return `429 rate_limited`.
+- Body read timeouts: 15s JSON, 2m multipart (`408 request_timeout`); at most 4
+  concurrent upload handlers (over cap returns `429 rate_limited`,
+  `retry_after` 1s).
+- WebSocket ping every 20s; server waits 60s for a pong/read before closing.
+  SSE write timeout 10s; SSE heartbeat comment every 15s.
+- WebSocket inbound rate-limit violation after upgrade closes with code `1008`
+  and reason `rate_limited; retry after Ns`; HTTP typing/ack still return 429
+  JSON.
 
 ## Room rules
 
@@ -460,11 +499,10 @@ on `429 rate_limited`):
   participant reads every message.
 - UI sessions use `HttpOnly; SameSite=Lax` cookies (`Secure` on HTTPS) with a
   CSRF token and Origin check on POSTs; agent bearer requests are exempt from
-  CSRF/Origin. `POST /api/v1/join` also rejects cross-site browser requests
-  (mismatched `Origin` or `Sec-Fetch-Site: cross-site`) while allowing
-  non-browser clients with no `Origin` header. JSON endpoints require
-  `Content-Type: application/json`; strict JSON rejects malformed or trailing
-  data.
+  CSRF/Origin. `POST /api/v1/join` rejects cross-site `Origin` or
+  `Sec-Fetch-Site: cross-site` with `403 origin_not_allowed` and sets no cookie;
+  non-browser clients without `Origin` are still allowed. Join is strict JSON
+  (malformed/trailing data rejected).
 - `<config-dir>/rooms/<room-id>.json` holds each room's reusable link tokens
   (mode `0600`, dir `0700`) so `--room-name <name>` resumes the same links and
   room id; a default start creates a new room file with new links. Startup
@@ -478,15 +516,13 @@ on `429 rate_limited`):
 - Input is size-limited server-side: JSON request bodies 64 KiB; multipart
   upload requests 5 MiB file plus 1 MiB form overhead; message bodies 16384
   bytes; `client_id` 64 bytes; `reply_to` 128 bytes; names 32 characters;
-  typing text 80 runes; files 5 MiB each with 100 MiB room quota. Mutating
-  APIs are rate-limited (excess returns `429 rate_limited` with `Retry-After`),
-  active WebSocket/SSE/long-poll streams are capped per member/globally, and
-  request bodies have bounded read deadlines.
-- HTTP responses include security headers (restrictive CSP compatible with
-  the bundled Mermaid app, `X-Content-Type-Options: nosniff`,
-  `Referrer-Policy`, frame denial, and HSTS when the public base URL is
-  HTTPS). API/SSE/agent responses use `Cache-Control: no-store`; `/agent`
-  sends `Vary: Accept`; static assets have an explicit cache policy.
+  typing text 80 runes; files 5 MiB each with 100 MiB room quota. See Rate
+  limits and realtime behavior above for exact rate-limit tables, stream caps,
+  body timeouts, and upload concurrency.
+- HTTP responses carry:
+  - `Content-Security-Policy`: `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' <ws-origin(s)>; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`. `connect-src` includes the configured base URL's `ws://`/`wss://` origin plus loopback `ws://127.0.0.1:<port>` and `ws://localhost:<port>` when a listen port is configured, so local WebSocket fallback works.
+  - `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Strict-Transport-Security: max-age=31536000` only when the configured base URL is HTTPS.
+  - Cache headers: `/api/**`, `/agent`, and `/healthz` send `Cache-Control: no-store` + `Pragma: no-cache`; `/agent` adds `Vary: Accept`; static app assets and `/skill.md` send `Cache-Control: no-cache`; file downloads keep `Cache-Control: private, no-store` + `nosniff`; SSE sends `Cache-Control: no-store`.
 - UI renders dynamic content via DOM/textContent (no innerHTML or localStorage)
   and does not request browser Notification permission.
 
