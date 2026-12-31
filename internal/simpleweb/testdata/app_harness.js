@@ -209,7 +209,7 @@ async function createApp(options) {
     getElementById(id) {
       if (!doc.elements.has(id)) {
         const e = makeElement("div", id, doc);
-        if (["join-view", "room-view", "reply-bar", "mention-menu", "typing-indicator", "mention-badge", "read-only-note", "diagram-modal", "keep-modal", "unkeep-modal", "keep-error", "unkeep-error", "delete-modal", "delete-error"].includes(id)) {
+        if (["join-view", "room-view", "reply-bar", "mention-menu", "typing-indicator", "mention-badge", "read-only-note", "diagram-modal", "table-modal", "keep-modal", "unkeep-modal", "keep-error", "unkeep-error", "delete-modal", "delete-error"].includes(id)) {
           e.hidden = true;
         }
         if (id === "diagram-modal") {
@@ -526,6 +526,32 @@ function msg(id, seq, fromID, from, clientID, body) {
 
 const tests = [];
 function test(name, fn) { tests.push({ name, fn }); }
+
+test("Table UI: expand opens full-screen table modal, Escape and backdrop close restore focus", async (assert) => {
+  const env = await createApp({ historyMessages: [] });
+  env.emit(msg("tbl1", 1, "hum_a", "Alice", "c1", "| Status | Task |\n| --- | --- |\n| Done | very long task text here |"));
+  await flush();
+  const feed = env.doc.getElementById("feed");
+  const expand = feed.querySelectorAll(".table-expand-btn")[0];
+  assert(!!expand, "table expand button rendered");
+  const modal = env.doc.getElementById("table-modal");
+  assert.strictEqual(modal.hidden, true, "table modal starts hidden");
+  expand.focus();
+  expand.dispatchEvent("click", {});
+  assert.strictEqual(modal.hidden, false, "table modal opens");
+  const body = env.doc.getElementById("table-modal-body");
+  assert(textOf(body).includes("very long task text here"), "modal contains full table content");
+  assert.strictEqual(env.doc.activeElement, env.doc.getElementById("table-close"), "close button focused on open");
+  env.docEvent("keydown", { key: "Escape", preventDefault() {} });
+  assert.strictEqual(modal.hidden, true, "Escape closes table modal");
+  assert.strictEqual(env.doc.activeElement, expand, "focus returns to expand button");
+  expand.dispatchEvent("click", {});
+  modal.dispatchEvent("click", { target: modal });
+  assert.strictEqual(modal.hidden, true, "backdrop click closes table modal");
+  expand.dispatchEvent("click", {});
+  env.doc.getElementById("table-close").dispatchEvent("click", {});
+  assert.strictEqual(modal.hidden, true, "close button closes table modal");
+});
 
 test("Notify CSS: initial polling fallback does not notify existing history", async (assert) => {
   const oldMsg = {

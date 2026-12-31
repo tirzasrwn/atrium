@@ -77,6 +77,8 @@
     keepBusy: false,
     notifyMode: "off",
     activeNotifications: new Map(),
+    tableModalData: null,
+    tableModalTrigger: null,
     keepRequest: 0
   };
 
@@ -816,6 +818,71 @@
     restoreModalFocus();
   };
 
+  var openTableModal = function (data, trigger) {
+    var overlay = $("table-modal");
+    var body = $("table-modal-body");
+    if (!overlay || !body || !data) return;
+    state.tableModalData = data;
+    state.tableModalTrigger = trigger || null;
+    body.replaceChildren();
+    body.appendChild(buildMarkdownTable(data.header, data.aligns, data.rows));
+    setInert($("app"), true);
+    overlay.hidden = false;
+    var closeBtn = $("table-close");
+    if (closeBtn && typeof closeBtn.focus === "function") closeBtn.focus();
+    else if (typeof overlay.focus === "function") overlay.focus();
+  };
+
+  var closeTableModal = function () {
+    var overlay = $("table-modal");
+    if (!overlay || overlay.hidden) return;
+    overlay.hidden = true;
+    setInert($("app"), false);
+    var trigger = state.tableModalTrigger;
+    state.tableModalTrigger = null;
+    state.tableModalData = null;
+    if (trigger && typeof trigger.focus === "function") trigger.focus();
+  };
+
+  var tableModalControls = function () {
+    var controls = [$("table-close")];
+    var body = $("table-modal-body");
+    if (body && typeof body.querySelectorAll === "function") {
+      var links = body.querySelectorAll("a");
+      for (var i = 0; i < links.length; i++) controls.push(links[i]);
+    }
+    return controls.filter(function (node) {
+      return !!node && !node.disabled && !node.hidden;
+    });
+  };
+
+  var wireTableModal = function () {
+    var overlay = $("table-modal");
+    if (!overlay) return;
+    overlay.addEventListener("click", function (ev) {
+      if (ev.target === overlay) closeTableModal();
+    });
+    var closeBtn = $("table-close");
+    if (closeBtn) closeBtn.addEventListener("click", closeTableModal);
+    document.addEventListener("keydown", function (ev) {
+      if (overlay.hidden) return;
+      if (ev.key === "Escape") {
+        if (ev.preventDefault) ev.preventDefault();
+        closeTableModal();
+        return;
+      }
+      if (ev.key !== "Tab") return;
+      var controls = tableModalControls();
+      if (!controls.length) return;
+      var idx = controls.indexOf(document.activeElement);
+      var next;
+      if (ev.shiftKey) next = idx <= 0 ? controls.length - 1 : idx - 1;
+      else next = idx < 0 || idx === controls.length - 1 ? 0 : idx + 1;
+      if (ev.preventDefault) ev.preventDefault();
+      if (controls[next] && typeof controls[next].focus === "function") controls[next].focus();
+    });
+  };
+
   var wireDiagramModal = function () {
     var overlay = $("diagram-modal");
     if (!overlay) return;
@@ -1153,6 +1220,33 @@
     return { header: header, aligns: aligns };
   };
 
+  var buildMarkdownTable = function (header, aligns, rows) {
+    var tbl = el("table");
+    var thead = el("thead");
+    var headRow = el("tr");
+    for (var tc = 0; tc < header.length; tc++) {
+      var th = el("th");
+      if (aligns[tc]) th.style.textAlign = aligns[tc];
+      renderInline(th, header[tc]);
+      headRow.appendChild(th);
+    }
+    thead.appendChild(headRow);
+    tbl.appendChild(thead);
+    var tbody = el("tbody");
+    for (var r = 0; r < rows.length; r++) {
+      var trow = el("tr");
+      for (var tdIdx = 0; tdIdx < header.length; tdIdx++) {
+        var td = el("td");
+        if (aligns[tdIdx]) td.style.textAlign = aligns[tdIdx];
+        renderInline(td, rows[r][tdIdx] || "");
+        trow.appendChild(td);
+      }
+      tbody.appendChild(trow);
+    }
+    tbl.appendChild(tbody);
+    return tbl;
+  };
+
   var isMarkdownBlockStart = function (line) {
     return MD_FENCE_OPEN.test(line) || MD_HEADING.test(line) || MD_HR.test(line) ||
       MD_UL.test(line) || MD_OL.test(line) || MD_QUOTE.test(line);
@@ -1184,24 +1278,7 @@
       }
       var table = tableStart(lines, i);
       if (table) {
-        var tableShell = el("div", "table-shell");
-        tableShell.appendChild(el("p", "table-scroll-hint", "Swipe sideways to see the full table."));
-        var tableWrap = el("div", "table-wrap");
-        tableWrap.setAttribute("tabindex", "0");
-        tableWrap.setAttribute("role", "region");
-        tableWrap.setAttribute("aria-label", "Scrollable table");
-        var tbl = el("table");
-        var thead = el("thead");
-        var headRow = el("tr");
-        for (var tc = 0; tc < table.header.length; tc++) {
-          var th = el("th");
-          if (table.aligns[tc]) th.style.textAlign = table.aligns[tc];
-          renderInline(th, table.header[tc]);
-          headRow.appendChild(th);
-        }
-        thead.appendChild(headRow);
-        tbl.appendChild(thead);
-        var tbody = el("tbody");
+        var tableRows = [];
         var rowIdx = i + 2;
         while (rowIdx < lines.length && lines[rowIdx].trim() && lines[rowIdx].indexOf("|") >= 0) {
           var cells = splitTableRow(lines[rowIdx]);
@@ -1210,18 +1287,29 @@
           } else if (cells.length > table.header.length) {
             cells = cells.slice(0, table.header.length);
           }
-          var trow = el("tr");
-          for (var tdIdx = 0; tdIdx < table.header.length; tdIdx++) {
-            var td = el("td");
-            if (table.aligns[tdIdx]) td.style.textAlign = table.aligns[tdIdx];
-            renderInline(td, cells[tdIdx]);
-            trow.appendChild(td);
-          }
-          tbody.appendChild(trow);
+          tableRows.push(cells);
           rowIdx++;
         }
-        tbl.appendChild(tbody);
-        tableWrap.appendChild(tbl);
+        var tableShell = el("div", "table-shell");
+        var expandBtn = el("button", "table-expand-btn", "Expand");
+        expandBtn.type = "button";
+        expandBtn.setAttribute("aria-label", "Open table full screen");
+        expandBtn.setAttribute("title", "Open table full screen");
+        var tableData = {
+          header: table.header.slice(),
+          aligns: table.aligns.slice(),
+          rows: tableRows.map(function (r) { return r.slice(); })
+        };
+        expandBtn.addEventListener("click", function () {
+          openTableModal(tableData, expandBtn);
+        });
+        tableShell.appendChild(expandBtn);
+        tableShell.appendChild(el("p", "table-scroll-hint", "Swipe sideways to see the full table."));
+        var tableWrap = el("div", "table-wrap");
+        tableWrap.setAttribute("tabindex", "0");
+        tableWrap.setAttribute("role", "region");
+        tableWrap.setAttribute("aria-label", "Scrollable table");
+        tableWrap.appendChild(buildMarkdownTable(table.header, table.aligns, tableRows));
         tableShell.appendChild(tableWrap);
         container.appendChild(tableShell);
         i = rowIdx;
@@ -2738,6 +2826,13 @@
       modal.hidden = true;
       setInert($("app"), false);
     }
+    var tableModal = $("table-modal");
+    if (tableModal && !tableModal.hidden) {
+      tableModal.hidden = true;
+      setInert($("app"), false);
+    }
+    state.tableModalData = null;
+    state.tableModalTrigger = null;
     var keepModal = $("keep-modal");
     if (keepModal) keepModal.hidden = true;
     var unkeepModal = $("unkeep-modal");
@@ -3649,6 +3744,7 @@
   wireDeleteModal();
   wireEditShortcuts();
   wireDiagramModal();
+  wireTableModal();
   wireMentions();
   sessionProbe().then(function (ok) {
     if (ok) startRoom();
