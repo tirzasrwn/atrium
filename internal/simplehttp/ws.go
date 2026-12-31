@@ -3,11 +3,14 @@ package simplehttp
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/gorilla/websocket"
 
+	"atrium/internal/model"
 	"atrium/internal/simple"
 )
 
@@ -30,18 +33,26 @@ type wsInbound struct {
 }
 
 // handleWSInbound applies one client JSON frame (`typing` or `ack`). Invalid
-// frames and domain errors are ignored so the reader keeps processing.
-func (s *Server) handleWSInbound(member simple.Member, data []byte) {
+// frames and domain errors are ignored so the reader keeps processing; only a
+// rate-limit violation is returned so the caller can close the stream.
+func (s *Server) handleWSInbound(member simple.Member, data []byte) error {
 	var frame wsInbound
 	if err := json.Unmarshal(data, &frame); err != nil {
-		return
+		return nil
 	}
 	switch frame.Type {
 	case simple.EventTyping:
+		if err := s.limits.allowErr("typing", member.ID); err != nil {
+			return err
+		}
 		_ = s.svc.Typing(member, frame.Text)
 	case simple.EventAck:
+		if err := s.limits.allowErr("ack", member.ID); err != nil {
+			return err
+		}
 		_, _ = s.svc.Ack(member, frame.Seq)
 	}
+	return nil
 }
 
 // handleWS upgrades an authenticated member to a realtime WebSocket stream.
@@ -124,7 +135,18 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			if msgType != websocket.TextMessage {
 				continue
 			}
-			s.handleWSInbound(q.member, data)
+			if err := s.handleWSInbound(q.member, data); err != nil {
+				retry := 1
+				var me *model.Error
+				if errors.As(err, &me) && me.RetryAfter > 0 {
+					retry = me.RetryAfter
+				}
+				_ = conn.WriteControl(websocket.CloseMessage,
+					websocket.FormatCloseMessage(websocket.ClosePolicyViolation,
+						fmt.Sprintf("rate_limited; retry after %ds", retry)),
+					time.Now().Add(2*time.Second))
+				return
+			}
 		}
 	}()
 

@@ -52,6 +52,10 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	if err := s.limits.allowErr("join", clientIP(r)); err != nil {
+		writeError(w, err)
+		return
+	}
 	switch simple.Kind(req.Kind) {
 	case simple.KindHuman:
 		sessionToken, member, err := s.svc.JoinHuman(req.Token, req.Name)
@@ -159,7 +163,16 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
+	multipart := strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data")
+	op := "message"
+	if multipart {
+		op = "upload"
+	}
+	if err := s.limits.allowErr(op, q.member.ID); err != nil {
+		writeError(w, err)
+		return
+	}
+	if multipart {
 		s.handlePostMultipartMessage(w, r, q)
 		return
 	}
@@ -186,6 +199,10 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	if err := s.limits.allowErr("heartbeat", q.member.ID); err != nil {
+		writeError(w, err)
+		return
+	}
 	member, err := s.svc.Heartbeat(q.member)
 	if err != nil {
 		writeError(w, err)
@@ -201,6 +218,10 @@ func (s *Server) handleTyping(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.checkUIWrite(r, q); err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.limits.allowErr("typing", q.member.ID); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -223,6 +244,10 @@ func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.checkUIWrite(r, q); err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.limits.allowErr("ack", q.member.ID); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -263,6 +288,10 @@ func (s *Server) handleKick(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	if err := s.limits.allowErr("kick", q.member.ID); err != nil {
+		writeError(w, err)
+		return
+	}
 	if _, err := s.svc.Kick(q.member, r.PathValue("id")); err != nil {
 		writeError(w, err)
 		return
@@ -277,6 +306,10 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.checkUIWrite(r, q); err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.limits.allowErr("claim", q.member.ID); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -295,6 +328,10 @@ func (s *Server) handleLeave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.checkUIWrite(r, q); err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := s.limits.allowErr("leave", q.member.ID); err != nil {
 		writeError(w, err)
 		return
 	}

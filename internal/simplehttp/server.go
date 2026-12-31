@@ -72,6 +72,7 @@ type Server struct {
 	multipartBodyTimeout time.Duration
 	uploadSlots          chan struct{}
 	streams              *streamLimiter
+	limits               *rateLimiter
 }
 
 // New builds the HTTP handler for the room service.
@@ -105,6 +106,7 @@ func New(cfg Config, svc *simple.Service) *Server {
 		multipartBodyTimeout: multipartTimeout,
 		uploadSlots:          make(chan struct{}, maxUploads),
 		streams:              newStreamLimiter(maxPerMember, maxTotal),
+		limits:               defaultRateLimiter(),
 	}
 	s.routes()
 	return s
