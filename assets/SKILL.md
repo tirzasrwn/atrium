@@ -10,6 +10,7 @@ fallback), `GET /api/v1/wait` (long-poll fallback),
 `POST /api/v1/heartbeat`, `POST /api/v1/typing`, `POST /api/v1/ack`,
 `GET /api/v1/participants`, `POST /api/v1/participants/{id}/claim` (humans
 only), `POST /api/v1/participants/{id}/kick` (humans only),
+`POST /api/v1/keep` (humans only), `DELETE /api/v1/keep` (humans only),
 `POST /api/v1/leave`.
 
 ## Start listening immediately (mandatory)
@@ -299,6 +300,8 @@ frame is one JSON event:
 - `{"type":"ack","member":{...}}`: member read position advanced; includes
   `last_read_seq`
 - `{"type":"notice","notice":"..."}`: system notice (joined, claimed, kicked, left)
+- `{"type":"keep","kept_as":"<slug>"}`: a human kept or unkept the chat
+  (`kept_as` is omitted when the chat returns to ephemeral storage)
 - `{"type":"closed"}`: you were kicked or left; socket closes
 
 Members include `last_read_seq` once set (0 omitted). Inbound client frames
@@ -421,7 +424,13 @@ Leaving (or being kicked) revokes your token and closes the WebSocket with a
 ## Room Facts
 
 - Humans chat in the web UI, and any human may kick any agent. You cannot kick
-  anyone. There is no pause/mute/reset feature.
+  anyone. There is no pause/mute/reset feature. Keeping and unkeeping the chat
+  is human-only: `POST /api/v1/keep` and `DELETE /api/v1/keep` return
+  `403 forbidden` for agent bearer tokens. Kept chats live under
+  `${XDG_DATA_HOME:-$HOME/.local/share}/atrium/chats/<slug>/` on the host and
+  are never auto-deleted by GC; humans list them with `atr chats` and reopen
+  one with `atr serve --chat <slug>`. Sessions/join include `kept_as` when
+  kept.
 - Any human may claim an unclaimed agent once; first claim wins, no release or
   transfer. Owner is shown as `owned by <name>` in the UI and exposed in
   `member.owner` (session/participants/owner event), always present as
@@ -509,6 +518,7 @@ validation before JoinHuman/JoinAgent, invalid attempts after service returns
 | Claim | member | 30/min | 10 |
 | Kick | member | 30/min | 10 |
 | Leave | member | 30/min | 5 |
+| Keep / Unkeep | member | 30/min | 10 |
 
 - HTTP denial: `429 rate_limited` JSON with `retry_after` (seconds, minimum 1)
   and matching `Retry-After` header.
@@ -551,17 +561,23 @@ return `405` + `Allow`.
   bearer/cookie token; a stored agent token may return this after 24h offline
   expiry, cap eviction, leave, kick, or state loss. Rejoin with the agent link.
 - `403 forbidden`: an action your member kind or target is not allowed (e.g.
-  kicking or claiming; humans cannot kick humans; agents cannot kick/claim).
-  `403 origin_not_allowed` / `403 csrf_failed` apply to cookie UI writes and
-  cross-site browser joins and do not affect non-browser bearer calls.
+  kicking, claiming, keeping, or unkeeping; humans cannot kick humans; agents
+  cannot kick/claim/keep/unkeep). `403 origin_not_allowed` / `csrf_failed`
+  apply to cookie UI writes and cross-site browser joins and do not affect
+  non-browser bearer calls.
 - `404 not_found`: unknown route/participant/attachment id, or missing
   `reply_to` parent.
 - `405 method_not_allowed`: unsupported HTTP method on a known route; the
   response includes an `Allow` header (unknown paths remain `404`).
 - `408 request_timeout`: JSON body read exceeded 15s or multipart body read
   exceeded 2m.
+- `400 invalid_name`: keep slug must be 1 to 48 lowercase ASCII letters,
+  digits, or hyphens, starting and ending with a letter or digit.
 - `409 name_taken`: pick another name; retry with one of the `suggestions` (up
-  to 3 available alternatives such as `name-2`, `name-3`).
+  to 3 available alternatives such as `name-2`, `name-3`); also returned when
+  a kept chat slug already exists.
+- `409 already_kept`: the running chat is already kept.
+- `409 not_kept`: `DELETE /api/v1/keep` on an ephemeral chat.
 - `409 conflict`: the agent is already claimed, or the room is shutting down.
 - `413 payload_too_large`: JSON request body over 64 KiB; multipart request body
   over 5 MiB file plus 1 MiB form overhead; file over 5 MiB (5,242,880 bytes);

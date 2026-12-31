@@ -81,7 +81,16 @@ Persistence and links:
   <config-dir>/rooms/<room-id>.json (mode 0600, dir 0700) and runtime state in
   <state-dir>/<room-id>.json (default /tmp/atrium/<room-id>.json). A legacy
   <config-dir>/room.json is read and migrated when its room name is requested.
-  Startup prints the Human and Agent links containing plaintext link tokens, so
+  A human can Keep the running chat from the room header or POST /api/v1/keep;
+  this moves state, room link, and attachment blobs into
+  <chats-root>/<slug>/ (room.json, state.json, <room-id>-files/; dir 0700,
+  files 0600; root ${XDG_DATA_HOME:-$HOME/.local/share}/atrium/chats) and
+  persists every later change there. Unkeep requires a human session plus CSRF
+  and Origin and returns the chat to ephemeral storage after confirmation.
+  Kept chats are never auto-deleted by GC; list them with "atr chats" and
+  reopen one with "atr serve --chat <slug>" (mutually exclusive with
+  --room-name). Startup prints the Human and Agent links containing plaintext
+  link tokens, so
   protect server stdout. Participant bearer/session tokens are never logged.
   Runtime state JSON includes persisted csrf_secret (64 hex chars/32 random
   bytes) so cookie sessions and CSRF tokens survive named-room restart.
