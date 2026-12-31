@@ -2172,10 +2172,68 @@
     }
   };
 
+  var notifyActive = function () {
+    if (document.visibilityState === "hidden") return true;
+    return typeof document.hasFocus === "function" && !document.hasFocus();
+  };
+
+  var snippetForNotify = function (m) {
+    var raw = String((m && m.body) || "").replace(/\s+/g, " ").trim();
+    if (raw) {
+      var chars = Array.from(raw);
+      return chars.length > 140 ? chars.slice(0, 140).join("") : raw;
+    }
+    if (m && m.attachment && m.attachment.name) return "Attached file: " + m.attachment.name;
+    return "";
+  };
+
+  var closeActiveNotifications = function () {
+    state.activeNotifications.forEach(function (notification) {
+      try {
+        if (notification && typeof notification.close === "function") notification.close();
+      } catch (err) {
+        void err;
+      }
+    });
+    state.activeNotifications.clear();
+  };
+
+  var maybeNotify = function (m) {
+    if (!state.member || !m || m.deleted_at) return;
+    if (m.from_id === meID()) return;
+    if (notifyPermission() !== "granted" || !notifyActive()) return;
+    var mode = state.notifyMode || "off";
+    if (mode === "off") return;
+    if (mode === "mentions" && !mentionsMe(m)) return;
+    var room = state.room || {};
+    var title = (m.from || "Someone") + " in " + (room.name || room.id || "Atrium room");
+    var notification;
+    try {
+      notification = new window.Notification(title, { body: snippetForNotify(m), tag: m.id || "" });
+    } catch (err) {
+      void err;
+      return;
+    }
+    if (m.id) state.activeNotifications.set(m.id, notification);
+    notification.addEventListener("click", function () {
+      try {
+        if (typeof window.focus === "function") window.focus();
+      } catch (err) {
+        void err;
+      }
+      if (m.id) jumpToMessage(m.id);
+      try {
+        if (notification && typeof notification.close === "function") notification.close();
+      } catch (err) {
+        void err;
+      }
+      if (m.id) state.activeNotifications.delete(m.id);
+    });
+  };
+
   var wireNotify = function () {
     var btn = $("notify-btn");
-    if (!btn) return;
-    btn.addEventListener("click", function () {
+    if (btn) btn.addEventListener("click", function () {
       if (!notifySupported()) return;
       var permission = notifyPermission();
       if (permission === "denied") {
@@ -2201,6 +2259,14 @@
       writeNotifyMode(state.notifyMode);
       renderNotify();
     });
+    document.addEventListener("visibilitychange", function () {
+      if (!notifyActive()) closeActiveNotifications();
+    });
+    if (typeof window.addEventListener === "function") {
+      window.addEventListener("focus", function () {
+        if (!notifyActive()) closeActiveNotifications();
+      });
+    }
   };
 
   var KEEP_NAME_RE = /^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?$/;
@@ -2589,6 +2655,7 @@
 
   var teardownSession = function () {
     stopEvents();
+    closeActiveNotifications();
     stopPresenceTimers();
     clearTyping();
     if (state.typingIdleTimer) {
@@ -2778,6 +2845,7 @@
             var wasHidden = document.visibilityState === "hidden";
             var atBottom = nearBottom($("feed"));
             changed = true;
+            maybeNotify(m);
             if (mentionsMe(m) && (wasHidden || !atBottom)) {
               bumpMentionAlert(m.id);
             }
@@ -2869,6 +2937,7 @@
         var wasHidden = document.visibilityState === "hidden";
         var atBottom = nearBottom($("feed"));
         renderFeed();
+        maybeNotify(message);
         if (mentionsMe(message) && (wasHidden || !atBottom)) {
           bumpMentionAlert(message.id);
         }

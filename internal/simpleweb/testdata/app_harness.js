@@ -383,11 +383,15 @@ async function createApp(options) {
   };
   if (opts.notifications !== false) {
     const NotificationCtor = function (title, options) {
+      if (opts.notificationThrows) throw new Error("notification blocked");
       this.title = title;
       this.options = options || {};
       this.tag = (options && options.tag) || "";
       this.closed = false;
-      this.onclick = null;
+      this.listeners = {};
+      this.addEventListener = (type, fn) => {
+        (this.listeners[type] || (this.listeners[type] = [])).push(fn);
+      };
       this.close = () => { this.closed = true; };
       env.notifications.push(this);
     };
@@ -403,7 +407,7 @@ async function createApp(options) {
   }
   env.setVisibility = (state) => {
     doc.visibilityState = state;
-    opts.hasFocus = state === "visible" ? (opts.hasFocus !== undefined ? opts.hasFocus : true) : false;
+    opts.hasFocus = state === "visible";
     (docListeners.visibilitychange || []).slice().forEach((fn) => fn({}));
   };
   env.winEvent = (type, ev) => {
@@ -411,7 +415,7 @@ async function createApp(options) {
   };
   env.clickNotification = (index) => {
     const n = env.notifications[index || 0];
-    if (n && typeof n.onclick === "function") n.onclick({});
+    if (n && n.listeners && n.listeners.click) n.listeners.click.slice().forEach((fn) => fn({}));
   };
   env.setMobile = function (value) {
     opts.mobile = !!value;
@@ -514,6 +518,162 @@ function msg(id, seq, fromID, from, clientID, body) {
 
 const tests = [];
 function test(name, fn) { tests.push({ name, fn }); }
+
+test("Notify trigger: hidden tab mode all notifies for other senders", async (assert) => {
+  const env = await createApp({
+    historyMessages: [],
+    cookie: "atrium_notify_mode=all",
+    notificationPermission: "granted"
+  });
+  env.setVisibility("hidden");
+  env.emit(msg("n1", 1, "hum_a", "Alice", "c1", "  hello\n\nworld  "));
+  await flush();
+  assert.strictEqual(env.notifications.length, 1, "one notification created");
+  const n = env.notifications[0];
+  assert.strictEqual(n.title, "Alice in Room One", "notification title includes sender and room");
+  assert.strictEqual(n.options.body, "hello world", "body whitespace collapsed");
+  assert.strictEqual(n.options.tag, "n1", "tag is message id");
+});
+
+test("Notify trigger: active tab, own message, off mode, and history merge do not notify", async (assert) => {
+  const visible = await createApp({ historyMessages: [], cookie: "atrium_notify_mode=all", notificationPermission: "granted" });
+  visible.emit(msg("v1", 1, "hum_a", "Alice", "c1", "visible"));
+  await flush();
+  assert.strictEqual(visible.notifications.length, 0, "active tab stays quiet");
+  visible.setVisibility("hidden");
+  visible.emit(msg("v2", 2, "hum_me", "Me", "c2", "own"));
+  await flush();
+  assert.strictEqual(visible.notifications.length, 0, "own message stays quiet");
+  const off = await createApp({ historyMessages: [], notificationPermission: "granted" });
+  off.setVisibility("hidden");
+  off.emit(msg("o1", 1, "hum_a", "Alice", "c1", "off"));
+  await flush();
+  assert.strictEqual(off.notifications.length, 0, "off mode does not notify");
+  let historyCalls = 0;
+  const hist = await createApp({
+    cookie: "atrium_notify_mode=all",
+    notificationPermission: "granted",
+    historyHandler: () => {
+      historyCalls++;
+      if (historyCalls === 1) return Promise.resolve(fakeResponse({ messages: [] }));
+      return Promise.resolve(fakeResponse({ messages: [{
+        id: "h1", seq: 1, from_id: "hum_a", from: "Alice", from_kind: "human",
+        body: "old history", created_at: "2026-12-18T00:00:00Z"
+      }] }));
+    }
+  });
+  hist.setVisibility("hidden");
+  hist.open();
+  await flush(40);
+  assert.strictEqual(hist.notifications.length, 0, "history merge does not notify");
+});
+
+test("Notify trigger: mentions mode filters and attachment-only body has file text", async (assert) => {
+  const env = await createApp({
+    historyMessages: [],
+    cookie: "atrium_notify_mode=mentions",
+    notificationPermission: "granted"
+  });
+  env.setVisibility("hidden");
+  env.emit(msg("m1", 1, "hum_a", "Alice", "c1", "no mention here"));
+  await flush();
+  assert.strictEqual(env.notifications.length, 0, "unrelated message ignored in mentions mode");
+  env.emit(msg("m2", 2, "hum_a", "Alice", "c2", "hi @Me please check"));
+  await flush();
+  assert.strictEqual(env.notifications.length, 1, "mention notifies");
+  env.emit(msg("m3", 3, "hum_a", "Alice", "c3", ""));
+  await flush();
+  assert.strictEqual(env.notifications.length, 1, "empty body without mention stays quiet in mentions mode");
+});
+
+test("Notify trigger: snippet truncates, attachment text, deleted skipped, throw ignored", async (assert) => {
+  const env = await createApp({
+    historyMessages: [],
+    cookie: "atrium_notify_mode=all",
+    notificationPermission: "granted"
+  });
+  env.setVisibility("hidden");
+  const longBody = "a".repeat(200);
+  env.emit(msg("l1", 1, "hum_a", "Alice", "c1", longBody));
+  await flush();
+  assert.strictEqual(env.notifications[0].options.body.length, 140, "body truncated to 140 chars");
+  env.emit({
+    type: "message",
+    message: {
+      id: "f1", seq: 2, from_id: "hum_a", from: "Alice", from_kind: "human",
+      body: "", attachment: { id: "f_1", name: "report.pdf", size: 10, mime: "application/pdf" },
+      created_at: "2026-12-18T00:00:00Z"
+    }
+  });
+  await flush();
+  assert.strictEqual(env.notifications[1].options.body, "Attached file: report.pdf", "attachment fallback body");
+  env.emit({
+    type: "message",
+    message: {
+      id: "d1", seq: 3, from_id: "hum_a", from: "Alice", from_kind: "human",
+      body: "", deleted_at: "2026-12-18T00:00:02Z", created_at: "2026-12-18T00:00:00Z"
+    }
+  });
+  await flush();
+  assert.strictEqual(env.notifications.length, 2, "deleted message does not notify");
+  const throwing = await createApp({
+    historyMessages: [],
+    cookie: "atrium_notify_mode=all",
+    notificationPermission: "granted",
+    notificationThrows: true
+  });
+  throwing.setVisibility("hidden");
+  throwing.emit(msg("t1", 1, "hum_a", "Alice", "c1", "boom"));
+  await flush();
+  assert.strictEqual(throwing.notifications.length, 0, "constructor throw ignored");
+});
+
+test("Notify trigger: click focuses and jumps; visibility/focus closes active notifications", async (assert) => {
+  const env = await createApp({
+    historyMessages: [],
+    cookie: "atrium_notify_mode=all",
+    notificationPermission: "granted"
+  });
+  env.setVisibility("hidden");
+  env.emit(msg("j1", 1, "hum_a", "Alice", "c1", "jump target"));
+  await flush();
+  assert.strictEqual(env.notifications.length, 1, "notification exists");
+  env.clickNotification(0);
+  assert.strictEqual(env.focusCalls, 1, "click focuses window");
+  assert.strictEqual(env.notifications[0].closed, true, "click closes notification");
+  const node = env.doc.getElementById("feed").children.find((c) => c.getAttribute && c.getAttribute("data-mid") === "j1");
+  assert(!!node && node.classList.contains("msg-flash"), "click jumps/flashes message");
+  env.emit(msg("j2", 2, "hum_a", "Alice", "c2", "second"));
+  await flush();
+  assert.strictEqual(env.notifications.length, 2, "second notification created");
+  env.setVisibility("visible");
+  assert.strictEqual(env.notifications[1].closed, true, "returning to tab closes active notification");
+});
+
+test("Notify trigger: long-poll delivery notifies and history does not duplicate", async (assert) => {
+  let waited = false;
+  const env = await createApp({
+    autoOpen: false,
+    historyMessages: [],
+    cookie: "atrium_notify_mode=all",
+    notificationPermission: "granted",
+    waitHandler: (e, path) => {
+      if (!waited) {
+        waited = true;
+        return Promise.resolve(fakeResponse({ messages: [{
+          id: "p1", seq: 1, client_id: "c1", from_id: "hum_a", from: "Alice",
+          from_kind: "human", body: "polled notify", created_at: "2026-12-18T00:00:00Z"
+        }] }));
+      }
+      return new Promise(() => {});
+    }
+  });
+  env.setVisibility("hidden");
+  env.ws.onclose({});
+  await flush(60);
+  assert.strictEqual(env.notifications.length, 1, "long-poll message notifies once");
+  assert.strictEqual(env.notifications[0].title, "Alice in Room One", "long-poll notification title");
+});
 
 test("Notify UI: bell button hidden when unsupported and defaults to Off", async (assert) => {
   const noNotif = await createApp({ historyMessages: [], notifications: false });
