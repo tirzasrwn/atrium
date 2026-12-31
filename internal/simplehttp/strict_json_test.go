@@ -221,3 +221,19 @@ func TestJSONTrailingWhitespaceAllowed(t *testing.T) {
 		t.Fatalf("trailing whitespace status = %d, want 200: %s", r.status, r.body)
 	}
 }
+
+func TestMalformedMultipartContentTypeRejectedAsUnsupported(t *testing.T) {
+	f := newRoom(t)
+	a := newHTTP(t, f, nil)
+	agentTok, _ := a.mustJoinAgent("Bot", f.agentLink)
+	r := a.do(http.MethodPost, "/api/v1/messages", map[string]string{
+		"Authorization": "Bearer " + agentTok,
+		"Content-Type":  "multipart/form-dataevil; boundary=x",
+	}, []byte(`{"body":"hello","client_id":"ct-3"}`))
+	if r.status != http.StatusUnsupportedMediaType {
+		t.Fatalf("malformed multipart content-type status = %d, want 415: %s", r.status, r.body)
+	}
+	if code, _ := r.errCode(t); code != "unsupported_media_type" {
+		t.Fatalf("malformed multipart content-type code = %q", code)
+	}
+}

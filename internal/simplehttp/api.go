@@ -3,7 +3,6 @@ package simplehttp
 import (
 	"net/http"
 	"strconv"
-	"strings"
 
 	"atrium/internal/model"
 	"atrium/internal/simple"
@@ -163,7 +162,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	multipart := strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data")
+	multipart := isMultipartContentType(r)
 	op := "message"
 	if multipart {
 		op = "upload"

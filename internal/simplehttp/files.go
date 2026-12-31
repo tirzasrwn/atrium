@@ -15,6 +15,11 @@ import (
 // maxMultipartRequestBytes allows the 5 MiB file plus bounded form overhead.
 const maxMultipartRequestBytes = simple.MaxFileBytes + (1 << 20)
 
+func isMultipartContentType(r *http.Request) bool {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	return err == nil && strings.EqualFold(mediaType, "multipart/form-data")
+}
+
 func (s *Server) handlePostMultipartMessage(w http.ResponseWriter, r *http.Request, q requestor) {
 	select {
 	case s.uploadSlots <- struct{}{}:
