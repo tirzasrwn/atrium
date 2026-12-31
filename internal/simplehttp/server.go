@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"atrium/internal/keep"
 	"atrium/internal/model"
 	"atrium/internal/security"
 	"atrium/internal/simple"
@@ -81,6 +82,9 @@ type Config struct {
 	// CSRFSecret is the stable HMAC key used to derive CSRF tokens from session
 	// tokens. Empty falls back to a random per-process secret for tests.
 	CSRFSecret []byte
+	// Keep, when set, enables the human-only Keep/Unkeep endpoints and the
+	// kept_as field in room session responses.
+	Keep *keep.Manager
 }
 
 // Server exposes the simple room HTTP handler.
@@ -218,6 +222,8 @@ func (s *Server) routes() {
 	s.route("POST /api/v1/participants/{id}/kick", s.handleKick)
 	s.route("POST /api/v1/participants/{id}/claim", s.handleClaim)
 	s.route("POST /api/v1/leave", s.handleLeave)
+	s.route("POST /api/v1/keep", s.handleKeep)
+	s.route("DELETE /api/v1/keep", s.handleUnkeep)
 
 	// Everything else is a JSON 404 (or JSON 405 for a known path), including legacy routes.
 	s.mux.HandleFunc("/", s.handleNotFound)
