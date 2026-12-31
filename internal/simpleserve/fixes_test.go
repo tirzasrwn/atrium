@@ -393,11 +393,28 @@ func TestGCRemovesOnlyOldUnlockedRandomRoomArtifacts(t *testing.T) {
 	namedState, namedBlobs := makeArtifacts(oldNamed, now.Add(-30*24*time.Hour))
 	activeRand := makeRoom("room_activerand", "atrium-room-beef", now.Add(-30*24*time.Hour))
 	activeState, activeBlobs := makeArtifacts(activeRand, now.Add(-30*24*time.Hour))
-	release, acquired, err := simple.TryLockStatePath(activeState)
+	release, acquired, err := simple.TryLockFile(roomLockPath(cfgDir, activeRand))
 	if err != nil || !acquired {
 		t.Fatalf("lock active room: acquired=%v err=%v", acquired, err)
 	}
 	defer release()
+
+	// GC must leave existing lock files/inodes in place (no unlink/recreate).
+	oldLockPath := roomLockPath(cfgDir, oldRand)
+	oldStateLockPath := oldState + ".lock"
+	for _, p := range []string{oldLockPath, oldStateLockPath} {
+		if err := os.WriteFile(p, []byte("marker-lock\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldLockInfo, err := os.Lstat(oldLockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldStateLockInfo, err := os.Lstat(oldStateLockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	orphanDir := filepath.Join(stateDir, "room_orphan-files")
 	if err := os.MkdirAll(orphanDir, 0o700); err != nil {
@@ -428,5 +445,185 @@ func TestGCRemovesOnlyOldUnlockedRandomRoomArtifacts(t *testing.T) {
 	}
 	if _, err := os.Stat(orphanDir); !os.IsNotExist(err) {
 		t.Fatalf("old orphan blob dir not removed: %v", err)
+	}
+	afterLockInfo, err := os.Lstat(oldLockPath)
+	if err != nil {
+		t.Fatalf("GC unlinked lock file: %v", err)
+	}
+	if !os.SameFile(oldLockInfo, afterLockInfo) {
+		t.Fatal("GC recreated the lock file inode")
+	}
+	lockData, err := os.ReadFile(oldLockPath)
+	if err != nil || string(lockData) != "marker-lock\n" {
+		t.Fatalf("GC modified config lock file: data=%q err=%v", lockData, err)
+	}
+	afterStateLockInfo, err := os.Lstat(oldStateLockPath)
+	if err != nil {
+		t.Fatalf("GC unlinked state lock file: %v", err)
+	}
+	if !os.SameFile(oldStateLockInfo, afterStateLockInfo) {
+		t.Fatal("GC recreated the state lock file inode")
+	}
+	stateLockData, err := os.ReadFile(oldStateLockPath)
+	if err != nil || string(stateLockData) != "marker-lock\n" {
+		t.Fatalf("GC modified state lock file: data=%q err=%v", stateLockData, err)
+	}
+	rel, ok, err := simple.TryLockFile(oldLockPath)
+	if err != nil || !ok {
+		t.Fatalf("lock file not reusable after GC: ok=%v err=%v", ok, err)
+	}
+	rel()
+	relState, ok, err := simple.TryLockFile(oldStateLockPath)
+	if err != nil || !ok {
+		t.Fatalf("state lock file not reusable after GC: ok=%v err=%v", ok, err)
+	}
+	relState()
+}
+
+func TestGCStartsOnlyAfterCurrentRoomLockHeld(t *testing.T) {
+	cfgDir := t.TempDir()
+	stateDir := t.TempDir()
+	addr := freeTCPAddr(t)
+	var out, errOut lockedBuffer
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	hookEntered := make(chan string, 1)
+	hookRelease := make(chan struct{})
+	origHook := gcStartHook
+	gcStartHook = func(roomID string) {
+		hookEntered <- roomID
+		<-hookRelease
+	}
+	defer func() { gcStartHook = origHook }()
+
+	done := make(chan int, 1)
+	go func() {
+		done <- run(ctx, []string{
+			"--addr", addr, "--config-dir", cfgDir, "--state-dir", stateDir, "--room-name", "gc-order-room",
+		}, &out, &errOut)
+	}()
+	var roomID string
+	select {
+	case roomID = <-hookEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("GC hook not called; out=%s err=%s", out.String(), errOut.String())
+	}
+	lockPath := roomLockPath(cfgDir, roomID)
+	release, acquired, err := simple.TryLockFile(lockPath)
+	if err != nil {
+		close(hookRelease)
+		t.Fatalf("probe current lock: %v", err)
+	}
+	if acquired {
+		release()
+		close(hookRelease)
+		t.Fatal("GC ran before the current room acquired its lock")
+	}
+	close(hookRelease)
+	waitForText(t, &out, "Atrium is running", 3*time.Second)
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("run exit = %d; stderr=%s", code, errOut.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("run did not stop")
+	}
+}
+
+func TestRunStateDirEmptyRejectsSecondInstanceAndReportsMessage(t *testing.T) {
+	cfgDir := t.TempDir()
+	addr1 := freeTCPAddr(t)
+	var out1, err1 lockedBuffer
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan int, 1)
+	go func() {
+		done1 <- run(ctx1, []string{
+			"--addr", addr1, "--config-dir", cfgDir, "--state-dir", "", "--room-name", "same-empty-room",
+		}, &out1, &err1)
+	}()
+	waitForText(t, &out1, "Atrium is running", 5*time.Second)
+	text1 := out1.String()
+	if !strings.Contains(text1, "State persistence disabled (--state-dir is empty)") ||
+		!strings.Contains(text1, "in memory") || !strings.Contains(text1, "cleaned on shutdown") {
+		t.Fatalf("state-dir empty startup message is inaccurate:\n%s", text1)
+	}
+	entries, err := os.ReadDir(filepath.Join(cfgDir, "rooms"))
+	if err != nil || len(entries) == 0 {
+		cancel1()
+		t.Fatalf("read rooms: %v", err)
+	}
+	roomID := strings.TrimSuffix(entries[0].Name(), ".json")
+
+	addr2 := freeTCPAddr(t)
+	var out2, err2 lockedBuffer
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	done2 := make(chan int, 1)
+	go func() {
+		done2 <- run(ctx2, []string{
+			"--addr", addr2, "--config-dir", cfgDir, "--state-dir", "", "--room-name", "same-empty-room",
+		}, &out2, &err2)
+	}()
+	select {
+	case code := <-done2:
+		if code != 1 {
+			cancel1()
+			t.Fatalf("second --state-dir empty instance exit = %d, want 1; stderr=%s", code, err2.String())
+		}
+		if !strings.Contains(err2.String(), "already locked") || !strings.Contains(err2.String(), "pid=") {
+			cancel1()
+			t.Fatalf("second instance error = %q, want lock owner info", err2.String())
+		}
+	case <-time.After(2 * time.Second):
+		cancel2()
+		<-done2
+		cancel1()
+		t.Fatal("second --state-dir empty instance started instead of failing lock")
+	}
+	if _, err := os.Stat(roomLockPath(cfgDir, roomID)); err != nil {
+		cancel1()
+		t.Fatalf("config room lock file missing: %v", err)
+	}
+	cancel1()
+	select {
+	case code := <-done1:
+		if code != 0 {
+			t.Fatalf("first instance exit = %d; stderr=%s", code, err1.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("first instance did not stop")
+	}
+}
+
+func TestRunLocalIgnoresMalformedPublicURL(t *testing.T) {
+	cfgDir := t.TempDir()
+	stateDir := t.TempDir()
+	addr := freeTCPAddr(t)
+	var out, errOut lockedBuffer
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan int, 1)
+	go func() {
+		done <- run(ctx, []string{
+			"--addr", addr, "--config-dir", cfgDir, "--state-dir", stateDir,
+			"--room-name", "local-url-room", "--local", "--public-url", "http://bad.example",
+		}, &out, &errOut)
+	}()
+	waitForText(t, &out, "Atrium is running", 2*time.Second)
+	if !strings.Contains(out.String(), "Public URL: http://"+addr) {
+		cancel()
+		t.Fatalf("local run did not use local public URL:\n%s", out.String())
+	}
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("local run exit = %d; stderr=%s", code, errOut.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("local run did not stop")
 	}
 }
