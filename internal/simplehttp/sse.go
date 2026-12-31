@@ -54,8 +54,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	// Agents replay missed room messages once before live events; humans
 	// fetch history over REST instead.
+	var backlogMaxSeq int64
 	if q.member.Kind == simple.KindAgent {
-		pending := s.svc.PendingMessages(q.member.ID)
+		pending := s.pendingMessages(q.member.ID)
 		if len(pending) > 0 {
 			missed := make([]simple.Message, 0, len(pending))
 			for _, m := range pending {
@@ -68,7 +69,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-			s.svc.MarkDelivered(q.member.ID, pending[len(pending)-1].Seq)
+			backlogMaxSeq = pending[len(pending)-1].Seq
+			s.svc.MarkDelivered(q.member.ID, backlogMaxSeq)
 		}
 	}
 
@@ -79,6 +81,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case ev, open := <-events:
 			if !open {
 				return
+			}
+			if ev.Type == simple.EventMessage && ev.Seq > 0 && ev.Seq <= backlogMaxSeq {
+				continue
 			}
 			ownAgentMessage := q.member.Kind == simple.KindAgent &&
 				ev.Type == simple.EventMessage && ev.Message != nil && ev.Message.FromID == q.member.ID

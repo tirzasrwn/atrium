@@ -73,6 +73,14 @@ type Server struct {
 	uploadSlots          chan struct{}
 	streams              *streamLimiter
 	limits               *rateLimiter
+	pendingFn            func(memberID string) []simple.Message
+}
+
+func (s *Server) pendingMessages(memberID string) []simple.Message {
+	if s.pendingFn != nil {
+		return s.pendingFn(memberID)
+	}
+	return s.svc.PendingMessages(memberID)
 }
 
 // New builds the HTTP handler for the room service.
