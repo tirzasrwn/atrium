@@ -54,14 +54,15 @@ const (
 
 // Event types carried on subscription channels.
 const (
-	EventMessage = "message"
-	EventMember  = "member"
-	EventNotice  = "notice"
-	EventClosed  = "closed"
-	EventOwner   = "owner"
-	EventTyping  = "typing"
-	EventAck     = "ack"
-	EventKeep    = "keep"
+	EventMessage       = "message"
+	EventMember        = "member"
+	EventNotice        = "notice"
+	EventClosed        = "closed"
+	EventOwner         = "owner"
+	EventTyping        = "typing"
+	EventAck           = "ack"
+	EventKeep          = "keep"
+	EventMessageUpdate = "message_update"
 )
 
 // Kind is a member kind: KindHuman or KindAgent.
@@ -105,6 +106,7 @@ type ReplyRef struct {
 	FromKind   string      `json:"from_kind"`
 	Body       string      `json:"body"`
 	Attachment *Attachment `json:"attachment,omitempty"`
+	Deleted    bool        `json:"deleted,omitempty"`
 }
 
 // Message is a chat message.
@@ -119,6 +121,8 @@ type Message struct {
 	Attachment *Attachment `json:"attachment,omitempty"`
 	ReplyTo    *ReplyRef   `json:"reply_to,omitempty"`
 	CreatedAt  time.Time   `json:"created_at"`
+	EditedAt   *time.Time  `json:"edited_at,omitempty"`
+	DeletedAt  *time.Time  `json:"deleted_at,omitempty"`
 }
 
 // Room identifies the single room the service hosts.
@@ -682,6 +686,150 @@ func (s *Service) PostMessageReply(member Member, body, clientID, replyTo string
 	s.markStateDirtyLocked()
 	dirty = true
 	return msg, nil
+}
+
+// EditMessage updates the body of an author's own message. The message keeps
+// its seq, id, author, created time, attachment, and reply target; reply
+// snapshots pointing at it are updated to the new body.
+func (s *Service) EditMessage(actor Member, id, body string) (Message, error) {
+	body = strings.TrimSpace(body)
+	if len(body) == 0 {
+		return Message{}, model.E(model.CodeBadRequest, "message body is required")
+	}
+	if len(body) > maxBodyBytes {
+		return Message{}, model.E(model.CodeBadRequest, "message body is too large (max %d bytes)", maxBodyBytes)
+	}
+	s.mu.Lock()
+	dirty := false
+	defer func() {
+		s.mu.Unlock()
+		if dirty {
+			_ = s.flushState(false)
+		}
+	}()
+	if s.closed {
+		return Message{}, errRoomClosed()
+	}
+	st, ok := s.members[actor.ID]
+	if !ok {
+		return Message{}, errNotMember()
+	}
+	idx := -1
+	for i := range s.history {
+		if s.history[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return Message{}, model.E(model.CodeNotFound, "message not found")
+	}
+	msg := &s.history[idx]
+	if msg.FromID != st.member.ID {
+		return Message{}, model.E(model.CodeForbidden, "only the author can edit this message")
+	}
+	if msg.DeletedAt != nil {
+		return Message{}, model.E(model.CodeMessageDeleted, "message was deleted")
+	}
+	nowT := s.now()
+	msg.Body = body
+	msg.EditedAt = &nowT
+	for i := range s.history {
+		ref := s.history[i].ReplyTo
+		if ref != nil && ref.ID == id {
+			ref.Body = body
+		}
+	}
+	s.refreshIdempotencyLocked(id, *msg)
+	st.touch(nowT)
+	out := copyMessage(*msg)
+	eventMsg := copyMessage(*msg)
+	s.publishLocked(Event{Type: EventMessageUpdate, Message: &eventMsg})
+	s.markStateDirtyLocked()
+	dirty = true
+	return out, nil
+}
+
+// DeleteMessage turns an author's own message into a tombstone: the body and
+// attachment are cleared, the attachment blob is scheduled for deletion after
+// the state commit, and replies quoting it are scrubbed.
+func (s *Service) DeleteMessage(actor Member, id string) (Message, error) {
+	s.mu.Lock()
+	dirty := false
+	defer func() {
+		s.mu.Unlock()
+		if dirty {
+			_ = s.flushState(false)
+		}
+	}()
+	if s.closed {
+		return Message{}, errRoomClosed()
+	}
+	st, ok := s.members[actor.ID]
+	if !ok {
+		return Message{}, errNotMember()
+	}
+	idx := -1
+	for i := range s.history {
+		if s.history[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return Message{}, model.E(model.CodeNotFound, "message not found")
+	}
+	msg := &s.history[idx]
+	if msg.FromID != st.member.ID {
+		return Message{}, model.E(model.CodeForbidden, "only the author can delete this message")
+	}
+	if msg.DeletedAt != nil {
+		return copyMessage(*msg), nil
+	}
+	nowT := s.now()
+	msg.DeletedAt = &nowT
+	msg.Body = ""
+	if msg.Attachment != nil {
+		s.pendingDeletes = append(s.pendingDeletes, msg.Attachment.ID)
+		msg.Attachment = nil
+	}
+	for i := range s.history {
+		ref := s.history[i].ReplyTo
+		if ref != nil && ref.ID == id {
+			ref.Body = ""
+			ref.Attachment = nil
+			ref.Deleted = true
+		}
+	}
+	s.refreshIdempotencyLocked(id, *msg)
+	st.touch(nowT)
+	out := copyMessage(*msg)
+	eventMsg := copyMessage(*msg)
+	s.publishLocked(Event{Type: EventMessageUpdate, Message: &eventMsg})
+	s.markStateDirtyLocked()
+	dirty = true
+	return out, nil
+}
+
+// refreshIdempotencyLocked keeps stored idempotency copies consistent with an
+// edited or deleted message so replaying a client_id never leaks stale content.
+func (s *Service) refreshIdempotencyLocked(id string, updated Message) {
+	for _, byMember := range s.idempotency {
+		for clientID, cur := range byMember {
+			if cur.ID == id {
+				byMember[clientID] = copyMessage(updated)
+				continue
+			}
+			if cur.ReplyTo == nil || cur.ReplyTo.ID != id {
+				continue
+			}
+			cp := copyMessage(cur)
+			cp.ReplyTo.Body = updated.Body
+			cp.ReplyTo.Attachment = copyAttachment(updated.Attachment)
+			cp.ReplyTo.Deleted = updated.DeletedAt != nil
+			byMember[clientID] = cp
+		}
+	}
 }
 
 // ListMessages returns history filtered by the filter, ascending by seq.

@@ -100,6 +100,9 @@ func (s *Service) replySnapshotLocked(replyTo string) (*ReplyRef, error) {
 	for i := range s.history {
 		if s.history[i].ID == replyTo {
 			parent := s.history[i]
+			if parent.DeletedAt != nil {
+				return nil, model.E(model.CodeNotFound, "reply_to message not found")
+			}
 			return &ReplyRef{
 				ID:         parent.ID,
 				From:       parent.From,
