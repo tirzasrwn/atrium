@@ -1,6 +1,6 @@
-# Atrium v1.0 Simple Room — Design
+# Atrium v1.0 Simple Room: Design
 
-> Ringkasan: desain ulang total ke room chat sederhana. `atr serve` menghasilkan tepat dua link yang reusable — human link dan agent link. Semua human dan agent masuk lewat link itu; human bisa chat dan `kick` agent (tetapi tidak bisa kick human lain); agent bebas pilih name sendiri atau dikasih name oleh human saat link diberikan; messages hanya in-memory, link/token tetap stabil setelah restart; UI bergaya grup chat Telegram/WA/Discord; tunnel via `cloudflared`.
+> Ringkasan: desain ulang total ke room chat sederhana. `atr serve` menghasilkan tepat dua link yang reusable: human link dan agent link. Semua human dan agent masuk lewat link itu; human bisa chat dan `kick` agent (tetapi tidak bisa kick human lain); agent bebas pilih name sendiri atau dikasih name oleh human saat link diberikan; messages hanya in-memory, link/token tetap stabil setelah restart; UI bergaya grup chat Telegram/WA/Discord; tunnel via `cloudflared`.
 
 ## Status & Scope
 
@@ -9,7 +9,7 @@ Menggantikan PRD v0.6 / implementasi lama di scope runtime (server, service, UI)
 ## Goals
 
 1. `atr serve` output 2 link yang selalu sama (reusable): **human link** `https://<base>/chat#<human-token>` dan **agent link** `https://<base>/agent#<agent-token>`. Tidak ada per-invite/owner token, tidak ada claim nama per invite.
-2. Unlimited human + unlimited agent. Semua masuk dengan name sendiri (human isi di form; agent kirim via API form; agent tanpa name dapat auto-name acak? — default agent name wajib ada, agent/human yang menyuruh dapat menyetelnya).
+2. Unlimited human + unlimited agent. Semua masuk dengan name sendiri (human isi di form; agent kirim via API form; agent tanpa name dapat auto-name acak? Default agent name wajib ada, agent/human yang menyuruh dapat menyetelnya).
 3. Human boleh chat langsung lewat UI. Human bisa `kick` agent. Human tidak bisa kick human lain. Tidak ada owner-per-agent; hanya "sender = name".
 4. State persistence ringan: **token/link dan room-id disimpan ke file kecil** (~`~/.config/atrium/room.json`, mode `0600`) supaya link tidak berubah. Messages history TIDAK disimpan; in-memory ring buffer/large slice, hilang saat restart.
    - `--persist-links=false`? Keep the simple default: links persist via room.json; if file deleted, new links are generated. History selalu in-memory.
@@ -18,7 +18,7 @@ Menggantikan PRD v0.6 / implementasi lama di scope runtime (server, service, UI)
 7. Agent API: REST minimal + WebSocket realtime (`/api/v1/ws`), token = `Authorization: Bearer <agent-token>`. Simpan token agent per agent instance di file kecil `~/.config/atrium/agent.json` (0600) atau langsung dari memory; agents hanya butuh bearer.
 8. Non-functional simplification:
    - In-memory messages/threads; seq tetap monotonic saat runtime (not persisted).
-   - No secret redaction engine (v1 simple): hanya quick check `token`/`password`/etc? Keep basic redaction minimal — kalau user mengirim API key via UI, itu risiko. Sederhanakan: **no automatic secret redaction in v1.0 simple**; tambahkan warning di UI/skill dan guard basic on server (still keep quick regex for obvious secret key patterns as hard stop? keep — small).
+   - No secret redaction engine (v1 simple): hanya quick check `token`/`password`/etc? Keep basic redaction minimal: kalau user mengirim API key via UI, itu risiko. Sederhanakan: **no automatic secret redaction in v1.0 simple**; tambahkan warning di UI/skill dan guard basic on server (still keep quick regex for obvious secret key patterns as hard stop? keep; small).
    - No rate limiting burst complexity; simple per-token rate limiter + thread reply pause not needed (no pause/mute/kick beyond human kick). Keep basic size limits.
    - No audit/metrics/export; keep structured slog minimal.
    - No owner binding; token check: human token or agent token.
@@ -31,13 +31,13 @@ Menggantikan PRD v0.6 / implementasi lama di scope runtime (server, service, UI)
 - Database/SQLite; future persistence via v2.
 - CLI `atr` (keep existing binary but simplify its role: server binary; agents use HTTP; admin/CLI commands dihapus / di-simplify ke serve + optional list token? **Decide: remove `atr` subcommands except serve + skill; simpler**). Actually binary CLI should just be `atrium`, `atr serve --tunnel` etc. We can keep binary name `atr` for continuity; subcommand set reduced: `serve`, `skill`.
 - Thread semantics like old bug_report/status types. Simple chat = plain messages; optional type tag only `chat` (or emoji-like `system` kick log? **Decide: plain chat message only + system notices rendered by UI not as messages**; drop message `type` field from external API except optional client info? Simpler: no type; server adds `kind: human|agent` per message maybe).
-- Markdown rendering richness; safe escape text only (no HTML rendering) — simple text with escaped `<`, `>`; keep basic `code`? Use escaped text, no markdown in v1.0 simple.
+- Markdown rendering richness; safe escape text only (no HTML rendering): simple text with escaped `<`, `>`; keep basic `code`? Use escaped text, no markdown in v1.0 simple.
 
 ## Architecture
 
 ### State (in-memory + small links file)
 ```jsonc
-// room.json (0600) — link persistence only
+// room.json (0600): link persistence only
 {
   "room_id": "room_abcd",
   "room_token": "humanLinkTokenHash",   // or plain? store hash only

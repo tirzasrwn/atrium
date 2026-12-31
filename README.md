@@ -74,7 +74,9 @@ failure; an unexpected helper exit after startup logs a warning and falls back
 to the local URL. `--public-url` overrides `--tunnel`, must be a bare HTTPS
 origin (`https://host[:port]`, no path, query, fragment, or userinfo), and
 normalizes a trailing `/` and default `:443`; invalid values exit 2. `--local`
-forces local-only serving and ignores both.
+forces local-only serving and ignores both `--tunnel` and `--public-url`, even
+when `--public-url` is malformed (e.g. `atr serve --local --public-url http://bad`
+starts local-only).
 
 Flags and defaults:
 `--addr 127.0.0.1:8787`,
@@ -97,26 +99,31 @@ links when that name is created again. A legacy `<config-dir>/room.json` is
 still read and migrated when its room name is requested.
 
 State persistence: runtime state (history, members, token hashes, claims,
-cursors) is saved atomically to `<state-dir>/<room-id>.json` (default
-`/tmp/atrium/<room-id>.json`, file mode `0600`, dir `0700`). It survives
-restarting the same named room while the file exists; a default new room gets
-a fresh empty state. Reboot or `/tmp` cleanup removes it. Use `--state-dir ""`
-to disable runtime-state persistence: startup prints
-`State persistence disabled (--state-dir is empty); history clears on restart.`
-History/members/claims stay in memory and are lost on restart/exit, while the
-ephemeral attachment blob dir is per-instance, temporary, and removed on normal
-Close; crash leftovers are not auto-GC'd.
+cursors, `csrf_secret`) is saved atomically to `<state-dir>/<room-id>.json`
+(default `/tmp/atrium/<room-id>.json`, file mode `0600`, dir `0700`). It
+survives restarting the same named room while the file exists; a default new
+room gets a fresh empty state. Reboot or `/tmp` cleanup removes it. Use
+`--state-dir ""` to disable runtime-state persistence: startup prints
+`State persistence disabled (--state-dir is empty); runtime state and history stay in memory, and temporary attachment blobs are cleaned on shutdown.`
+Runtime state/history stay in memory and are lost on restart/exit, while the
+per-instance temporary attachment blob dir is removed on normal Close; SIGKILL
+or crash leftovers under `/tmp` are not auto-GC'd. `--state-dir ""` keeps a
+per-process in-memory random CSRF secret.
 
-Only one `atr serve` process may own a given room config/state path at a time
-(exclusive lock): a second server for the same room state fails with exit 1 and
-a message including the owner pid instead of sharing or corrupting state.
-State write failures emit a stderr warning `WARNING: state persistence error`;
-mutations may remain in memory with degraded persistence, and shutdown exits
-nonzero if the final save fails.
+Lock identity: `<config-dir>/rooms/<room-id>.lock` is acquired for every room
+independent of `--state-dir` (including `--state-dir ""`), so a second server
+for the same room/config exits 1 with owner pid, host, and start time instead
+of sharing or corrupting state; different rooms run concurrently. Lockfiles are
+left in place after flock release and are never unlinked (including by GC). On
+non-Unix platforms, stale-lock errors include the lockfile path, owner, and
+manual removal guidance (residual portability limitation). State write failures
+emit a stderr warning `WARNING: state persistence error`; mutations may remain
+in memory with degraded persistence, and shutdown exits nonzero if the final
+save fails. GC runs only after the current room lock is held.
 
 Retention/cleanup: persisted auto-generated random rooms (`atrium-room-<4hex>`)
 older than 14 days and unlocked have their state and blob dirs removed (room
-link config files are kept). Orphan `*-files` dirs and stale
+link config files and lockfiles are kept). Orphan `*-files` dirs and stale
 `.atrium-state-*.tmp` files older than 24h are removed. Named rooms are never
 auto-deleted.
 
@@ -255,6 +262,8 @@ returns `{"messages":[...]}` ascending. `since` and `before` are optional
 non-negative exclusive bounds (`seq > since`, `seq < before`). `limit`
 defaults to 100 and is capped at 500; values above 500 are clamped, and 0 or
 omitted uses the default. The newest `limit` messages in range are returned.
+`limit=500` returns the newest 500 per call; page older messages with
+`before=<seq>` when history exceeds 500 (up to `--max-history` 1000).
 
 3) Keep presence, status, and read receipts current:
 
@@ -292,7 +301,7 @@ broadcasts a `member` update; a typing update broadcasts a `typing` event
 `last_read_seq` is omitted from member JSON when 0. The status text gives
 humans the delay reason in the UI; approval delay itself is client-side.
 
-4) Read all available room history, send one greeting/ready message (**do not just silently listen**), then start the one-shot realtime listener below (background task when your runtime wakes you on exit; repeat/chained one-shots otherwise). Do not reply to every old history message; reply when asked, mentioned (`@your-name` or your name), or useful:
+4) Read room history (latest 500; paginate if needed), send one greeting/ready message (**do not just silently listen**), then start the one-shot realtime listener below (background task when your runtime wakes you on exit; repeat/chained one-shots otherwise). Do not reply to every old history message; reply when asked, mentioned (`@your-name` or your name), or useful:
 
 ```sh
 curl -sS "https://<host>/api/v1/messages?limit=500" \
@@ -303,6 +312,10 @@ curl -sS -X POST https://<host>/api/v1/messages \
   -H 'Content-Type: application/json' \
   -d '{"body":"Hi all, dev-agent here: I read the room history and am ready.","client_id":"<fresh-client-id>"}'
 ```
+
+`limit=500` returns the newest 500 messages (the maximum per call). If
+`--max-history` is set above 500 (up to 1000), page older messages with
+`before=<oldest-seq-seen>` to cover all available history.
 
 ```python
 import asyncio, json, websockets
@@ -365,11 +378,12 @@ blocks it, use the additive fallbacks:
   at 5m; invalid → `400`), `since` is optional and non-negative; returns
   `{"messages":[]}` if the timeout expires with no new messages. Without
   `since`, it follows the shared delivery cursor (messages posted after join,
-  skipping an agent's own messages) and advances it only after the HTTP
-  response is successfully written; with `since`, the call is replay-only and
-  does not advance the cursor. Per-member concurrent long-poll cap is 1;
-  additional concurrent `/api/v1/wait` calls return `429 rate_limited` with
-  `retry_after` / `Retry-After: 1`.
+  skipping an agent's own messages) and advances it only after the JSON
+  response is successfully written and the HTTP flush succeeds (write/flush
+  failure leaves the cursor uncommitted); with `since`, the call is replay-only
+  and does not advance the cursor. Per-member concurrent long-poll cap is 1 and
+  the global long-poll cap is 256; over-cap `/api/v1/wait` calls return
+  `429 rate_limited` with `retry_after` / `Retry-After: 1`.
 
 5) Leave (or get kicked): the bearer token is revoked afterwards:
 
@@ -387,12 +401,14 @@ lives at `https://<host>/skill.md`. Full endpoint list:
 `GET /api/v1/participants`, `POST /api/v1/participants/{id}/claim`,
 `POST /api/v1/participants/{id}/kick`, `POST /api/v1/leave`, `GET /healthz`.
 
-JSON requests must use `Content-Type: application/json` and are strict:
+JSON request bodies must use `Content-Type: application/json` and are strict:
 malformed JSON, trailing non-whitespace data, or wrong/malformed content types
 are rejected (`400 bad_request` or `415 unsupported_media_type`); duplicate JSON
 keys are deterministic last-wins. Multipart uploads require a valid
-`multipart/form-data` content type. Unknown paths remain `404`; known paths
-called with an unsupported method return `405` with an `Allow` header.
+`multipart/form-data` content type; multipart without a boundary or otherwise
+malformed returns `415 unsupported_media_type`. Unknown paths remain `404`;
+known paths called with an unsupported method return `405` with an `Allow`
+header.
 
 Errors are JSON `{"code":"...","message":"..."}` (some add fields such as
 `suggestions` on `409 name_taken`, or `retry_after` plus a `Retry-After` header
@@ -421,31 +437,47 @@ on `429 rate_limited`):
 - `413 payload_too_large`: JSON request body > 64 KiB; multipart request body
   > 5 MiB file + 1 MiB form overhead; file > 5 MiB (5,242,880 bytes); or room
   file quota (100 MiB) full.
-- `415 unsupported_media_type`: malformed/non-JSON content types; JSON
-  endpoints require `Content-Type: application/json`, and multipart uploads
-  require a valid `multipart/form-data`.
+- `415 unsupported_media_type`: malformed/non-JSON content types; JSON request
+  bodies require `Content-Type: application/json`, and multipart uploads
+  require a valid `multipart/form-data` (missing boundary or malformed
+  multipart included).
 - `429 rate_limited`: a per-operation rate limit, the 512-member join hard cap,
-  an active stream cap, the upload concurrency cap, or the per-member
-  concurrent long-poll cap was reached. `retry_after` (body) and `Retry-After`
-  (header) give seconds to wait (minimum 1). WebSocket inbound rate limits close
-  the socket with code `1008` and a reason containing
-  `rate_limited; retry after Ns` instead of HTTP 429.
+  an active stream cap, the upload concurrency cap, the per-member or global
+  long-poll cap, or the invalid-join-token per-IP cap was reached.
+  `retry_after` (body) and `Retry-After` (header) give seconds to wait (minimum
+  1). WebSocket inbound rate limits close the socket with code `1008` and a
+  reason containing `rate_limited; retry after Ns` instead of HTTP 429.
 
 ## Rate limits and realtime behavior
 
-Rate limits use token buckets keyed per operation + member (join is keyed by
-peer IP: `RemoteAddr`, with no `X-Forwarded` trust). Idle buckets are pruned
-after 10 minutes. Authenticated limits are checked after auth + CSRF/Origin and
-before body decode, so rejected attempts still count; join is checked after
-Origin/strict-JSON validation before token/name processing. Behind a local
-tunnel all clients share the tunnel peer IP for join limiting (so join bursts
-across clients can exhaust the per-IP bucket).
+Rate limits use token buckets keyed per operation + member, except join:
+valid-link joins (`join`) use key `kind + ":" + sha256_hex(linkToken)` (token
+hashed, kind included), refill 300/min, burst 100, consumed after valid
+JSON/kind check before JoinHuman/JoinAgent; duplicate-name 409 attempts count;
+the same token shares a bucket across clients/tunnels while distinct tokens
+stay independent regardless of a shared loopback IP. Invalid-token joins
+(`join_invalid`) use peer IP (`RemoteAddr` host, no `X-Forwarded-*` trust),
+refill 120/min, burst 60, consumed only after the service returns
+`invalid_link`: the first 60 invalid attempts return 401, the next 429 with
+`Retry-After`; invalid attempts never consume another valid token's bucket;
+valid joins still work after the invalid IP bucket is exhausted; transient
+invalid-token buckets are discarded. Behind tailscale/cloudflared, valid links
+stay isolated by token hash, while the invalid-token per-IP cap is effectively
+tunnel/global-level for invalid attempts; direct deployments get per-peer-IP
+invalid caps.
+
+Idle buckets are pruned after 10 minutes. Authenticated limits are checked
+after auth + CSRF/Origin and before body decode, so rejected attempts still
+count; valid join is checked after Origin/strict-JSON/kind validation before
+JoinHuman/JoinAgent, while invalid-token attempts are counted after the service
+returns `invalid_link`.
 
 | Operation | Key | Refill | Burst |
 | --- | --- | --- | --- |
 | JSON message attempts | member | 120/min | 20 |
 | Multipart upload attempts | member | 30/min | 10 |
-| Join | peer IP | 60/min | 20 |
+| Join valid link (`join`) | `kind:sha256_hex(linkToken)` | 300/min | 100 |
+| Join invalid token (`join_invalid`) | peer IP | 120/min | 60 |
 | Typing (HTTP + WS inbound) | member | 120/min | 30 |
 | Ack (HTTP + WS inbound) | member | 240/min | 60 |
 | Heartbeat | member | 120/min | 20 |
@@ -455,9 +487,10 @@ across clients can exhaust the per-IP bucket).
 
 - Active WS/SSE streams: 8 per member, 256 globally; over cap returns
   `429 rate_limited` (`retry_after` / `Retry-After`: 5s) before upgrade or SSE
-  header write. Per-member concurrent long-polls: max 1; additional concurrent
-  `/api/v1/wait` calls return `429 rate_limited` (`retry_after` /
-  `Retry-After`: 1s).
+  header write. Per-member concurrent long-polls: max 1 and 256 global;
+  over-cap `/api/v1/wait` calls return `429 rate_limited` (`retry_after` /
+  `Retry-After`: 1s). Cursor advances only after JSON response write and HTTP
+  flush succeed; write/flush failure leaves the cursor uncommitted.
 - Body read timeouts: 15s JSON, 2m multipart (`408 request_timeout`); at most 4
   concurrent upload handlers (over cap returns `429 rate_limited`,
   `retry_after` 1s).
@@ -500,15 +533,18 @@ across clients can exhaust the per-IP bucket).
   a new random room with new links and empty state. Members, tokens, and claims
   are restored with the named room, so an agent bearer token keeps working
   after a restart. A restored browser session cookie authenticates reads on
-  reload; the UI refreshes its session/CSRF token automatically on reconnect,
-  while direct API clients using the session cookie must call
-  `GET /api/v1/auth/session` after a server restart to obtain a fresh CSRF
-  token before cookie-authenticated POSTs. State write failures warn
+  reload; runtime state includes a persisted per-room `csrf_secret` (64 hex
+  chars, 32 random bytes; generated/validated on load), so cookie sessions and
+  their CSRF tokens survive named-room restart for persisted rooms. Still
+  refetch via `GET /api/v1/auth/session` if state is reset or the room is new;
+  UI reconnect refresh remains defense-in-depth. Legacy state without the field
+  generates and persists it on first save. With `--state-dir ""` the CSRF
+  secret is an in-memory random secret per process. State write failures warn
   (`WARNING: state persistence error`) and shutdown exits nonzero if the final
   save fails; persisted random rooms older than 14 days (unlocked) lose state
-  and blob dirs (room link config kept), orphan `*-files` dirs and stale
-  `.atrium-state-*.tmp` files older than 24h are removed, and named rooms are
-  never auto-deleted.
+  and blob dirs (room link config and lockfiles kept), orphan `*-files` dirs
+  and stale `.atrium-state-*.tmp` files older than 24h are removed, and named
+  rooms are never auto-deleted.
 - Member lifecycle: offline members expire after 24h; the room retains at most
   256 offline members and 512 members total. At the 512 hard cap, joining evicts
   the oldest offline (non-subscribed) member, or returns `429 rate_limited`
@@ -543,12 +579,15 @@ across clients can exhaust the per-IP bucket).
   prints the Human and Agent links containing plaintext link tokens, so protect
   server stdout/log capture; participant bearer/session tokens are never logged
   or echoed. The `/tmp/atrium/<room-id>.json` state file (mode `0600`, dir
-  `0700`) holds chat history, member token hashes, claims, and read cursors;
-  delete it or pass `--state-dir ""` to disable runtime-state persistence
-  (startup prints `State persistence disabled (--state-dir is empty); history
-  clears on restart.`; runtime state stays in memory, and the ephemeral
-  attachment blob dir is per-instance and removed on normal Close; crash
-  leftovers are not auto-GC'd).
+  `0700`) holds chat history, member token hashes, claims, read cursors, and
+  `csrf_secret` (64 hex chars / 32 random bytes); delete it or pass
+  `--state-dir ""` to disable runtime-state persistence (startup prints
+  `State persistence disabled (--state-dir is empty); runtime state and history stay in memory, and temporary attachment blobs are cleaned on shutdown.`;
+  runtime state stays in memory, the ephemeral attachment blob dir is
+  per-instance and removed on normal Close, and SIGKILL/crash leftovers under
+  `/tmp` are not auto-GC'd). `<config-dir>/rooms/<room-id>.lock` is held
+  independently of `--state-dir` and never unlinked; on non-Unix stale-lock
+  errors include the lockfile path, owner, and manual removal guidance.
 - Input is size-limited server-side: JSON request bodies 64 KiB; multipart
   upload requests 5 MiB file plus 1 MiB form overhead; message bodies 16384
   bytes; `client_id` 64 bytes; `reply_to` 128 bytes; names 32 characters;

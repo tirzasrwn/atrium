@@ -28,14 +28,15 @@ Serve flags (see also: atr serve --help):
   --max-history <n>        Number of messages kept in history, clamped to
                            10..1000 (default 500).
   --state-dir <dir>        Runtime state directory (default /tmp/atrium;
-                           state is <dir>/<room-id>.json, file mode 0600).
+                           state is <dir>/<room-id>.json, file mode 0600,
+                           including persisted csrf_secret for cookie sessions).
                            Empty string disables runtime-state persistence
-                           (startup prints "State persistence disabled
-                           (--state-dir is empty); history clears on restart."):
-                           history/members/claims stay in memory, and the
-                           ephemeral attachment blob dir is per-instance,
-                           removed on normal Close; crash leftovers are not
-                           auto-GC'd.
+                           (startup prints "State persistence disabled (--state-dir is empty); runtime state and history stay in memory, and temporary attachment blobs are cleaned on shutdown."):
+                           runtime state/history stay
+                           in memory, the ephemeral attachment blob dir is
+                           per-instance and removed on normal Close; SIGKILL
+                           or crash leftovers under /tmp are not auto-GC'd;
+                           CSRF secret is in-memory random per process.
   --tunnel [helper]        Expose through a tunnel helper: tailscale (default
                            when no helper is given) or cloudflared. Only known
                            tunnel domains (*.trycloudflare.com,
@@ -49,9 +50,11 @@ Serve flags (see also: atr serve --help):
                            query, fragment, or userinfo; trailing '/' and
                            default ':443' normalize) for generated links and
                            Origin checks; overrides --tunnel. Invalid values
-                           are rejected with exit 2.
+                           are rejected with exit 2 unless --local ignores them.
   --local                  Diagnostic: force local-only serving and ignore
-                           --tunnel and --public-url.
+                           --tunnel and --public-url, even a malformed
+                           --public-url (e.g. --local --public-url http://bad
+                           starts local-only).
 
 Environment:
   ATR_CONFIG_DIR           Default for --config-dir when the flag is unset.
@@ -72,15 +75,21 @@ Persistence and links:
   <config-dir>/room.json is read and migrated when its room name is requested.
   Startup prints the Human and Agent links containing plaintext link tokens, so
   protect server stdout. Participant bearer/session tokens are never logged.
-  One process per room config/state path is enforced by an exclusive lock; a
-  second server for the same room state fails with exit 1 and a message
-  including the owner pid. State write failures emit stderr
+  Runtime state JSON includes persisted csrf_secret (64 hex chars/32 random
+  bytes) so cookie sessions and CSRF tokens survive named-room restart.
+  Lock <config-dir>/rooms/<room-id>.lock is acquired for every room independent
+  of --state-dir (including --state-dir ""), left in place after flock release,
+  and never unlinked (including GC); a second server for the same room/config
+  exits 1 with owner pid/host/start time, different rooms run concurrently, and
+  GC runs only after the current room lock is held. Non-Unix stale-lock errors
+  include lockfile path, owner, and manual removal guidance (residual
+  portability limitation). State write failures emit stderr
   "WARNING: state persistence error", and shutdown exits nonzero if the final
   save fails (mutations may remain in memory; persistence is degraded).
   Persisted auto-generated random rooms (atrium-room-<4hex>) older than 14 days
-  and unlocked have state/blob dirs removed (room link configs kept); orphan
-  *-files dirs and stale .atrium-state-*.tmp files older than 24h are removed;
-  named rooms are never auto-deleted.
+  and unlocked have state/blob dirs removed (room link configs and lockfiles
+  kept); orphan *-files dirs and stale .atrium-state-*.tmp files older than 24h
+  are removed; named rooms are never auto-deleted.
   HTTP server: IdleTimeout 120s, MaxHeaderBytes 64 KiB (ReadHeaderTimeout 10s).
 
 Exit status:
@@ -101,22 +110,25 @@ Start the Atrium chat room server. Flags:
   --max-history <n>
         Message history ring size, clamped to 10..1000 (default 500).
   --state-dir <dir>
-        Runtime state directory (default /tmp/atrium; state <dir>/<room-id>.json, mode 0600).
-        Empty string disables runtime-state persistence and uses a per-instance ephemeral blob dir removed on normal Close (crash leftovers are not auto-GC'd).
+        Runtime state directory (default /tmp/atrium; state <dir>/<room-id>.json, mode 0600, including persisted csrf_secret for cookie sessions).
+        Empty string disables runtime-state persistence (startup prints "State persistence disabled (--state-dir is empty); runtime state and history stay in memory, and temporary attachment blobs are cleaned on shutdown."):
+        runtime state/history stay in memory; per-instance ephemeral blob dir removed on normal Close; SIGKILL/crash leftovers under /tmp are not auto-GC'd; CSRF secret is in-memory random per process.
   --tunnel [helper]
         Tunnel helper: tailscale (default when given without a value) or cloudflared; only known tunnel domains (*.trycloudflare.com, *.cfargotunnel.com, *.ts.net) are accepted.
         Helper printing a URL then exiting immediately is failure; unexpected helper exit after startup logs a warning and falls back to local URL.
   --public-url <origin>
-        Bare https://host[:port] origin (no path/query/fragment/userinfo; trailing / and default :443 normalize); overrides --tunnel; invalid values exit 2.
+        Bare https://host[:port] origin (no path/query/fragment/userinfo; trailing / and default :443 normalize); overrides --tunnel; invalid values exit 2 unless --local ignores them.
   --local
-        Disable --tunnel and --public-url; serve on the local listener only (diagnostic).
+        Disable --tunnel and --public-url; serve on the local listener only (diagnostic); ignores even a malformed --public-url.
 
 Environment:
   ATR_CONFIG_DIR    Default for --config-dir when unset.
 
 Lifecycle:
-  One process per room config/state path (exclusive lock; second server exits 1 with owner pid).
-  Persisted random rooms (atrium-room-<4hex>) older than 14 days and unlocked lose state/blob dirs (link config kept);
+  Lock <config-dir>/rooms/<room-id>.lock for every room independent of --state-dir (including --state-dir ""); left in place after flock release and never unlinked (including GC).
+  Second server for the same room/config exits 1 with owner pid/host/start time; different rooms run concurrently; GC runs only after the current room lock is held.
+  Non-Unix stale-lock errors include lockfile path, owner, and manual removal guidance (residual portability limitation).
+  Persisted random rooms (atrium-room-<4hex>) older than 14 days and unlocked lose state/blob dirs (link config and lockfiles kept);
   orphan *-files dirs and stale .atrium-state-*.tmp files older than 24h are removed; named rooms are never auto-deleted.
   State write failures print "WARNING: state persistence error"; shutdown exits nonzero if final save fails.
   HTTP server: IdleTimeout 120s, MaxHeaderBytes 64 KiB (ReadHeaderTimeout 10s).
@@ -124,7 +136,7 @@ Lifecycle:
 Exit status:
   0  Clean shutdown or --help.
   1  Runtime/IO error (including lock refusal or final persistence failure).
-  2  Usage error (invalid flags or invalid --public-url).
+  2  Usage error (invalid flags or invalid --public-url unless --local ignores it).
 `
 
 func main() {

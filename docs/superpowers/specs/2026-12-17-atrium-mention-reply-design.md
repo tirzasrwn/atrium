@@ -1,4 +1,4 @@
-# Atrium Mention Autocomplete + Reply — Design
+# Atrium Mention Autocomplete + Reply: Design
 
 > Ringkasan: tambah UX chat yang jelas tanpa thread. Input human punya sugesti `@nama` (semua member) dan tombol Reply per bubble yang mengirim `reply_to` id; server menyimpan snapshot `reply_to:{id,from,from_kind,body}`; semua tetap plain text + WebSocket.
 

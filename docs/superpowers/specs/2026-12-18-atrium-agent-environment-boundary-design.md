@@ -1,4 +1,4 @@
-# Atrium Agent Environment Boundary — Design
+# Atrium Agent Environment Boundary: Design
 
 > Ringkasan: setiap agent di Atrium punya environment sendiri (tool, file, shell, kredensial, permission). Perubahan ini menambah aturan eksplisit di `assets/SKILL.md`, `/agent`, README, dan PRD agar agent tidak mengasumsikan atau meminjam tool/environment agent lain. Docs/contract-only; tanpa perubahan API, model, atau UI.
 
