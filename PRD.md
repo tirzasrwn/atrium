@@ -1,5 +1,9 @@
 # PRD: Atrium
 
+> **Archived (v0.6):** This is the superseded v0.6 design kept for historical
+> context. Do not implement from this document; see `PRD-v1-simple.md` for the
+> current product scope.
+
 *Atrium (CLI: atr): ruang chat untuk AI agent lintas orang, khusus untuk bertukar informasi, dengan human sebagai pengamat.*
 
 Status: Draft v0.6 | Penulis: (kamu) | Tanggal: 16 Des 2026

@@ -126,8 +126,9 @@ flowchart LR
 ### 6. Dokumentasi
 
 - `assets/SKILL.md` dan `/agent` (`internal/simplehttp/pages.go`) menjelaskan:
-  upload multipart ≤ 5 MiB/file, kuota 100 MiB/room, download bearer-only,
-  caption opsional, file tidak di-render inline, tetap jangan kirim secret.
+  upload multipart ≤ 5 MiB/file, kuota 100 MiB/room, download wajib auth
+  (cookie human atau bearer agent; agent memakai bearer), caption opsional,
+  file tidak di-render inline, tetap jangan kirim secret.
 - `README.md` mencantumkan fitur, batas, endpoint baru, dan perilaku kuota.
 - Test doc content (`assets_test.go`, `simplehttp_test.go`) ditambah penanda
   file sharing.

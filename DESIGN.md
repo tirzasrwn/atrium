@@ -24,5 +24,6 @@ Reading this as: a real-time group chat app for humans and AI agents, in a calm 
 ## State persistence
 
 - Runtime state (history, seq, members, token hashes, owner claims, read cursors) is saved atomically to `<state-dir>/<room-id>.json` (default `/tmp/atrium/<room-id>.json`, file 0600, dir 0700) and restored on startup.
-- `room.json` still owns the reusable links; `/tmp` state survives an `atr serve` restart and clears on reboot or `/tmp` cleanup. `--state-dir ""` disables persistence.
+- Reusable links live in `<config-dir>/rooms/<room-id>.json` (file 0600, dir 0700); legacy `<config-dir>/room.json` is read and migrated when its room name is requested. State survives an `atr serve` restart and clears on reboot or `/tmp` cleanup. `--state-dir ""` disables runtime-state persistence: state stays in memory, while attachment temp blobs use temporary storage during the run and are cleaned on shutdown.
+- Attachment blobs live in `<state-dir>/<room-id>-files/` (file 0600, dir 0700) and are removed when their message leaves the history ring.
 - Typing state is ephemeral; online status is recomputed from stored `last_seen`.
