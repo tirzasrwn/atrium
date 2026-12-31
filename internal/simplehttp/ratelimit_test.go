@@ -163,3 +163,33 @@ func TestRateLimiterRefills(t *testing.T) {
 		t.Fatal("token should refill after one second")
 	}
 }
+
+func TestHeartbeatAckAndKickRateLimited(t *testing.T) {
+	f := newRoom(t)
+	a := newHTTP(t, f, nil)
+	tok, _ := a.mustJoinAgent("Bot", f.agentLink)
+	for i := 0; i < 20; i++ {
+		r := a.post("/api/v1/heartbeat", bearer(tok), map[string]any{})
+		if r.status != http.StatusOK {
+			t.Fatalf("heartbeat %d status = %d: %s", i, r.status, r.body)
+		}
+	}
+	requireRateLimited(t, a.post("/api/v1/heartbeat", bearer(tok), map[string]any{}))
+
+	for i := 0; i < 60; i++ {
+		r := a.post("/api/v1/ack", bearer(tok), map[string]any{"seq": 0})
+		if r.status != http.StatusOK {
+			t.Fatalf("ack %d status = %d: %s", i, r.status, r.body)
+		}
+	}
+	requireRateLimited(t, a.post("/api/v1/ack", bearer(tok), map[string]any{"seq": 0}))
+
+	human, _ := a.mustJoinHuman("Ana", f.humanLink)
+	for i := 0; i < 10; i++ {
+		r := a.post("/api/v1/participants/agt_missing/kick", a.humanHeaders(human, true), map[string]any{})
+		if r.status == http.StatusTooManyRequests {
+			t.Fatalf("kick %d unexpectedly rate limited", i)
+		}
+	}
+	requireRateLimited(t, a.post("/api/v1/participants/agt_missing/kick", a.humanHeaders(human, true), map[string]any{}))
+}
