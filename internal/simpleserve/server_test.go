@@ -93,6 +93,53 @@ func TestResolveRoomNamedResumesSameRoom(t *testing.T) {
 	}
 }
 
+func TestResolveRoomSkipsCorruptUnrelatedFile(t *testing.T) {
+	dir := t.TempDir()
+	rooms := filepath.Join(dir, "rooms")
+	valid := &roomstate.File{
+		RoomID: "room_valid0001", RoomName: "good-room", HumanToken: "h", AgentToken: "a",
+		CreatedAt: time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC),
+	}
+	if err := roomstate.Save(filepath.Join(rooms, valid.RoomID+".json"), valid); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rooms, "room_bad.json"), []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := resolveRoom(dir, "good-room")
+	if err != nil {
+		t.Fatalf("corrupt unrelated room file blocked resume: %v", err)
+	}
+	if got.RoomID != valid.RoomID {
+		t.Fatalf("resolved room = %+v, want %+v", got, valid)
+	}
+}
+
+func TestResolveRoomReportsCorruptRequestedRoom(t *testing.T) {
+	dir := t.TempDir()
+	rooms := filepath.Join(dir, "rooms")
+	if err := os.MkdirAll(rooms, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(rooms, "room_bad.json")
+	if err := os.WriteFile(bad, []byte(`{"room_name":"wanted", "room_id":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveRoom(dir, "wanted"); err == nil || !strings.Contains(err.Error(), "room_bad.json") {
+		t.Fatalf("corrupt requested room error = %v, want error naming room_bad.json", err)
+	}
+}
+
+func TestResolveRoomCorruptLegacyDoesNotBlockNewRoom(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "room.json"), []byte(`{"room_name":"old",`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := resolveRoom(dir, "brand-new"); err != nil || got == nil || got.RoomName != "brand-new" {
+		t.Fatalf("resolveRoom with corrupt legacy = %+v, %v; want new room", got, err)
+	}
+}
+
 func TestResolveRoomLegacyRoomJSON(t *testing.T) {
 	dir := t.TempDir()
 	legacy := &roomstate.File{

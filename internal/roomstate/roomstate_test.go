@@ -3,6 +3,7 @@ package roomstate
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -160,6 +161,77 @@ func TestSaveNoTempLeftover(t *testing.T) {
 			names = append(names, e.Name())
 		}
 		t.Fatalf("leftover temp files: %v", names)
+	}
+}
+
+func writeRawRoomFile(t *testing.T, path, roomID string, perm os.FileMode) {
+	t.Helper()
+	raw := `{"room_id":` + strconv.Quote(roomID) + `,"room_name":"room","human_token":"h","agent_token":"a","created_at":"2026-12-31T00:00:00Z"}`
+	if err := os.WriteFile(path, []byte(raw), perm); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoadRejectsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real.json")
+	if err := Save(real, sampleFile()); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "room.json")
+	if err := os.Symlink(real, path); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	if _, _, err := Load(path); err == nil || !strings.Contains(err.Error(), "regular") {
+		t.Fatalf("Load(symlink) error = %v, want non-regular rejection", err)
+	}
+}
+
+func TestLoadRejectsNonRegular(t *testing.T) {
+	dir := t.TempDir()
+	if _, _, err := Load(dir); err == nil {
+		t.Fatal("Load(directory) must fail")
+	}
+}
+
+func TestLoadHardensLoosePermissions(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "room.json")
+	writeRawRoomFile(t, path, "room_safe123", 0o644)
+	got, ok, err := Load(path)
+	if err != nil || !ok || got.RoomID != "room_safe123" {
+		t.Fatalf("Load(0644) = (%v, %v, %v)", got, ok, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("Load did not harden perms: %o", info.Mode().Perm())
+	}
+}
+
+func TestLoadRejectsUnsafeRoomID(t *testing.T) {
+	for _, id := range []string{"../escape", "a/b", "a\\b", "..", ".", "room id", strings.Repeat("r", 129)} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "room.json")
+		writeRawRoomFile(t, path, id, 0o600)
+		if _, _, err := Load(path); err == nil {
+			t.Errorf("Load accepted unsafe room_id %q", id)
+		}
+	}
+}
+
+func TestSaveRejectsUnsafeRoomID(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "room.json")
+	f := sampleFile()
+	f.RoomID = "../escape"
+	if err := Save(path, f); err == nil {
+		t.Fatal("Save accepted unsafe room_id")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("unsafe Save left a file: %v", err)
 	}
 }
 

@@ -1,4 +1,4 @@
-# Atrium Agent Claim (Owner Identity) — Design
+# Atrium Agent Claim (Owner Identity): Design
 
 > Ringkasan: human bisa klaim satu agent yang belum punya owner. Owner disimpan di memori member (`Member.Owner`), terlihat di UI (`owned by <name>`), dan agent tahu lewat `GET /api/v1/auth/session`, `/api/v1/participants`, serta event WebSocket `owner`. Satu agent hanya satu owner; first-claim menang; tidak ada transfer/release; mention ditunda.
 

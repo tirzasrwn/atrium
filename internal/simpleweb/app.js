@@ -23,6 +23,8 @@
   var TYPING_DEFAULT_TTL_MS = 4000;
   var TYPING_CUSTOM_TTL_MS = 30000;
   var MAX_FILE_BYTES = 5 * 1024 * 1024;
+  var MAX_BODY_BYTES = 16384;
+  var MAX_CLIENT_IDS = 500;
 
   var state = {
     member: null,
@@ -66,6 +68,17 @@
 
   var $ = function (id) { return document.getElementById(id); };
 
+  var setInert = function (node, inert) {
+    if (!node) return;
+    if (inert) {
+      node.setAttribute("inert", "");
+      node.setAttribute("aria-hidden", "true");
+    } else {
+      node.removeAttribute("inert");
+      node.removeAttribute("aria-hidden");
+    }
+  };
+
   var el = function (tag, cls, text) {
     var node = document.createElement(tag);
     if (cls) node.className = cls;
@@ -89,9 +102,37 @@
     return data;
   };
 
-  var api = async function (path, options) {
+  var rawApi = async function (path, options) {
     var res = await fetch(path, options);
     return readJSON(res);
+  };
+
+  var refreshSession = async function () {
+    try {
+      var data = await rawApi(API.session);
+      if (!data || !data.member) return false;
+      state.member = data.member;
+      if (data.room) state.room = data.room;
+      if (typeof data.csrf_token === "string" && data.csrf_token) state.csrf = data.csrf_token;
+      upsertMember(Object.assign({}, data.member, { online: true }));
+      return true;
+    } catch (err) {
+      void err;
+      return false;
+    }
+  };
+
+  var api = async function (path, options) {
+    try {
+      return await rawApi(path, options);
+    } catch (err) {
+      if (!err || err.code !== "csrf_failed" || !options || !options.headers) throw err;
+      var refreshed = await refreshSession();
+      if (!refreshed) throw err;
+      var retryOptions = Object.assign({}, options, { headers: Object.assign({}, options.headers) });
+      retryOptions.headers["X-CSRF-Token"] = state.csrf;
+      return await rawApi(path, retryOptions);
+    }
   };
 
   var jsonInit = function (body) {
@@ -169,9 +210,10 @@
     return { id: o.id || "", name: String(o.name) };
   };
 
-  var upsertMember = function (m) {
+  var upsertMember = function (m, opts) {
     if (!m || !m.id) return;
     if (state.departed.has(m.id)) return;
+    var ownerAuthoritative = !!(opts && opts.ownerAuthoritative);
     var cur = state.members.get(m.id);
     if (!cur) {
       // online stays null when only inferred (a message sender), so the UI
@@ -188,7 +230,8 @@
     }
     if (m.name) cur.name = m.name;
     if (m.kind) cur.kind = m.kind;
-    if (Object.prototype.hasOwnProperty.call(m, "owner")) cur.owner = toOwner(m.owner);
+    if (ownerAuthoritative) cur.owner = toOwner(m.owner);
+    else if (Object.prototype.hasOwnProperty.call(m, "owner")) cur.owner = toOwner(m.owner);
     if (m.online === true || m.online === false) cur.online = m.online;
     if (typeof m.last_read_seq === "number") cur.last_read_seq = m.last_read_seq;
   };
@@ -220,13 +263,16 @@
   var addMessage = function (m) {
     if (!validMessage(m)) return false;
     if (state.messages.has(m.id)) return false;
-    var ckey = "";
-    if (m.client_id) {
-      ckey = clientKey(m);
-      if (state.clients.has(ckey)) return false;
-    }
     state.messages.set(m.id, m);
-    if (ckey) state.clients.set(ckey, m.id);
+    if (m.client_id) {
+      var ckey = clientKey(m);
+      state.clients.delete(ckey);
+      state.clients.set(ckey, m.id);
+      while (state.clients.size > MAX_CLIENT_IDS) {
+        var oldest = state.clients.keys().next().value;
+        state.clients.delete(oldest);
+      }
+    }
     if (m.from_id) upsertMember({ id: m.from_id, name: m.from, kind: m.from_kind });
     if (m.seq > state.maxSeq) state.maxSeq = m.seq;
     state.items.push({ kind: "message", message: m });
@@ -307,7 +353,7 @@
     if (!rep) return "";
     var text = snippet(rep.body, 120);
     if (text) return text;
-    if (rep.attachment && rep.attachment.name) return "📎 " + rep.attachment.name;
+    if (rep.attachment && rep.attachment.name) return "Attachment: " + rep.attachment.name;
     return "";
   };
 
@@ -375,19 +421,19 @@
       mainBkg: "#ccd0da",
       primaryColor: "#ccd0da",
       primaryTextColor: "#4c4f69",
-      primaryBorderColor: "#7287fd",
+      primaryBorderColor: "#1550c8",
       secondaryColor: "#e6e9ef",
       tertiaryColor: "#bcc0cc",
-      lineColor: "#8c8fa1",
+      lineColor: "#5c5f77",
       textColor: "#4c4f69",
-      nodeBorder: "#7287fd",
+      nodeBorder: "#1550c8",
       clusterBkg: "#e6e9ef",
-      clusterBorder: "#acb0be",
+      clusterBorder: "#6c6f85",
       edgeLabelBackground: "#eff1f5",
       noteBkgColor: "#df8e1d",
-      noteTextColor: "#4c4f69",
+      noteTextColor: "#181926",
       actorBkg: "#ccd0da",
-      actorBorder: "#7287fd",
+      actorBorder: "#1550c8",
       signalColor: "#4c4f69",
       labelBoxBkgColor: "#ccd0da",
       labelTextColor: "#4c4f69",
@@ -536,7 +582,62 @@
   var ZOOM_MIN = 1;
   var ZOOM_MAX = 3;
   var ZOOM_STEP = 0.25;
+  var MODAL_CONTROL_IDS = [
+    "diagram-close", "diagram-zoom-out", "diagram-zoom-in", "diagram-zoom-reset", "diagram-source-toggle"
+  ];
   var zoomState = { zoom: 1, x: 0, y: 0, drag: null };
+  var modalControls = function () {
+    var controls = MODAL_CONTROL_IDS.map(function (id) { return $(id); }).filter(function (node) {
+      return !!node && !node.disabled && !node.hidden;
+    });
+    var sourcePre = $("diagram-modal-source");
+    if (sourcePre && !sourcePre.hidden) controls.push(sourcePre);
+    return controls;
+  };
+  var isModalSourceTarget = function (target) {
+    if (!target) return false;
+    var sourcePre = $("diagram-modal-source");
+    if (!sourcePre) return false;
+    if (target === sourcePre) return true;
+    if (typeof sourcePre.contains === "function" && sourcePre.contains(target)) return true;
+    return !!(target.closest && target.closest(".diagram-source-modal"));
+  };
+  var triggerIdentity = function (trigger) {
+    if (!trigger || !trigger.getAttribute) return null;
+    return {
+      mid: trigger.getAttribute("data-mid") || "",
+      index: trigger.getAttribute("data-diagram-index") || "0"
+    };
+  };
+  var liveDiagramTrigger = function (identity) {
+    var feed = $("feed");
+    if (!feed || typeof feed.querySelectorAll !== "function") return null;
+    var nodes = feed.querySelectorAll(".mermaid-diagram");
+    if (identity) {
+      for (var i = 0; i < nodes.length; i++) {
+        var node = nodes[i];
+        if (!node || node.hidden) continue;
+        if ((node.getAttribute("data-mid") || "") === identity.mid &&
+            (node.getAttribute("data-diagram-index") || "0") === identity.index) {
+          return node;
+        }
+      }
+    }
+    for (var j = 0; j < nodes.length; j++) {
+      if (nodes[j] && !nodes[j].hidden) return nodes[j];
+    }
+    return null;
+  };
+  var syncModalSource = function (expanded) {
+    var sourcePre = $("diagram-modal-source");
+    if (sourcePre) sourcePre.hidden = !expanded;
+    var sourceBtn = $("diagram-source-toggle");
+    if (sourceBtn) {
+      sourceBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+      sourceBtn.setAttribute("aria-label", expanded ? "Hide Mermaid source" : "Show Mermaid source");
+      sourceBtn.setAttribute("title", expanded ? "Hide source" : "Show source");
+    }
+  };
 
   var paintZoom = function () {
     var zoom = $("diagram-zoom");
@@ -569,10 +670,17 @@
   };
 
   var restoreModalFocus = function () {
-    var trigger = state.modalTrigger;
+    var identity = state.modalTrigger;
     state.modalTrigger = null;
     state.modalSource = null;
-    if (trigger && typeof trigger.focus === "function") trigger.focus();
+    var target = liveDiagramTrigger(identity);
+    if (!target) {
+      var composer = $("chat-input");
+      var chatForm = $("chat-form");
+      if (composer && !composer.hidden && (!chatForm || !chatForm.hidden)) target = composer;
+    }
+    if (!target) target = $("members-toggle");
+    if (target && typeof target.focus === "function") target.focus();
   };
 
   var renderModalDiagram = function () {
@@ -580,6 +688,8 @@
     if (!canvas) return;
     var source = state.modalSource;
     if (!source) return;
+    var sourcePre = $("diagram-modal-source");
+    if (sourcePre) sourcePre.textContent = source;
     var key = currentTheme + "\n" + source;
     var showSvg = function (svg) {
       try { insertSvg(canvas, svg); } catch (err) { showMermaidFallback(canvas, source, err); }
@@ -599,16 +709,20 @@
     var overlay = $("diagram-modal");
     if (!overlay) return;
     state.modalSource = source;
-    state.modalTrigger = trigger || null;
+    state.modalTrigger = triggerIdentity(trigger);
     zoomState.zoom = 1;
     zoomState.x = 0;
     zoomState.y = 0;
     zoomState.drag = null;
     overlay.classList.remove("dragging");
-    overlay.hidden = false;
+    syncModalSource(false);
     renderModalDiagram();
+    setInert($("app"), true);
+    overlay.hidden = false;
     paintZoom();
-    if (typeof overlay.focus === "function") overlay.focus();
+    var closeBtn = $("diagram-close");
+    if (closeBtn && typeof closeBtn.focus === "function") closeBtn.focus();
+    else if (typeof overlay.focus === "function") overlay.focus();
   };
 
   var closeDiagramModal = function () {
@@ -617,6 +731,7 @@
     overlay.hidden = true;
     overlay.classList.remove("dragging");
     zoomState.drag = null;
+    setInert($("app"), false);
     restoreModalFocus();
   };
 
@@ -627,11 +742,14 @@
       if (ev.target === overlay) closeDiagramModal();
     });
     overlay.addEventListener("wheel", function (ev) {
+      if (isModalSourceTarget(ev.target)) return;
       if (ev.preventDefault) ev.preventDefault();
       stepZoom(ev.deltaY < 0 ? 1 : -1);
     }, { passive: false });
     overlay.addEventListener("pointerdown", function (ev) {
       if (ev.target === overlay || ev.button !== 0) return;
+      if (isModalSourceTarget(ev.target)) return;
+      if (ev.target && typeof ev.target.closest === "function" && ev.target.closest(".diagram-toolbar")) return;
       zoomState.drag = { x: ev.clientX, y: ev.clientY, left: zoomState.x, top: zoomState.y };
       overlay.classList.add("dragging");
       if (ev.preventDefault) ev.preventDefault();
@@ -649,13 +767,42 @@
     };
     window.addEventListener("pointerup", endDrag);
     window.addEventListener("pointercancel", endDrag);
+    var closeBtn = $("diagram-close");
+    if (closeBtn) closeBtn.addEventListener("click", closeDiagramModal);
+    var zoomOutBtn = $("diagram-zoom-out");
+    if (zoomOutBtn) zoomOutBtn.addEventListener("click", function () { stepZoom(-1); });
+    var zoomInBtn = $("diagram-zoom-in");
+    if (zoomInBtn) zoomInBtn.addEventListener("click", function () { stepZoom(1); });
+    var zoomResetBtn = $("diagram-zoom-reset");
+    if (zoomResetBtn) zoomResetBtn.addEventListener("click", function () { setZoom(1, false); });
+    var sourceBtn = $("diagram-source-toggle");
+    if (sourceBtn) sourceBtn.addEventListener("click", function () {
+      var sourcePre = $("diagram-modal-source");
+      var expanded = sourcePre ? sourcePre.hidden : false;
+      syncModalSource(expanded);
+    });
     document.addEventListener("keydown", function (ev) {
       if (!zoomOpen()) return;
+      if (ev.key === "Tab") {
+        var controls = modalControls();
+        if (!controls.length) {
+          if (ev.preventDefault) ev.preventDefault();
+          return;
+        }
+        var idx = controls.indexOf(document.activeElement);
+        var next;
+        if (ev.shiftKey) next = idx <= 0 ? controls.length - 1 : idx - 1;
+        else next = idx < 0 || idx === controls.length - 1 ? 0 : idx + 1;
+        if (ev.preventDefault) ev.preventDefault();
+        if (controls[next] && typeof controls[next].focus === "function") controls[next].focus();
+        return;
+      }
       if (ev.key === "Escape") {
         if (ev.preventDefault) ev.preventDefault();
         closeDiagramModal();
         return;
       }
+      if (isModalSourceTarget(ev.target)) return;
       var handled = true;
       switch (ev.key) {
         case "+": case "=": stepZoom(1); break;
@@ -672,13 +819,15 @@
     });
   };
 
-  var renderMermaidInto = function (viewport, source) {
+  var renderMermaidInto = function (viewport, source, mid, diagramIndex) {
     var key = currentTheme + "\n" + source;
     var showSvg = function (svg) {
       var btn = el("button", "mermaid-diagram");
       btn.type = "button";
       btn.setAttribute("aria-label", "Open Mermaid diagram");
       btn.setAttribute("title", "Open diagram");
+      btn.setAttribute("data-mid", mid || "");
+      btn.setAttribute("data-diagram-index", String(diagramIndex == null ? 0 : diagramIndex));
       try { insertSvg(btn, svg); } catch (err) { showMermaidFallback(viewport, source, err); return; }
       btn.addEventListener("click", function () { openDiagramModal(source, btn); });
       viewport.replaceChildren(btn);
@@ -694,7 +843,7 @@
     });
   };
 
-  var mermaidBlock = function (source) {
+  var mermaidBlock = function (source, mid, diagramIndex) {
     var figure = el("figure", "mermaid-block");
     var viewport = el("div", "mermaid-viewport");
     var sourcePre = el("pre", "mermaid-source", source);
@@ -719,7 +868,7 @@
     figure.appendChild(viewport);
     figure.appendChild(actions);
     figure.appendChild(sourcePre);
-    renderMermaidInto(viewport, source);
+    renderMermaidInto(viewport, source, mid, diagramIndex);
     return figure;
   };
 
@@ -954,7 +1103,12 @@
       }
       var table = tableStart(lines, i);
       if (table) {
+        var tableShell = el("div", "table-shell");
+        tableShell.appendChild(el("p", "table-scroll-hint", "Swipe sideways to see the full table."));
         var tableWrap = el("div", "table-wrap");
+        tableWrap.setAttribute("tabindex", "0");
+        tableWrap.setAttribute("role", "region");
+        tableWrap.setAttribute("aria-label", "Scrollable table");
         var tbl = el("table");
         var thead = el("thead");
         var headRow = el("tr");
@@ -987,13 +1141,14 @@
         }
         tbl.appendChild(tbody);
         tableWrap.appendChild(tbl);
-        container.appendChild(tableWrap);
+        tableShell.appendChild(tableWrap);
+        container.appendChild(tableShell);
         i = rowIdx;
         continue;
       }
       var heading = line.match(MD_HEADING);
       if (heading) {
-        var h = el("h" + heading[1].length);
+        var h = el("p", "md-heading md-h" + heading[1].length);
         renderInline(h, heading[2]);
         container.appendChild(h);
         i++;
@@ -1055,7 +1210,7 @@
     }
   };
 
-  var renderMessageBody = function (container, body) {
+  var renderMessageBody = function (container, body, mid) {
     var segments = parseMermaidSegments(body);
     var hasMermaid = false;
     for (var i = 0; i < segments.length; i++) {
@@ -1065,10 +1220,11 @@
       renderMarkdown(container, body);
       return false;
     }
+    var diagramIndex = 0;
     for (var j = 0; j < segments.length; j++) {
       var seg = segments[j];
       if (seg.kind === "mermaid") {
-        container.appendChild(mermaidBlock(seg.source));
+        container.appendChild(mermaidBlock(seg.source, mid, diagramIndex++));
         continue;
       }
       if (!seg.text) continue;
@@ -1204,7 +1360,7 @@
       wrap.appendChild(quote);
     }
     var body = el("div", "msg-body");
-    if (renderMessageBody(body, m.body || "")) {
+    if (renderMessageBody(body, m.body || "", m.id || "")) {
       wrap.classList.add("msg-mermaid");
       body.classList.add("has-mermaid");
     }
@@ -1232,17 +1388,172 @@
     return wrap;
   };
 
+  var retryHistory = function () {
+    state.historyError = false;
+    state.historyRequested = false;
+    renderFeed();
+    void refetchHistory();
+  };
+
+  var updateReadReceipts = function () {
+    var feed = $("feed");
+    if (!feed || typeof feed.querySelectorAll !== "function") return;
+    var nodes = feed.querySelectorAll(".msg");
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      var mid = node && node.getAttribute ? node.getAttribute("data-mid") : "";
+      var m = mid ? state.messages.get(mid) : null;
+      if (!m) continue;
+      var actionNodes = node.querySelectorAll(".msg-actions");
+      if (!actionNodes.length) continue;
+      var actions = actionNodes[0];
+      var receipt = readReceipt(m);
+      var receiptNodes = actions.querySelectorAll(".read-by");
+      var existing = receiptNodes.length ? receiptNodes[0] : null;
+      if (receipt) {
+        if (existing) {
+          if (existing.textContent !== receipt) existing.textContent = receipt;
+          existing.hidden = false;
+        } else {
+          actions.appendChild(el("span", "read-by", receipt));
+        }
+      } else if (existing) {
+        if (existing.parentNode && typeof existing.parentNode.removeChild === "function") {
+          existing.parentNode.removeChild(existing);
+        } else {
+          existing.hidden = true;
+          existing.textContent = "";
+        }
+      }
+    }
+  };
+
+  var nodeWithin = function (node, ancestor) {
+    var cur = node;
+    while (cur) {
+      if (cur === ancestor) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  };
+
+  var closestMessage = function (node, feed) {
+    var cur = node;
+    while (cur && cur !== feed) {
+      if (cur.className && String(cur.className).split(/\s+/).indexOf("msg") >= 0) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  };
+
+  var feedFocusableNodes = function (scope) {
+    var out = [];
+    if (!scope || typeof scope.querySelectorAll !== "function") return out;
+    var found = scope.querySelectorAll("button, a, input, textarea, select");
+    for (var i = 0; i < found.length; i++) out.push(found[i]);
+    var tables = scope.querySelectorAll(".table-wrap");
+    for (var j = 0; j < tables.length; j++) out.push(tables[j]);
+    return out;
+  };
+
+  var feedFocusKey = function (node) {
+    var tag = String(node.tagName || "").toUpperCase();
+    var cls = String(node.className || "");
+    var id = node.id || "";
+    var href = node.getAttribute ? (node.getAttribute("href") || "") : "";
+    var diagramIndex = node.getAttribute ? node.getAttribute("data-diagram-index") : null;
+    var text = "";
+    if (String(cls).split(/\s+/).indexOf("mermaid-diagram") < 0) {
+      text = String(node.textContent || "").trim().slice(0, 120);
+    }
+    return [tag, id, cls, href, diagramIndex === null ? "" : diagramIndex, text].join("|");
+  };
+
+  var captureFeedFocus = function (feed) {
+    var active = document.activeElement;
+    if (!feed || !active || active === feed || !nodeWithin(active, feed)) return null;
+    var msg = closestMessage(active, feed);
+    var scope = msg || feed;
+    var key = feedFocusKey(active);
+    var candidates = feedFocusableNodes(scope);
+    var ordinal = 0;
+    for (var i = 0; i < candidates.length; i++) {
+      if (candidates[i] === active) break;
+      if (feedFocusKey(candidates[i]) === key) ordinal += 1;
+    }
+    return {
+      mid: msg ? (msg.getAttribute("data-mid") || "") : "",
+      key: key,
+      ordinal: ordinal
+    };
+  };
+
+  var restoreFeedFocus = function (identity) {
+    if (!identity) return;
+    var feed = $("feed");
+    if (!feed) return;
+    var scope = feed;
+    if (identity.mid) {
+      var msgs = feed.querySelectorAll(".msg");
+      scope = null;
+      for (var i = 0; i < msgs.length; i++) {
+        if (msgs[i].getAttribute("data-mid") === identity.mid) {
+          scope = msgs[i];
+          break;
+        }
+      }
+    }
+    var target = null;
+    if (scope) {
+      var candidates = feedFocusableNodes(scope);
+      var seen = 0;
+      for (var j = 0; j < candidates.length; j++) {
+        if (feedFocusKey(candidates[j]) !== identity.key) continue;
+        if (seen === identity.ordinal) {
+          target = candidates[j];
+          break;
+        }
+        seen += 1;
+      }
+    }
+    if (!target) {
+      var composer = $("chat-input");
+      var chatForm = $("chat-form");
+      if (composer && !composer.hidden && (!chatForm || !chatForm.hidden)) target = composer;
+    }
+    if (!target) target = $("members-toggle");
+    if (target && typeof target.focus === "function") {
+      try {
+        target.focus({ preventScroll: true });
+      } catch (err) {
+        void err;
+        target.focus();
+      }
+    }
+  };
+
   var renderFeed = function () {
     var feed = $("feed");
     var atBottom = nearBottom(feed);
+    var focusIdentity = captureFeedFocus(feed);
     feed.replaceChildren();
     if (!state.items.length) {
-      var message = state.historyError
-        ? "Could not load room history. Check your connection and try again."
-        : (state.historyRequested ? "No messages yet. Say hello." : "Loading messages...");
-      var empty = el("p", "feed-empty", message);
-      empty.setAttribute("role", state.historyError ? "alert" : "status");
-      feed.appendChild(empty);
+      if (state.historyError) {
+        var errorBox = el("div", "feed-empty");
+        var errorText = el("p", "feed-error-text", "Could not load room history. Check your connection and try again.");
+        errorText.setAttribute("role", "alert");
+        errorBox.appendChild(errorText);
+        var retry = el("button", "retry-btn", "Retry");
+        retry.type = "button";
+        retry.addEventListener("click", function () { retryHistory(); });
+        errorBox.appendChild(retry);
+        feed.appendChild(errorBox);
+      } else {
+        var message = state.historyRequested ? "No messages yet. Say hello." : "Loading messages...";
+        var empty = el("p", "feed-empty", message);
+        empty.setAttribute("role", "status");
+        feed.appendChild(empty);
+      }
     }
     var prev = null;
     for (var i = 0; i < state.items.length; i++) {
@@ -1260,6 +1571,7 @@
       prev = m;
     }
     if (atBottom) feed.scrollTop = feed.scrollHeight;
+    restoreFeedFocus(focusIdentity);
     maybeAck();
   };
 
@@ -1366,12 +1678,15 @@
   };
 
   var leaveRoom = function () {
+    if (state.leaving) return;
     state.leaving = true;
-    var cleanup = function () {
+    api(API.leave, jsonInit({})).then(function () {
       teardownSession();
       showJoin();
-    };
-    api(API.leave, jsonInit({})).then(cleanup, cleanup);
+    }, function (err) {
+      state.leaving = false;
+      showLocalNotice("Leave failed: " + (err && err.message ? err.message : "unknown error"));
+    });
   };
 
   var stopPresenceTimers = function () {
@@ -1435,6 +1750,28 @@
     clearReplyTo();
     hideMentionMenu();
     clearMentionAlert();
+    if (document.body && document.body.classList) document.body.classList.remove("members-open");
+    var panel = $("members-panel");
+    if (panel) {
+      panel.removeAttribute("role");
+      panel.removeAttribute("aria-modal");
+      panel.removeAttribute("aria-labelledby");
+    }
+    setInert($("topbar"), false);
+    setInert($("chat"), false);
+    var membersToggle = $("members-toggle");
+    if (membersToggle) {
+      var mobileNow = typeof window.matchMedia === "function" && window.matchMedia("(max-width: 900px)").matches;
+      var expandedNow = mobileNow ? false : !document.body.classList.contains("members-hidden");
+      membersToggle.setAttribute("aria-expanded", expandedNow ? "true" : "false");
+      membersToggle.setAttribute("aria-label", expandedNow ? "Hide members" : "Show members");
+      membersToggle.setAttribute("title", expandedNow ? "Hide members" : "Show members");
+    }
+    var modal = $("diagram-modal");
+    if (modal && !modal.hidden) {
+      modal.hidden = true;
+      setInert($("app"), false);
+    }
     state.leaving = false;
   };
 
@@ -1463,6 +1800,7 @@
       opened = true;
       state.reconnectDelay = 750;
       connectionStatus("live", "live");
+      void refreshSession();
       maybeAck();
       refetchHistory();
       refreshSnapshot();
@@ -1633,11 +1971,11 @@
       else upsertMember(ev.member);
       renderMembers();
     } else if (ev.type === "owner") {
-      upsertMember(ev.member);
+      upsertMember(ev.member, { ownerAuthoritative: true });
       renderMembers();
     } else if (ev.type === "ack") {
       upsertMember(ev.member);
-      renderFeed();
+      updateReadReceipts();
     } else if (ev.type === "typing") {
       handleTypingEvent(ev);
     } else if (ev.type === "notice") {
@@ -1697,16 +2035,23 @@
       var data = await api(API.participants);
       var list = Array.isArray(data) ? data : (data && data.members);
       if (!Array.isArray(list)) return;
+      var mentionKey = function () {
+        return Array.from(state.members.values()).map(function (m) {
+          return m.id + "\u0000" + (m.name || "") + "\u0000" + (m.kind || "");
+        }).sort().join("\n");
+      };
+      var beforeMentions = mentionKey();
       var seen = Object.create(null);
       for (var i = 0; i < list.length; i++) {
-        upsertMember(list[i]);
+        upsertMember(list[i], { ownerAuthoritative: true });
         if (list[i] && list[i].id) seen[list[i].id] = true;
       }
       Array.from(state.members.keys()).forEach(function (id) {
         if (!seen[id]) removeMember(id);
       });
       renderMembers();
-      renderFeed();
+      if (mentionKey() !== beforeMentions) renderFeed();
+      else updateReadReceipts();
     } catch (err) {
       void err;
     }
@@ -1862,7 +2207,10 @@
     $("mention-menu").hidden = true;
     $("mention-menu").replaceChildren();
     var input = $("chat-input");
-    if (input && input.setAttribute) input.setAttribute("aria-expanded", "false");
+    if (input && input.setAttribute) {
+      input.setAttribute("aria-expanded", "false");
+      input.removeAttribute("aria-activedescendant");
+    }
   };
 
   var selectMention = function (member) {
@@ -1880,18 +2228,23 @@
 
   var renderMentionMenu = function () {
     var menu = $("mention-menu");
+    var input = $("chat-input");
     menu.replaceChildren();
     if (!state.mentionItems.length) {
       menu.hidden = true;
+      if (input && input.setAttribute) {
+        input.setAttribute("aria-expanded", "false");
+        input.removeAttribute("aria-activedescendant");
+      }
       return;
     }
     menu.hidden = false;
-    var input = $("chat-input");
     if (input && input.setAttribute) input.setAttribute("aria-expanded", "true");
     for (var i = 0; i < state.mentionItems.length; i++) {
       (function (member, idx) {
         var li = el("li", "mention-item" + (idx === state.mentionIndex ? " active" : ""));
         li.setAttribute("role", "option");
+        li.setAttribute("id", "mention-option-" + idx);
         li.setAttribute("aria-selected", idx === state.mentionIndex ? "true" : "false");
         li.appendChild(el("span", "mention-name", member.name));
         li.appendChild(kindBadge(member.kind));
@@ -1901,6 +2254,9 @@
         });
         menu.appendChild(li);
       })(state.mentionItems[i], i);
+    }
+    if (input && input.setAttribute) {
+      input.setAttribute("aria-activedescendant", "mention-option-" + state.mentionIndex);
     }
   };
 
@@ -2002,7 +2358,11 @@
       $("file-input").click();
     });
     $("file-input").addEventListener("change", handleFileSelection);
-    $("file-clear").addEventListener("click", clearPendingFile);
+    $("file-clear").addEventListener("click", function () {
+      clearPendingFile();
+      var attach = $("attach-btn");
+      if (attach && typeof attach.focus === "function") attach.focus();
+    });
     $("chat-form").addEventListener("submit", function (ev) {
       ev.preventDefault();
       sendMessage();
@@ -2037,7 +2397,11 @@
       maybeAck();
       sendHeartbeat();
     });
-    $("reply-cancel").addEventListener("click", clearReplyTo);
+    $("reply-cancel").addEventListener("click", function () {
+      clearReplyTo();
+      var input = $("chat-input");
+      if (input && typeof input.focus === "function") input.focus();
+    });
     var toggle = $("members-toggle");
     var readCookieValue = function (name) {
       if (typeof document.cookie !== "string") return "";
@@ -2052,7 +2416,9 @@
       if (typeof document.cookie !== "string") return;
       document.cookie = name + "=" + value + "; Path=/; Max-Age=" + maxAge + "; SameSite=Lax";
     };
+    var mobileQuery = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 900px)") : null;
     var isMobileLayout = function () {
+      if (mobileQuery && typeof mobileQuery.matches === "boolean") return mobileQuery.matches;
       return typeof window.matchMedia === "function" && window.matchMedia("(max-width: 900px)").matches;
     };
     var updateToggle = function (expanded) {
@@ -2063,19 +2429,49 @@
     var panelHidden = function () {
       return document.body.classList.contains("members-hidden");
     };
+    var setMembersModal = function (open) {
+      var panel = $("members-panel");
+      if (open) {
+        document.body.classList.add("members-open");
+        if (panel) {
+          panel.setAttribute("role", "dialog");
+          panel.setAttribute("aria-modal", "true");
+          panel.setAttribute("aria-labelledby", "members-title");
+        }
+        setInert($("topbar"), true);
+        setInert($("chat"), true);
+      } else {
+        document.body.classList.remove("members-open");
+        if (panel) {
+          panel.removeAttribute("role");
+          panel.removeAttribute("aria-modal");
+          panel.removeAttribute("aria-labelledby");
+        }
+        setInert($("topbar"), false);
+        setInert($("chat"), false);
+      }
+    };
+    var syncMembersToggle = function () {
+      updateToggle(isMobileLayout() ? document.body.classList.contains("members-open") : !panelHidden());
+    };
+    var openMobilePanel = function () {
+      setMembersModal(true);
+      updateToggle(true);
+      var closeBtn = $("members-close");
+      if (closeBtn && typeof closeBtn.focus === "function") closeBtn.focus();
+    };
     var closeMobilePanel = function () {
-      document.body.classList.remove("members-open");
-      updateToggle(false);
+      setMembersModal(false);
+      syncMembersToggle();
     };
     if (readCookieValue("atrium_members_hidden") === "1") {
       document.body.classList.add("members-hidden");
     }
-    updateToggle(isMobileLayout() ? document.body.classList.contains("members-open") : !panelHidden());
+    syncMembersToggle();
     toggle.addEventListener("click", function () {
       if (isMobileLayout()) {
-        var open = document.body.classList.toggle("members-open");
-        updateToggle(open);
-        if (open) $("members-close").focus();
+        if (document.body.classList.contains("members-open")) closeMobilePanel();
+        else openMobilePanel();
         return;
       }
       var hide = document.body.classList.toggle("members-hidden");
@@ -2093,11 +2489,35 @@
       toggle.focus();
     });
     document.addEventListener("keydown", function (ev) {
-      if (ev.key === "Escape" && isMobileLayout() && document.body.classList.contains("members-open")) {
+      if (!isMobileLayout() || !document.body.classList.contains("members-open")) return;
+      if (ev.key === "Escape") {
         closeMobilePanel();
         toggle.focus();
+        return;
       }
+      if (ev.key !== "Tab") return;
+      var controls = [$("members-close")].concat(Array.from($("members-list").querySelectorAll("button"))).filter(function (node) {
+        return !!node && !node.disabled && !node.hidden;
+      });
+      if (!controls.length) {
+        if (ev.preventDefault) ev.preventDefault();
+        return;
+      }
+      var idx = controls.indexOf(document.activeElement);
+      var next;
+      if (ev.shiftKey) next = idx <= 0 ? controls.length - 1 : idx - 1;
+      else next = idx < 0 || idx === controls.length - 1 ? 0 : idx + 1;
+      if (ev.preventDefault) ev.preventDefault();
+      if (controls[next] && typeof controls[next].focus === "function") controls[next].focus();
     });
+    var onLayoutChange = function () {
+      setMembersModal(false);
+      syncMembersToggle();
+    };
+    if (mobileQuery) {
+      if (typeof mobileQuery.addEventListener === "function") mobileQuery.addEventListener("change", onLayoutChange);
+      else if (typeof mobileQuery.addListener === "function") mobileQuery.addListener(onLayoutChange);
+    }
   };
 
   var showLocalNotice = function (text) {
@@ -2159,6 +2579,12 @@
     var file = state.pendingFile;
     if (!state.member || state.member.kind === "agent") return;
     if (!body && !file) return;
+    var bodyBytes = body.length;
+    if (typeof TextEncoder === "function") bodyBytes = new TextEncoder().encode(body).length;
+    if (bodyBytes > MAX_BODY_BYTES) {
+      showLocalNotice("Message is too large (max " + MAX_BODY_BYTES + " bytes).");
+      return;
+    }
     var payload = { body: body, client_id: newClientID() };
     if (state.replyTo && state.replyTo.id) payload.reply_to = state.replyTo.id;
     var options;

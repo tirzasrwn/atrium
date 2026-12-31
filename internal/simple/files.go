@@ -2,11 +2,13 @@ package simple
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"atrium/internal/model"
@@ -42,7 +44,7 @@ func (s *Service) blobPath(id string) string {
 }
 
 func (s *Service) removeBlob(id string) {
-	if id == "" {
+	if id == "" || strings.ContainsAny(id, `/\`) {
 		return
 	}
 	_ = os.Remove(s.blobPath(id))
@@ -52,7 +54,7 @@ func sanitizeFileName(name string) string {
 	name = strings.ReplaceAll(name, "\\", "/")
 	name = path.Base(name)
 	name = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return -1
 		}
 		return r
@@ -86,24 +88,63 @@ func (s *Service) replySnapshotLocked(replyTo string) (*ReplyRef, error) {
 				From:       parent.From,
 				FromKind:   parent.FromKind,
 				Body:       parent.Body,
-				Attachment: parent.Attachment,
+				Attachment: copyAttachment(parent.Attachment),
 			}, nil
 		}
 	}
 	return nil, model.E(model.CodeNotFound, "reply_to message not found")
 }
 
-func (s *Service) ensureBlobDirLocked() error {
-	if err := os.MkdirAll(s.blobDir, 0o700); err != nil {
+func (s *Service) ensureBlobDir() error {
+	if info, err := os.Lstat(s.blobDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("blob dir %s is not a regular directory", s.blobDir)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	var mkErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		mkErr = os.MkdirAll(s.blobDir, 0o700)
+		if !errors.Is(mkErr, os.ErrNotExist) {
+			break
+		}
+	}
+	if mkErr != nil {
+		return mkErr
+	}
+	if info, err := os.Lstat(s.blobDir); err != nil {
+		return err
+	} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("blob dir %s is not a regular directory", s.blobDir)
 	}
 	return os.Chmod(s.blobDir, 0o700)
 }
 
-func (s *Service) cleanupOrphanBlobsLocked() {
+func syncDirectory(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	errSync := d.Sync()
+	errClose := d.Close()
+	return errors.Join(errSync, errClose)
+}
+
+func (s *Service) cleanupOrphanBlobsLocked() error {
+	info, err := os.Lstat(s.blobDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("blob dir %s is not a regular directory", s.blobDir)
+	}
 	entries, err := os.ReadDir(s.blobDir)
 	if err != nil {
-		return
+		return err
 	}
 	keep := map[string]bool{}
 	for _, m := range s.history {
@@ -119,10 +160,47 @@ func (s *Service) cleanupOrphanBlobsLocked() {
 			_ = os.Remove(filepath.Join(s.blobDir, e.Name()))
 		}
 	}
+	return nil
+}
+
+// writeBlobFileFunc is replaceable in package tests for race/failure tests.
+var writeBlobFileFunc = writeBlobFile
+
+func writeBlobFile(dir, id string, data []byte) error {
+	if id == "" || strings.ContainsAny(id, `/\`) {
+		return fmt.Errorf("invalid blob id %q", id)
+	}
+	path := filepath.Join(dir, id)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	fail := func(err error) error {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	if err := syncDirectory(dir); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	return nil
 }
 
 // PostFileMessage validates and stores a message with one attachment. Body
 // (caption) is optional; the file must be non-empty and at most MaxFileBytes.
+// Blob I/O and state persistence happen outside Service.mu; a quota reservation
+// prevents concurrent uploads from exceeding the room limit.
 func (s *Service) PostFileMessage(member Member, body, clientID, replyTo, fileName string, data []byte) (Message, error) {
 	body = strings.TrimSpace(body)
 	if len(body) > maxBodyBytes {
@@ -142,23 +220,25 @@ func (s *Service) PostFileMessage(member Member, body, clientID, replyTo, fileNa
 	}
 	name := sanitizeFileName(fileName)
 	mimeType := http.DetectContentType(data)
+	n := int64(len(data))
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return Message{}, errRoomClosed()
 	}
-	st, ok := s.members[member.ID]
-	if !ok {
+	if _, ok := s.members[member.ID]; !ok {
+		s.mu.Unlock()
 		return Message{}, errNotMember()
 	}
 	if clientID != "" {
 		if prev, ok := s.idempotency[member.ID][clientID]; ok {
+			s.mu.Unlock()
 			return prev, nil
 		}
 	}
-	replyRef, err := s.replySnapshotLocked(replyTo)
-	if err != nil {
+	if _, err := s.replySnapshotLocked(replyTo); err != nil {
+		s.mu.Unlock()
 		return Message{}, err
 	}
 	var used int64
@@ -167,26 +247,78 @@ func (s *Service) PostFileMessage(member Member, body, clientID, replyTo, fileNa
 			used += m.Attachment.Size
 		}
 	}
-	if used+int64(len(data)) > int64(s.maxRoomFileBytes) {
+	if used+s.reservedFileBytes+n > int64(s.maxRoomFileBytes) {
+		s.mu.Unlock()
 		return Message{}, model.E(model.CodePayloadTooLarge, "room file storage is full (max %d bytes)", s.maxRoomFileBytes)
 	}
-	if err := s.ensureBlobDirLocked(); err != nil {
-		return Message{}, model.E(model.CodeInternal, "save file: %v", err)
-	}
 	id := newID("f_")
-	blob := s.blobPath(id)
-	f, err := os.OpenFile(blob, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	s.reservedFileBytes += n
+	s.mu.Unlock()
+
+	releaseReservation := func() {
+		s.mu.Lock()
+		s.reservedFileBytes -= n
+		if s.reservedFileBytes < 0 {
+			s.reservedFileBytes = 0
+		}
+		s.mu.Unlock()
+	}
+	failOutside := func(err error) (Message, error) {
+		releaseReservation()
+		s.removeBlob(id)
+		return Message{}, err
+	}
+
+	if err := s.ensureBlobDir(); err != nil {
+		return failOutside(model.E(model.CodeInternal, "save file: %v", err))
+	}
+	if err := writeBlobFileFunc(s.blobDir, id, data); err != nil {
+		return failOutside(model.E(model.CodeInternal, "save file: %v", err))
+	}
+
+	s.mu.Lock()
+	unlockAndRemove := func(err error) (Message, error) {
+		s.reservedFileBytes -= n
+		if s.reservedFileBytes < 0 {
+			s.reservedFileBytes = 0
+		}
+		s.mu.Unlock()
+		s.removeBlob(id)
+		return Message{}, err
+	}
+	if s.closed {
+		return unlockAndRemove(errRoomClosed())
+	}
+	st, ok := s.members[member.ID]
+	if !ok {
+		return unlockAndRemove(errNotMember())
+	}
+	if clientID != "" {
+		if prev, ok := s.idempotency[member.ID][clientID]; ok {
+			s.reservedFileBytes -= n
+			if s.reservedFileBytes < 0 {
+				s.reservedFileBytes = 0
+			}
+			s.mu.Unlock()
+			s.removeBlob(id)
+			return prev, nil
+		}
+	}
+	replyRef, err := s.replySnapshotLocked(replyTo)
 	if err != nil {
-		return Message{}, model.E(model.CodeInternal, "save file: %v", err)
+		return unlockAndRemove(err)
 	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(blob)
-		return Message{}, model.E(model.CodeInternal, "save file: %v", err)
+	var committedUsed int64
+	for _, m := range s.history {
+		if m.Attachment != nil {
+			committedUsed += m.Attachment.Size
+		}
 	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(blob)
-		return Message{}, model.E(model.CodeInternal, "save file: %v", err)
+	s.reservedFileBytes -= n
+	if committedUsed+s.reservedFileBytes+n > int64(s.maxRoomFileBytes) {
+		s.mu.Unlock()
+		s.removeBlob(id)
+		return Message{}, model.E(model.CodePayloadTooLarge, "room file storage is full (max %d bytes)", s.maxRoomFileBytes)
 	}
 	s.seq++
 	nowT := s.now()
@@ -201,7 +333,7 @@ func (s *Service) PostFileMessage(member Member, body, clientID, replyTo, fileNa
 		Attachment: &Attachment{
 			ID:   id,
 			Name: name,
-			Size: int64(len(data)),
+			Size: n,
 			MIME: mimeType,
 		},
 		ReplyTo:   replyRef,
@@ -221,12 +353,15 @@ func (s *Service) PostFileMessage(member Member, body, clientID, replyTo, fileNa
 	msgCopy := msg
 	s.publishLocked(Event{Type: EventMessage, Seq: msg.Seq, Message: &msgCopy})
 	s.bumpWaitersLocked()
-	_ = s.saveStateLocked()
+	s.markStateDirtyLocked()
+	s.mu.Unlock()
+	_ = s.flushState(false)
 	return msg, nil
 }
 
 // OpenAttachment returns metadata and an open file handle for an attachment
-// present in the room history.
+// present in the room history. Opening uses os.Root (no symlink traversal) and
+// verifies the blob is a regular file with the recorded size.
 func (s *Service) OpenAttachment(member Member, id string) (Attachment, *os.File, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -239,12 +374,51 @@ func (s *Service) OpenAttachment(member Member, id string) (Attachment, *os.File
 	for i := range s.history {
 		att := s.history[i].Attachment
 		if att != nil && att.ID == id {
-			f, err := os.Open(s.blobPath(att.ID))
+			if !attachmentIDPattern.MatchString(att.ID) {
+				return Attachment{}, nil, model.E(model.CodeNotFound, "file not found")
+			}
+			info, err := os.Lstat(s.blobDir)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
 					return Attachment{}, nil, model.E(model.CodeNotFound, "file not found")
 				}
 				return Attachment{}, nil, model.E(model.CodeInternal, "open file: %v", err)
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return Attachment{}, nil, model.E(model.CodeNotFound, "file not found")
+			}
+			root, err := os.OpenRoot(s.blobDir)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return Attachment{}, nil, model.E(model.CodeNotFound, "file not found")
+				}
+				return Attachment{}, nil, model.E(model.CodeInternal, "open file: %v", err)
+			}
+			f, err := root.Open(att.ID)
+			closeErr := root.Close()
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return Attachment{}, nil, model.E(model.CodeNotFound, "file not found")
+				}
+				// Symlink/path-escape or unsupported entry: treat as absent.
+				return Attachment{}, nil, model.E(model.CodeNotFound, "file not found")
+			}
+			if closeErr != nil {
+				_ = f.Close()
+				return Attachment{}, nil, model.E(model.CodeInternal, "open file: %v", closeErr)
+			}
+			st, err := f.Stat()
+			if err != nil {
+				_ = f.Close()
+				return Attachment{}, nil, model.E(model.CodeInternal, "open file: %v", err)
+			}
+			if !st.Mode().IsRegular() {
+				_ = f.Close()
+				return Attachment{}, nil, model.E(model.CodeNotFound, "file not found")
+			}
+			if st.Size() != att.Size {
+				_ = f.Close()
+				return Attachment{}, nil, model.E(model.CodeInternal, "file is corrupt")
 			}
 			return *att, f, nil
 		}

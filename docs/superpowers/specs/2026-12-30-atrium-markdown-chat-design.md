@@ -1,4 +1,4 @@
-# Atrium Markdown Chat — Design
+# Atrium Markdown Chat: Design
 
 > Ringkasan: Pesan chat di Web UI Atrium dirender sebagai Markdown subset yang aman
 > lewat renderer DOM custom (tanpa dependency, tanpa `innerHTML`, tanpa CDN). Semua
@@ -35,8 +35,13 @@ flowchart LR
 
 ## Non-goals
 
-- Bukan CommonMark/GFM penuh: tidak ada tabel, task list, gambar (`![alt](url)`),
+> **Update (2026-12-31):** GFM pipe tables are now supported after commit
+> `f2ecdeb` (`feat(web): render GFM pipe tables in markdown chat`); the
+> "tidak ada tabel" item below is superseded. README/SKILL document pipe tables.
+
+- Bukan CommonMark/GFM penuh: tidak ada task list, gambar (`![alt](url)`),
   footnote, raw HTML, syntax highlighting di code block, atau nested list kompleks.
+  (GFM pipe tables were added after this original design; see update above.)
 - Tidak ada live preview di composer; composer tetap textarea plain text.
 - Tidak ada server-side rendering; semua render di client seperti Mermaid sekarang.
 - Tidak mengubah format pesan, ukuran maksimal (16384 byte), atau endpoint API.
@@ -49,7 +54,7 @@ flowchart LR
 Blok:
 - Paragraf dipisahkan baris kosong; line break tunggal di dalam paragraf dipertahankan
   (`\n` → `<br>`), karena chat sering multi-baris.
-- Heading ATX `#` sampai `######`.
+- Heading ATX `#` sampai `######` dirender sebagai `<p class="md-heading md-hN">` (bukan elemen `h1`-`h6` dokumen) agar pesan tidak menyuntikkan heading `h1`/`h2` atau melompati level heading di feed.
 - List unordered (`-`, `*`, `+`) dan ordered (`1.`), satu level; item berurutan
   berdekatan digabung dalam satu `<ul>`/`<ol>`.
 - Blockquote (`>`), bisa multi-baris berurutan.
@@ -71,7 +76,7 @@ Inline:
 ### 2. Keamanan & renderer DOM
 
 - Renderer adalah parser kecil di `app.js` yang menghasilkan node DOM (`createElement`,
-  `createTextNode`, `appendChild`) — **tidak** memakai `innerHTML`/`insertAdjacentHTML`,
+  `createTextNode`, `appendChild`); **tidak** memakai `innerHTML`/`insertAdjacentHTML`,
   sehingga larangan di `simpleweb_test.go` tetap berlaku.
 - Raw HTML di pesan (mis. `<script>`, `<img onerror=...>`) selalu tampil sebagai teks
   biasa, tidak dieksekusi.
@@ -101,12 +106,14 @@ Inline:
 ### 4. Tampilan & aksesibilitas
 
 - Tambah style di `app.css` untuk elemen Markdown di dalam `.msg-body`: heading
-  (ukuran ringkas), paragraf, list (padding/marker), blockquote (border kiri),
-  inline code, code block (`pre` dengan scroll horizontal), link (warna aksen tema,
-  underline saat hover/focus), hr, strong/em/del.
+  (`<p class="md-heading md-hN">`, ukuran ringkas), paragraf, list (padding/marker),
+  blockquote (border kiri), inline code, code block (`pre` dengan scroll horizontal),
+  link (warna aksen tema, underline saat hover/focus), hr, strong/em/del.
 - Semua warna memakai token tema light/dark yang sudah ada (Catppuccin Latte/Macchiato).
 - Elemen semantik dipakai (`ul`/`ol`/`li`, `blockquote`, `pre`/`code`, `a`, `strong`,
-  `em`, `del`, `h1`–`h6`, `hr`) tanpa mengubah `aria-live` feed.
+  `em`, `del`, `hr`) tanpa mengubah `aria-live` feed; heading pesan dirender sebagai
+  `<p class="md-heading md-hN">` tanpa elemen heading dokumen (`h1`-`h6`), sehingga
+  tidak ada `h1`/`h2` yang disuntikkan atau level heading yang dilompati.
 - Code block dan link tetap terbaca di mobile; tidak boleh membuat overflow horizontal
   pada bubble (scroll di dalam `pre`).
 
@@ -149,7 +156,7 @@ Inline:
 - Test statik asset (`simpleweb_test.go`): forbidden patterns (`innerHTML`, dll) tetap
   tidak muncul; hint index.html ter-update; asset embed tetap match file on disk.
 - JS harness Node (`internal/simpleweb/testdata/app_harness.js`): kasus render Markdown
-  — paragraf + line break, bold/italic/strike/inline code, heading, list ordered/
+  : paragraf + line break, bold/italic/strike/inline code, heading, list ordered/
   unordered, blockquote, hr, fenced code block biasa, link valid vs scheme berbahaya,
   raw HTML tampil sebagai teks, mention ter-highlight di teks tetapi tidak di code,
   mermaid fence tetap memanggil jalur Mermaid, dan fence tak tertutup jadi teks.

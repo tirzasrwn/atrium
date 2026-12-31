@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net"
 	"net/url"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +17,7 @@ import (
 
 const (
 	startTimeout = 15 * time.Second
+	postURLGrace = 250 * time.Millisecond
 	maxLogBytes  = 8 << 10
 )
 
@@ -62,17 +65,66 @@ func argsFor(name, localURL string) ([]string, error) {
 	}
 }
 
-// Start launches the named tunnel helper (cloudflared or tailscale) and waits
-// for it to report a public https:// URL on stdout or stderr. On success, stop
+// Process is a running tunnel helper and its lifecycle signals.
+type Process struct {
+	URL string
+
+	cmd      *exec.Cmd
+	done     chan struct{}
+	mu       sync.Mutex
+	waitErr  error
+	stopOnce sync.Once
+}
+
+// Done is closed when the helper process exits.
+func (p *Process) Done() <-chan struct{} { return p.done }
+
+// WaitErr returns the helper exit error after Done is closed.
+func (p *Process) WaitErr() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.waitErr
+}
+
+// Stop terminates the helper process group and waits for it to exit. It is
+// idempotent.
+func (p *Process) Stop() {
+	if p == nil {
+		return
+	}
+	p.stopOnce.Do(func() {
+		select {
+		case <-p.done:
+			return
+		default:
+		}
+		killProcessGroup(p.cmd)
+		<-p.done
+	})
+}
+
+// Start launches the named tunnel helper (cloudflared or tailscale), waits for
+// it to report a public https:// URL from a known tunnel domain, verifies it
+// stays running briefly, and returns the process handle. On success, Stop
 // terminates the process and waits for it to exit.
 func Start(ctx context.Context, name, localURL string) (publicURL string, stop func(), err error) {
-	args, err := argsFor(name, localURL)
+	p, err := StartProcess(ctx, name, localURL)
 	if err != nil {
 		return "", nil, err
 	}
+	return p.URL, p.Stop, nil
+}
+
+// StartProcess is Start with an explicit process handle exposing Done/WaitErr
+// so callers can monitor unexpected helper exits after startup.
+func StartProcess(ctx context.Context, name, localURL string) (*Process, error) {
+	args, err := argsFor(name, localURL)
+	if err != nil {
+		return nil, err
+	}
 	bin, err := helperBinary(name)
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 
 	cmd := exec.CommandContext(ctx, bin, args...)
@@ -83,26 +135,21 @@ func Start(ctx context.Context, name, localURL string) (publicURL string, stop f
 	cmd.Stderr = &streamWriter{lines: lines, stream: 2}
 
 	if err := cmd.Start(); err != nil {
-		return "", nil, fmt.Errorf("start %s: %w", name, err)
+		return nil, fmt.Errorf("start %s: %w", name, err)
 	}
 
-	waitCh := make(chan struct{})
-	var waitErr error
+	p := &Process{cmd: cmd, done: make(chan struct{})}
 	go func() {
-		waitErr = cmd.Wait()
-		close(waitCh)
+		err := cmd.Wait()
+		p.mu.Lock()
+		p.waitErr = err
+		p.mu.Unlock()
+		close(p.done)
 	}()
 
-	var once sync.Once
-	stop = func() {
-		once.Do(func() {
-			killProcessGroup(cmd)
-			<-waitCh
-		})
-	}
 	abort := func() {
 		killProcessGroup(cmd)
-		<-waitCh
+		<-p.done
 	}
 
 	timer := time.NewTimer(startTimeout)
@@ -111,26 +158,110 @@ func Start(ctx context.Context, name, localURL string) (publicURL string, stop f
 	for {
 		select {
 		case u := <-lines.urlCh:
-			return u, stop, nil
-		case <-waitCh:
+			// Do not accept a helper that prints a URL and immediately dies.
+			grace := time.NewTimer(postURLGrace)
+			select {
+			case <-p.done:
+				grace.Stop()
+				return nil, fmt.Errorf("%s exited immediately after reporting %s: %v%s", name, u, p.WaitErr(), lines.outputSuffix())
+			case <-ctx.Done():
+				grace.Stop()
+				abort()
+				return nil, fmt.Errorf("%s cancelled while confirming public URL: %w", name, ctx.Err())
+			case <-timer.C:
+				grace.Stop()
+				abort()
+				return nil, fmt.Errorf("%s did not remain running after reporting %s within %s%s", name, u, startTimeout, lines.outputSuffix())
+			case <-grace.C:
+				grace.Stop()
+				select {
+				case <-p.done:
+					return nil, fmt.Errorf("%s exited immediately after reporting %s: %v%s", name, u, p.WaitErr(), lines.outputSuffix())
+				default:
+				}
+				p.URL = u
+				return p, nil
+			}
+		case <-p.done:
 			// cmd.Wait has returned, so os/exec copy goroutines are done and
 			// all output has been processed by the writers.
 			lines.flush()
 			if u, ok := lines.firstURL(); ok {
-				return u, stop, nil
+				return nil, fmt.Errorf("%s exited immediately after reporting %s: %v%s", name, u, p.WaitErr(), lines.outputSuffix())
 			}
-			if waitErr != nil {
-				return "", nil, fmt.Errorf("%s exited before reporting a public URL: %v%s", name, waitErr, lines.outputSuffix())
+			if err := p.WaitErr(); err != nil {
+				return nil, fmt.Errorf("%s exited before reporting a public URL: %v%s", name, err, lines.outputSuffix())
 			}
-			return "", nil, fmt.Errorf("%s exited before reporting a public URL%s", name, lines.outputSuffix())
+			return nil, fmt.Errorf("%s exited before reporting a public URL%s", name, lines.outputSuffix())
 		case <-ctx.Done():
 			abort()
-			return "", nil, fmt.Errorf("%s cancelled while waiting for public URL: %w", name, ctx.Err())
+			return nil, fmt.Errorf("%s cancelled while waiting for public URL: %w", name, ctx.Err())
 		case <-timer.C:
 			abort()
-			return "", nil, fmt.Errorf("%s did not report a public https:// URL within %s%s", name, startTimeout, lines.outputSuffix())
+			return nil, fmt.Errorf("%s did not report a public https:// URL within %s%s", name, startTimeout, lines.outputSuffix())
 		}
 	}
+}
+
+// NormalizePublicURL validates and normalizes a public base URL as a bare
+// HTTPS origin: scheme https, non-empty host, no userinfo/query/fragment, and
+// only an empty or "/" path. Default port 443 is removed and host casing is
+// normalized. It returns scheme://host[:port] with no trailing slash.
+func NormalizePublicURL(raw string) (string, error) {
+	if strings.ContainsAny(raw, "\r\n\t") {
+		return "", fmt.Errorf("public URL must not contain control characters")
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", fmt.Errorf("public URL is empty")
+	}
+	if strings.ContainsAny(s, "?#") {
+		return "", fmt.Errorf("public URL must be a bare https:// host origin without query or fragment")
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return "", fmt.Errorf("invalid public URL: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return "", fmt.Errorf("public URL must use https:// scheme")
+	}
+	if u.Opaque != "" || u.User != nil {
+		return "", fmt.Errorf("public URL must not contain userinfo or an opaque path")
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return "", fmt.Errorf("public URL must include a host")
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return "", fmt.Errorf("public URL has an empty port")
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", fmt.Errorf("public URL must not contain a path")
+	}
+	if u.RawPath != "" && u.RawPath != "/" {
+		return "", fmt.Errorf("public URL must not contain an escaped path")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" || strings.ContainsAny(host, "%/\\") {
+		return "", fmt.Errorf("public URL has an invalid host")
+	}
+	port := u.Port()
+	if port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return "", fmt.Errorf("public URL has an invalid port")
+		}
+		if n == 443 {
+			port = ""
+		}
+	}
+	authority := host
+	if strings.Contains(host, ":") {
+		authority = "[" + host + "]"
+	}
+	if port != "" {
+		authority = net.JoinHostPort(host, port)
+	}
+	return "https://" + authority, nil
 }
 
 type streamWriter struct {
@@ -271,26 +402,21 @@ func isIgnoredHost(host string) bool {
 }
 
 func extractURL(line string) (string, bool) {
-	fallback := ""
 	for _, raw := range urlPattern.FindAllString(line, -1) {
 		u := strings.TrimRight(raw, ".,;:!?)]}")
-		parsed, err := url.Parse(u)
-		if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
+		normalized, err := NormalizePublicURL(u)
+		if err != nil {
+			continue
+		}
+		parsed, err := url.Parse(normalized)
+		if err != nil {
 			continue
 		}
 		host := parsed.Hostname()
-		if host == "" || isIgnoredHost(host) {
+		if host == "" || isIgnoredHost(host) || !isTunnelHost(host) {
 			continue
 		}
-		if isTunnelHost(host) {
-			return u, true
-		}
-		if fallback == "" {
-			fallback = u
-		}
-	}
-	if fallback != "" {
-		return fallback, true
+		return normalized, true
 	}
 	return "", false
 }

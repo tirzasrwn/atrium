@@ -332,7 +332,7 @@ func TestSSEFallbackHeadersAgentBacklogAndLive(t *testing.T) {
 	if got := resp.Header.Get("Content-Type"); got != "text/event-stream" {
 		t.Fatalf("sse content-type %q", got)
 	}
-	if resp.Header.Get("Cache-Control") != "no-cache" || resp.Header.Get("Connection") != "keep-alive" || resp.Header.Get("X-Accel-Buffering") != "no" {
+	if resp.Header.Get("Cache-Control") != "no-store" || resp.Header.Get("Connection") != "keep-alive" || resp.Header.Get("X-Accel-Buffering") != "no" {
 		t.Fatalf("sse headers: %+v", resp.Header)
 	}
 	ev := sseReadEvent(t, reader)

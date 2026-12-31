@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -31,13 +33,54 @@ type File struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
-// Load reads the room file at path. A missing file returns (nil, false, nil).
-// Corrupt or incomplete files return an error naming the path.
-func Load(path string) (*File, bool, error) {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, false, nil
+var safeRoomID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+func validateFile(path string, f *File) error {
+	if f.RoomID == "" || f.RoomName == "" || f.HumanToken == "" || f.AgentToken == "" || f.CreatedAt.IsZero() {
+		return fmt.Errorf("roomstate: malformed room file %s: missing required fields", path)
 	}
+	if !safeRoomID.MatchString(f.RoomID) {
+		return fmt.Errorf("roomstate: malformed room file %s: unsafe room_id %q", path, f.RoomID)
+	}
+	return nil
+}
+
+// Load reads the room file at path. A missing file returns (nil, false, nil).
+// Corrupt or incomplete files return an error naming the path. Symlinks and
+// non-regular files are rejected via os.Root (no final-component symlink
+// traversal), and loose permissions are hardened to 0600 on the opened fd.
+func Load(path string) (*File, bool, error) {
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("roomstate: load %s: %w", path, err)
+	}
+	fh, openErr := root.Open(base)
+	_ = root.Close()
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("roomstate: load %s: %s is not a regular file or cannot be opened: %v", path, path, openErr)
+	}
+	defer fh.Close()
+	info, err := fh.Stat()
+	if err != nil {
+		return nil, false, fmt.Errorf("roomstate: load %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("roomstate: load %s: %s is not a regular file", path, path)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		if err := fh.Chmod(FilePerm); err != nil {
+			return nil, false, fmt.Errorf("roomstate: chmod %s: %w", path, err)
+		}
+	}
+	data, err := io.ReadAll(fh)
 	if err != nil {
 		return nil, false, fmt.Errorf("roomstate: load %s: %w", path, err)
 	}
@@ -45,8 +88,8 @@ func Load(path string) (*File, bool, error) {
 	if err := json.Unmarshal(data, &f); err != nil {
 		return nil, false, fmt.Errorf("roomstate: parse %s: %w", path, err)
 	}
-	if f.RoomID == "" || f.RoomName == "" || f.HumanToken == "" || f.AgentToken == "" || f.CreatedAt.IsZero() {
-		return nil, false, fmt.Errorf("roomstate: malformed room file %s: missing required fields", path)
+	if err := validateFile(path, &f); err != nil {
+		return nil, false, err
 	}
 	return &f, true, nil
 }
@@ -56,6 +99,9 @@ func Load(path string) (*File, bool, error) {
 func Save(path string, f *File) error {
 	if f == nil {
 		return fmt.Errorf("roomstate: save %s: nil file", path)
+	}
+	if err := validateFile(path, f); err != nil {
+		return err
 	}
 	dir := filepath.Dir(path)
 	if err := mkdirAllPrivate(dir); err != nil {

@@ -67,7 +67,7 @@ func (s *Server) authenticate(r *http.Request) (requestor, error) {
 // the HTTP layer stores no CSRF state; the cookie itself is HttpOnly and
 // never reaches page JS, while the derived token does.
 func (s *Server) csrfFor(sessionToken string) string {
-	mac := hmac.New(sha256.New, []byte(s.csrfSecret))
+	mac := hmac.New(sha256.New, s.csrfSecret)
 	mac.Write([]byte(sessionToken))
 	return hex.EncodeToString(mac.Sum(nil))[:32]
 }
@@ -84,6 +84,20 @@ func (s *Server) checkUIWrite(r *http.Request, q requestor) error {
 	got := r.Header.Get("X-CSRF-Token")
 	if got == "" || q.csrf == "" || subtle.ConstantTimeCompare([]byte(got), []byte(q.csrf)) != 1 {
 		return model.E(model.CodeCSRFFailed, "csrf token missing or invalid")
+	}
+	return nil
+}
+
+// checkJoinOrigin rejects cross-site browser joins while leaving non-browser
+// clients (which omit Origin/Sec-Fetch-Site) usable.
+func (s *Server) checkJoinOrigin(r *http.Request) error {
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if err := s.checkOrigin(r); err != nil {
+			return err
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return model.E(model.CodeOriginNotAllow, "origin not allowed")
 	}
 	return nil
 }

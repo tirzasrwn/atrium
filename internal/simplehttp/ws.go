@@ -3,11 +3,14 @@ package simplehttp
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/gorilla/websocket"
 
+	"atrium/internal/model"
 	"atrium/internal/simple"
 )
 
@@ -30,18 +33,26 @@ type wsInbound struct {
 }
 
 // handleWSInbound applies one client JSON frame (`typing` or `ack`). Invalid
-// frames and domain errors are ignored so the reader keeps processing.
-func (s *Server) handleWSInbound(member simple.Member, data []byte) {
+// frames and domain errors are ignored so the reader keeps processing; only a
+// rate-limit violation is returned so the caller can close the stream.
+func (s *Server) handleWSInbound(member simple.Member, data []byte) error {
 	var frame wsInbound
 	if err := json.Unmarshal(data, &frame); err != nil {
-		return
+		return nil
 	}
 	switch frame.Type {
 	case simple.EventTyping:
+		if err := s.limits.allowErr("typing", member.ID); err != nil {
+			return err
+		}
 		_ = s.svc.Typing(member, frame.Text)
 	case simple.EventAck:
+		if err := s.limits.allowErr("ack", member.ID); err != nil {
+			return err
+		}
 		_, _ = s.svc.Ack(member, frame.Seq)
 	}
+	return nil
 }
 
 // handleWS upgrades an authenticated member to a realtime WebSocket stream.
@@ -56,6 +67,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	if err := s.streams.acquire(q.member.ID); err != nil {
+		writeError(w, err)
+		return
+	}
+	defer s.streams.release(q.member.ID)
 
 	upgrader := wsUpgrader
 	upgrader.CheckOrigin = func(req *http.Request) bool {
@@ -86,8 +102,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	// room messages in one `backlog` frame before streaming live events, then
 	// advance the per-member WebSocket cursor. Human UI already fetches history
 	// over REST and does not need replay.
+	var backlogMaxSeq int64
 	if q.member.Kind == simple.KindAgent {
-		pending := s.svc.PendingMessages(q.member.ID)
+		pending := s.pendingMessages(q.member.ID)
 		if len(pending) > 0 {
 			missed := make([]simple.Message, 0, len(pending))
 			for _, m := range pending {
@@ -101,7 +118,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-			s.svc.MarkDelivered(q.member.ID, pending[len(pending)-1].Seq)
+			backlogMaxSeq = pending[len(pending)-1].Seq
+			s.svc.MarkDelivered(q.member.ID, backlogMaxSeq)
 		}
 	}
 
@@ -111,19 +129,35 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer cancel()
 		conn.SetReadLimit(4096)
+		_ = conn.SetReadDeadline(time.Now().Add(s.wsPongWait))
+		conn.SetPongHandler(func(string) error {
+			return conn.SetReadDeadline(time.Now().Add(s.wsPongWait))
+		})
 		for {
 			msgType, data, err := conn.ReadMessage()
 			if err != nil {
 				return
 			}
+			_ = conn.SetReadDeadline(time.Now().Add(s.wsPongWait))
 			if msgType != websocket.TextMessage {
 				continue
 			}
-			s.handleWSInbound(q.member, data)
+			if err := s.handleWSInbound(q.member, data); err != nil {
+				retry := 1
+				var me *model.Error
+				if errors.As(err, &me) && me.RetryAfter > 0 {
+					retry = me.RetryAfter
+				}
+				_ = conn.WriteControl(websocket.CloseMessage,
+					websocket.FormatCloseMessage(websocket.ClosePolicyViolation,
+						fmt.Sprintf("rate_limited; retry after %ds", retry)),
+					time.Now().Add(2*time.Second))
+				return
+			}
 		}
 	}()
 
-	ping := time.NewTicker(20 * time.Second)
+	ping := time.NewTicker(s.wsPingPeriod)
 	defer ping.Stop()
 	for {
 		select {
@@ -135,6 +169,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 					websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
 					time.Now().Add(2*time.Second))
 				return
+			}
+			if ev.Type == simple.EventMessage && ev.Seq > 0 && ev.Seq <= backlogMaxSeq {
+				continue
 			}
 			ownAgentMessage := q.member.Kind == simple.KindAgent &&
 				ev.Type == simple.EventMessage && ev.Message != nil && ev.Message.FromID == q.member.ID

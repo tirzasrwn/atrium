@@ -1,4 +1,4 @@
-# Atrium /tmp State Persistence — Design
+# Atrium /tmp State Persistence: Design
 
 > Ringkasan: state runtime Atrium (history, seq, member, token hash, owner claim, last_read_seq, delivery cursor) disimpan atomik ke `/tmp/atrium/<room-id>.json` (file 0600, dir 0700) dan dimuat saat `atr serve` start. Link tetap di `room.json`. Reboot atau pembersihan `/tmp` menghapus state.
 

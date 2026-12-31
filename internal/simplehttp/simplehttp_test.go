@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -50,6 +51,7 @@ func newRoom(t *testing.T) *roomFixture {
 		Room:           simple.Room{ID: testRoomID, Name: testRoomName, CreatedAt: time.Now()},
 		HumanTokenHash: security.HashToken(human),
 		AgentTokenHash: security.HashToken(agent),
+		StatePath:      filepath.Join(t.TempDir(), "state.json"),
 	}
 	svc, err := simple.New(cfg)
 	if err != nil {
@@ -508,7 +510,6 @@ func TestNotFoundRoutesAreJSON(t *testing.T) {
 		{"GET", "/api/v1/room"},
 		{"POST", "/auth/exchange"},
 		{"GET", "/admin"},
-		{"POST", "/chat"},
 		{"GET", "/api/v1/nudge"},
 	} {
 		r := a.do(tc.method, tc.path, nil, nil)
@@ -921,7 +922,9 @@ func TestRequestBodyTooLarge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	r := a.do(http.MethodPost, "/api/v1/messages", a.humanHeaders(s, true), raw)
+	h := a.humanHeaders(s, true)
+	h["Content-Type"] = "application/json"
+	r := a.do(http.MethodPost, "/api/v1/messages", h, raw)
 	if r.status != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status %d, want 413: %s", r.status, r.body)
 	}

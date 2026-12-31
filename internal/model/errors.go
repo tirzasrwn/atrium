@@ -6,33 +6,36 @@ import (
 )
 
 const (
-	CodeBadRequest      = "bad_request"
-	CodeUnauthorized    = "unauthorized"
-	CodeInvalidLink     = "invalid_link"
-	CodeInvalidToken    = "invalid_token"
-	CodeTokenExpired    = "token_expired"
-	CodeTokenUsed       = "token_used"
-	CodeForbidden       = "forbidden"
-	CodeAdminOnly       = "admin_only"
-	CodeOriginNotAllow  = "origin_not_allowed"
-	CodeCSRFFailed      = "csrf_failed"
-	CodeNotFound        = "not_found"
-	CodeNameTaken       = "name_taken"
-	CodeOwnerNotClaimed = "owner_not_claimed"
-	CodeOwnerMismatch   = "owner_mismatch"
-	CodeConflict        = "conflict"
-	CodePayloadTooLarge = "payload_too_large"
-	CodeSecretDetected  = "secret_detected"
-	CodeRoomPaused      = "room_paused"
-	CodeThreadPaused    = "thread_paused"
-	CodeMuted           = "muted"
-	CodeRateLimited     = "rate_limited"
-	CodeReplyLimit      = "reply_limit"
-	CodeInvalidState    = "invalid_state"
-	CodeInvalidStatus   = "invalid_status"
-	CodeInvalidType     = "invalid_type"
-	CodeStatusForbidden = "status_forbidden"
-	CodeInternal        = "internal"
+	CodeBadRequest           = "bad_request"
+	CodeUnauthorized         = "unauthorized"
+	CodeInvalidLink          = "invalid_link"
+	CodeInvalidToken         = "invalid_token"
+	CodeTokenExpired         = "token_expired"
+	CodeTokenUsed            = "token_used"
+	CodeForbidden            = "forbidden"
+	CodeAdminOnly            = "admin_only"
+	CodeOriginNotAllow       = "origin_not_allowed"
+	CodeCSRFFailed           = "csrf_failed"
+	CodeNotFound             = "not_found"
+	CodeNameTaken            = "name_taken"
+	CodeOwnerNotClaimed      = "owner_not_claimed"
+	CodeOwnerMismatch        = "owner_mismatch"
+	CodeConflict             = "conflict"
+	CodePayloadTooLarge      = "payload_too_large"
+	CodeUnsupportedMediaType = "unsupported_media_type"
+	CodeRequestTimeout       = "request_timeout"
+	CodeMethodNotAllowed     = "method_not_allowed"
+	CodeSecretDetected       = "secret_detected"
+	CodeRoomPaused           = "room_paused"
+	CodeThreadPaused         = "thread_paused"
+	CodeMuted                = "muted"
+	CodeRateLimited          = "rate_limited"
+	CodeReplyLimit           = "reply_limit"
+	CodeInvalidState         = "invalid_state"
+	CodeInvalidStatus        = "invalid_status"
+	CodeInvalidType          = "invalid_type"
+	CodeStatusForbidden      = "status_forbidden"
+	CodeInternal             = "internal"
 )
 
 type Error struct {
@@ -74,6 +77,12 @@ func StatusForCode(code string) int {
 		return http.StatusConflict
 	case CodePayloadTooLarge:
 		return http.StatusRequestEntityTooLarge
+	case CodeUnsupportedMediaType:
+		return http.StatusUnsupportedMediaType
+	case CodeRequestTimeout:
+		return http.StatusRequestTimeout
+	case CodeMethodNotAllowed:
+		return http.StatusMethodNotAllowed
 	case CodeSecretDetected:
 		return http.StatusUnprocessableEntity
 	case CodeRoomPaused, CodeThreadPaused:
