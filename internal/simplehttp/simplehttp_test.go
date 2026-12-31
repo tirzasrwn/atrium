@@ -508,7 +508,6 @@ func TestNotFoundRoutesAreJSON(t *testing.T) {
 		{"GET", "/api/v1/room"},
 		{"POST", "/auth/exchange"},
 		{"GET", "/admin"},
-		{"POST", "/chat"},
 		{"GET", "/api/v1/nudge"},
 	} {
 		r := a.do(tc.method, tc.path, nil, nil)

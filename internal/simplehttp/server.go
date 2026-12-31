@@ -96,6 +96,12 @@ type Server struct {
 	sseWriteTimeout      time.Duration
 	sseHeartbeatInterval time.Duration
 	pendingFn            func(memberID string) []simple.Message
+	routeInfo            []httpRoute
+}
+
+type httpRoute struct {
+	method  string
+	pattern string
 }
 
 func (s *Server) pendingMessages(memberID string) []simple.Message {
@@ -170,39 +176,98 @@ func (s *Server) Handler() http.Handler {
 	return s.securityHeaders(s.cacheHeaders(s.mux))
 }
 
+func (s *Server) route(pattern string, h http.HandlerFunc) {
+	s.mux.HandleFunc(pattern, h)
+	method, path, ok := strings.Cut(pattern, " ")
+	if ok {
+		s.routeInfo = append(s.routeInfo, httpRoute{method: method, pattern: path})
+	}
+}
+
 func (s *Server) routes() {
-	m := s.mux
+	s.route("GET /chat", s.handleChat)
+	s.route("GET /agent", s.handleAgent)
+	s.route("GET /skill.md", s.handleSkill)
+	s.route("GET /healthz", s.handleHealthz)
+	s.route("GET /app.js", s.handleAppJS)
+	s.route("GET /app.css", s.handleAppCSS)
+	s.route("GET /app-font.woff2", s.handleAppFont)
+	s.route("GET /app-mermaid.js", s.handleAppMermaid)
 
-	m.HandleFunc("GET /chat", s.handleChat)
-	m.HandleFunc("GET /agent", s.handleAgent)
-	m.HandleFunc("GET /skill.md", s.handleSkill)
-	m.HandleFunc("GET /healthz", s.handleHealthz)
-	m.HandleFunc("GET /app.js", s.handleAppJS)
-	m.HandleFunc("GET /app.css", s.handleAppCSS)
-	m.HandleFunc("GET /app-font.woff2", s.handleAppFont)
-	m.HandleFunc("GET /app-mermaid.js", s.handleAppMermaid)
+	s.route("POST /api/v1/join", s.handleJoin)
+	s.route("GET /api/v1/auth/session", s.handleSession)
+	s.route("GET /api/v1/messages", s.handleListMessages)
+	s.route("POST /api/v1/messages", s.handlePostMessage)
+	s.route("GET /api/v1/files/{id}", s.handleGetFile)
+	s.route("GET /api/v1/ws", s.handleWS)
+	s.route("GET /api/v1/events", s.handleEvents)
+	s.route("GET /api/v1/wait", s.handleWait)
+	s.route("POST /api/v1/heartbeat", s.handleHeartbeat)
+	s.route("POST /api/v1/typing", s.handleTyping)
+	s.route("POST /api/v1/ack", s.handleAck)
+	s.route("GET /api/v1/participants", s.handleParticipants)
+	s.route("POST /api/v1/participants/{id}/kick", s.handleKick)
+	s.route("POST /api/v1/participants/{id}/claim", s.handleClaim)
+	s.route("POST /api/v1/leave", s.handleLeave)
 
-	m.HandleFunc("POST /api/v1/join", s.handleJoin)
-	m.HandleFunc("GET /api/v1/auth/session", s.handleSession)
-	m.HandleFunc("GET /api/v1/messages", s.handleListMessages)
-	m.HandleFunc("POST /api/v1/messages", s.handlePostMessage)
-	m.HandleFunc("GET /api/v1/files/{id}", s.handleGetFile)
-	m.HandleFunc("GET /api/v1/ws", s.handleWS)
-	m.HandleFunc("GET /api/v1/events", s.handleEvents)
-	m.HandleFunc("GET /api/v1/wait", s.handleWait)
-	m.HandleFunc("POST /api/v1/heartbeat", s.handleHeartbeat)
-	m.HandleFunc("POST /api/v1/typing", s.handleTyping)
-	m.HandleFunc("POST /api/v1/ack", s.handleAck)
-	m.HandleFunc("GET /api/v1/participants", s.handleParticipants)
-	m.HandleFunc("POST /api/v1/participants/{id}/kick", s.handleKick)
-	m.HandleFunc("POST /api/v1/participants/{id}/claim", s.handleClaim)
-	m.HandleFunc("POST /api/v1/leave", s.handleLeave)
+	// Everything else is a JSON 404 (or JSON 405 for a known path), including legacy routes.
+	s.mux.HandleFunc("/", s.handleNotFound)
+}
 
-	// Everything else is a JSON 404, including legacy routes.
-	m.HandleFunc("/", s.handleNotFound)
+func matchRoutePattern(pattern, path string) bool {
+	ps := strings.Split(strings.TrimPrefix(pattern, "/"), "/")
+	xs := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	if len(ps) != len(xs) {
+		return false
+	}
+	for i := range ps {
+		if strings.HasPrefix(ps[i], "{") && strings.HasSuffix(ps[i], "}") {
+			if xs[i] == "" {
+				return false
+			}
+			continue
+		}
+		if ps[i] != xs[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) allowedMethods(path string) []string {
+	allowed := map[string]bool{}
+	for _, rt := range s.routeInfo {
+		if !matchRoutePattern(rt.pattern, path) {
+			continue
+		}
+		allowed[rt.method] = true
+		if rt.method == http.MethodGet {
+			allowed[http.MethodHead] = true
+		}
+	}
+	if len(allowed) == 0 {
+		return nil
+	}
+	order := []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions}
+	out := make([]string, 0, len(allowed))
+	for _, method := range order {
+		if allowed[method] {
+			out = append(out, method)
+			delete(allowed, method)
+		}
+	}
+	for method := range allowed {
+		out = append(out, method)
+	}
+	return out
 }
 
 func (s *Server) handleNotFound(w http.ResponseWriter, r *http.Request) {
+	if allowed := s.allowedMethods(r.URL.Path); len(allowed) > 0 {
+		w.Header().Set("Allow", strings.Join(allowed, ", "))
+		writeError(w, model.E(model.CodeMethodNotAllowed, "method not allowed"))
+		return
+	}
 	writeError(w, model.E(model.CodeNotFound, "route not found"))
 }
 
