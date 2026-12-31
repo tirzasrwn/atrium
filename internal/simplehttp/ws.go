@@ -56,6 +56,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	if err := s.streams.acquire(q.member.ID); err != nil {
+		writeError(w, err)
+		return
+	}
+	defer s.streams.release(q.member.ID)
 
 	upgrader := wsUpgrader
 	upgrader.CheckOrigin = func(req *http.Request) bool {

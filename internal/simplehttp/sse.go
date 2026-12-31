@@ -20,6 +20,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.ErrNotSupported)
 		return
 	}
+	if err := s.streams.acquire(q.member.ID); err != nil {
+		writeError(w, err)
+		return
+	}
+	defer s.streams.release(q.member.ID)
 
 	ctx := r.Context()
 	events, err := s.svc.Subscribe(ctx, q.member)

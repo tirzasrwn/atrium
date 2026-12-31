@@ -29,6 +29,10 @@ const (
 	defaultMultipartBodyTimeout = 2 * time.Minute
 	// defaultMaxConcurrentUploads caps simultaneous multipart upload handlers.
 	defaultMaxConcurrentUploads = 4
+	// defaultMaxStreamsPerMember caps active WS/SSE streams per member.
+	defaultMaxStreamsPerMember = 8
+	// defaultMaxStreamsTotal caps active WS/SSE streams across the server.
+	defaultMaxStreamsTotal = 256
 )
 
 // Config configures the HTTP layer.
@@ -50,6 +54,12 @@ type Config struct {
 	// MaxConcurrentUploads limits simultaneous multipart uploads; zero uses a
 	// default.
 	MaxConcurrentUploads int
+	// MaxStreamsPerMember limits active WS/SSE streams per member; zero uses a
+	// default.
+	MaxStreamsPerMember int
+	// MaxStreamsTotal limits active WS/SSE streams across the server; zero uses
+	// a default.
+	MaxStreamsTotal int
 }
 
 // Server exposes the simple room HTTP handler.
@@ -61,6 +71,7 @@ type Server struct {
 	jsonBodyTimeout      time.Duration
 	multipartBodyTimeout time.Duration
 	uploadSlots          chan struct{}
+	streams              *streamLimiter
 }
 
 // New builds the HTTP handler for the room service.
@@ -77,6 +88,14 @@ func New(cfg Config, svc *simple.Service) *Server {
 	if maxUploads <= 0 {
 		maxUploads = defaultMaxConcurrentUploads
 	}
+	maxPerMember := cfg.MaxStreamsPerMember
+	if maxPerMember <= 0 {
+		maxPerMember = defaultMaxStreamsPerMember
+	}
+	maxTotal := cfg.MaxStreamsTotal
+	if maxTotal <= 0 {
+		maxTotal = defaultMaxStreamsTotal
+	}
 	s := &Server{
 		cfg:                  cfg,
 		svc:                  svc,
@@ -85,6 +104,7 @@ func New(cfg Config, svc *simple.Service) *Server {
 		jsonBodyTimeout:      bodyTimeout,
 		multipartBodyTimeout: multipartTimeout,
 		uploadSlots:          make(chan struct{}, maxUploads),
+		streams:              newStreamLimiter(maxPerMember, maxTotal),
 	}
 	s.routes()
 	return s
