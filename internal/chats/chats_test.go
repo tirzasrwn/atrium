@@ -5,6 +5,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"atrium/internal/roomstate"
 )
 
 func TestValidName(t *testing.T) {
@@ -44,11 +47,24 @@ func TestDir(t *testing.T) {
 
 func TestListReadsMetadata(t *testing.T) {
 	root := t.TempDir()
+	writeRoom := func(dir, name string) {
+		rf := &roomstate.File{
+			RoomID:     "room_" + strings.ReplaceAll(name, "-", "_"),
+			RoomName:   "room-" + name,
+			HumanToken: "h",
+			AgentToken: "a",
+			CreatedAt:  time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC),
+		}
+		if err := roomstate.Save(filepath.Join(dir, "room.json"), rf); err != nil {
+			t.Fatal(err)
+		}
+	}
 	writeChat := func(name, history string) {
 		dir := filepath.Join(root, name)
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
+		writeRoom(dir, name)
 		content := `{"version":1,"room_id":"room_x","seq":0,"history":` + history + `,"members":[]}`
 		if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(content), 0o600); err != nil {
 			t.Fatal(err)
@@ -62,6 +78,7 @@ func TestListReadsMetadata(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "broken"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	writeRoom(filepath.Join(root, "broken"), "broken")
 	if err := os.WriteFile(filepath.Join(root, "broken", "state.json"), []byte(`not json`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -102,5 +119,71 @@ func TestListMissingRootReturnsEmpty(t *testing.T) {
 	}
 	if len(infos) != 0 {
 		t.Fatalf("List missing = %+v, want empty", infos)
+	}
+}
+
+func TestListWarningsForMalformedDirs(t *testing.T) {
+	root := t.TempDir()
+	valid := filepath.Join(root, "valid")
+	if err := os.MkdirAll(valid, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rf := &roomstate.File{RoomID: "room_valid", RoomName: "valid", HumanToken: "h", AgentToken: "a", CreatedAt: time.Now().UTC()}
+	if err := roomstate.Save(filepath.Join(valid, "room.json"), rf); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(valid, "state.json"), []byte(`{"history":[{"seq":1}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid slug, corrupt state.json, valid room.json.
+	corrupt := filepath.Join(root, "corrupt")
+	if err := os.MkdirAll(corrupt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := roomstate.Save(filepath.Join(corrupt, "room.json"), rf); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corrupt, "state.json"), []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Valid slug, state only, missing room.json.
+	missingRoom := filepath.Join(root, "missing-room")
+	if err := os.MkdirAll(missingRoom, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(missingRoom, "state.json"), []byte(`{"history":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Valid slug non-directory.
+	if err := os.WriteFile(filepath.Join(root, "file-chat"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Hidden staging and invalid slug names are ignored silently.
+	if err := os.MkdirAll(filepath.Join(root, ".staging-hidden"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "Bad_Name"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	infos, warnings, err := ListWithWarnings(root)
+	if err != nil {
+		t.Fatalf("ListWithWarnings: %v", err)
+	}
+	if len(infos) != 1 || infos[0].Name != "valid" {
+		t.Fatalf("infos = %+v, want only valid", infos)
+	}
+	if len(warnings) != 3 {
+		t.Fatalf("warnings = %v, want 3", warnings)
+	}
+	joined := strings.Join(warnings, "\n")
+	for _, want := range []string{"corrupt", "missing-room", "file-chat"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("warnings missing %q: %v", want, warnings)
+		}
+	}
+	if strings.Contains(joined, ".staging") || strings.Contains(joined, "Bad_Name") {
+		t.Errorf("warnings should ignore hidden/invalid names: %v", warnings)
 	}
 }

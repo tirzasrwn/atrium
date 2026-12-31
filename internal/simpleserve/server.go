@@ -98,7 +98,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if *maxHistory > 1000 {
 		*maxHistory = 1000
 	}
+	chatSupplied := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "chat" {
+			chatSupplied = true
+		}
+	})
 	chatSlug := strings.TrimSpace(*chatSlugFlag)
+	if chatSupplied && chatSlug == "" {
+		fmt.Fprintln(stderr, "atr serve: --chat requires a non-empty chat name")
+		return 2
+	}
 	if chatSlug != "" && strings.TrimSpace(*roomName) != "" {
 		fmt.Fprintln(stderr, "atr serve: --chat and --room-name are mutually exclusive; pick one")
 		return 2
@@ -121,15 +131,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	_ = os.Chmod(*configDir, 0o700)
 
-	chatRoot, err := chats.DefaultRoot()
-	if err != nil {
-		fmt.Fprintf(stderr, "atr serve: resolve kept chats root: %v\n", err)
-		return 1
-	}
 	var roomFile *roomstate.File
 	var keptChatDir string
+	var chatRoot string
 	keptStart := chatSlug != ""
 	if keptStart {
+		root, rootErr := chats.DefaultRoot()
+		if rootErr != nil {
+			fmt.Fprintf(stderr, "atr serve: resolve kept chats root: %v\n", rootErr)
+			return 1
+		}
+		chatRoot = root
 		if !chats.ValidName(chatSlug) {
 			fmt.Fprintf(stderr, "atr serve: chat not found: invalid chat name %q\n", chatSlug)
 			return 1
@@ -168,6 +180,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		roomFile = file
 	} else {
+		if root, rootErr := chats.DefaultRoot(); rootErr == nil {
+			chatRoot = root
+		}
 		resolved, resolveErr := resolveRoom(*configDir, strings.TrimSpace(*roomName))
 		if resolveErr != nil {
 			fmt.Fprintf(stderr, "atr serve: %v\n", resolveErr)
@@ -398,10 +413,13 @@ func Chats(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "atr chats: resolve chats root: %v\n", err)
 		return 1
 	}
-	infos, err := chats.List(root)
+	infos, warnings, err := chats.ListWithWarnings(root)
 	if err != nil {
 		fmt.Fprintf(stderr, "atr chats: list kept chats: %v\n", err)
 		return 1
+	}
+	for _, warning := range warnings {
+		fmt.Fprintf(stderr, "atr chats: warning: %s\n", warning)
 	}
 	if len(infos) == 0 {
 		fmt.Fprintln(stdout, "No kept chats.")

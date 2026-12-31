@@ -241,10 +241,7 @@ func TestKeepRealtimeEvents(t *testing.T) {
 	if field(ev, "type") != "keep" {
 		t.Fatalf("unkeep ws event type = %q", field(ev, "type"))
 	}
-	if v, ok := ev["kept_as"]; ok && v != "" {
-		t.Fatalf("unkeep ws event kept_as = %v, want omitted or empty", v)
-	}
-	if _, ok := ev["kept_as"]; ok {
-		t.Fatalf("unkeep ws event should omit empty kept_as: %v", ev)
+	if v, ok := ev["kept_as"]; !ok || v != "" {
+		t.Fatalf("unkeep ws event kept_as = %v (present=%v), want explicit empty string", v, ok)
 	}
 }

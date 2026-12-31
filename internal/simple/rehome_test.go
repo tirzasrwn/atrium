@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -179,6 +180,9 @@ func TestRehomeStateFailureKeepsOldPath(t *testing.T) {
 	if len(st.History) != 2 {
 		t.Fatalf("old state history len = %d, want 2", len(st.History))
 	}
+	if err := s.PersistenceError(); err != nil {
+		t.Fatalf("failed transition marked persistence error: %v", err)
+	}
 }
 
 func TestPublishKeepEvent(t *testing.T) {
@@ -209,10 +213,277 @@ func TestPublishKeepEvent(t *testing.T) {
 			t.Fatalf("event = %+v, want empty keep", ev)
 		}
 		raw, _ := json.Marshal(ev)
-		if string(raw) != `{"type":"keep"}` {
-			t.Fatalf("empty keep event JSON = %s, want {\"type\":\"keep\"}", raw)
+		if string(raw) != `{"type":"keep","kept_as":""}` {
+			t.Fatalf("empty keep event JSON = %s, want explicit empty kept_as", raw)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for unkeep event")
+	}
+}
+
+func TestRehomeStateBlobCopyFailureLeavesOldPath(t *testing.T) {
+	dir := t.TempDir()
+	oldState := filepath.Join(dir, "old.json")
+	persistErrs := 0
+	s, _ := testService(t, func(c *Config) {
+		c.StatePath = oldState
+		c.OnPersistenceError = func(error) { persistErrs++ }
+	})
+	_, human, err := s.JoinHuman(humanLinkToken, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := s.PostFileMessage(human, "file", "cid-1", "", "notes.txt", []byte("keep me"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldBlobDir := blobDirFor(s.Room().ID, oldState)
+	oldBlobPath := filepath.Join(oldBlobDir, msg.Attachment.ID)
+	if _, err := os.Stat(oldBlobPath); err != nil {
+		t.Fatalf("old blob missing: %v", err)
+	}
+
+	origCopy := copyBlobDirFunc
+	copyBlobDirFunc = func(string, string) error { return errors.New("blob copy failed") }
+	defer func() { copyBlobDirFunc = origCopy }()
+
+	newState := filepath.Join(dir, "kept", "state.json")
+	if err := s.RehomeState(newState); err == nil {
+		t.Fatal("expected rehome error")
+	}
+	copyBlobDirFunc = origCopy
+
+	s.mu.Lock()
+	gotState, gotBlob := s.statePath, s.blobDir
+	s.mu.Unlock()
+	if gotState != oldState || gotBlob != oldBlobDir {
+		t.Fatalf("active paths changed on blob copy failure: state=%q blob=%q", gotState, gotBlob)
+	}
+	if _, err := os.Stat(oldState); err != nil {
+		t.Fatalf("old state removed: %v", err)
+	}
+	if _, err := os.Stat(oldBlobPath); err != nil {
+		t.Fatalf("old blob removed: %v", err)
+	}
+	if _, err := os.Stat(newState); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("new state left behind: %v", err)
+	}
+	if _, err := os.Stat(blobDirFor(s.Room().ID, newState)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("new blob dir left behind: %v", err)
+	}
+	if err := s.PersistenceError(); err != nil {
+		t.Fatalf("failed transition marked persistence error: %v", err)
+	}
+	if persistErrs != 0 {
+		t.Fatalf("failed transition reported %d persistence errors", persistErrs)
+	}
+}
+
+func TestRehomeStateSerializesConcurrentUpload(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		empty bool
+	}{
+		{"to new state path", false},
+		{"to memory only", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			oldState := filepath.Join(dir, "old.json")
+			s, _ := testService(t, func(c *Config) {
+				c.StatePath = oldState
+			})
+			_, human, err := s.JoinHuman(humanLinkToken, "alice")
+			if err != nil {
+				t.Fatal(err)
+			}
+			newState := ""
+			if !tc.empty {
+				newState = filepath.Join(dir, "kept", "state.json")
+			}
+
+			origHook := rehomeAfterCopyHook
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			rehomeAfterCopyHook = func() {
+				close(entered)
+				<-release
+			}
+			origWrite := writeBlobFileFunc
+			uploadWrote := make(chan struct{}, 1)
+			writeBlobFileFunc = func(dir, id string, data []byte) error {
+				select {
+				case uploadWrote <- struct{}{}:
+				default:
+				}
+				return origWrite(dir, id, data)
+			}
+			defer func() {
+				rehomeAfterCopyHook = origHook
+				writeBlobFileFunc = origWrite
+			}()
+
+			rehomeErr := make(chan error, 1)
+			go func() { rehomeErr <- s.RehomeState(newState) }()
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("rehome did not reach copy hook")
+			}
+
+			type postResult struct {
+				msg Message
+				err error
+			}
+			postCh := make(chan postResult, 1)
+			go func() {
+				msg, err := s.PostFileMessage(human, "concurrent file", "cid-concurrent", "", "race.txt", []byte("concurrent blob"))
+				postCh <- postResult{msg: msg, err: err}
+			}()
+			select {
+			case <-uploadWrote:
+				t.Error("upload wrote blob while rehome transition was paused")
+			case <-time.After(50 * time.Millisecond):
+			}
+			close(release)
+
+			if err := <-rehomeErr; err != nil {
+				t.Fatalf("RehomeState: %v", err)
+			}
+			res := <-postCh
+			if res.err != nil {
+				t.Fatalf("concurrent upload failed: %v", res.err)
+			}
+			att, f, err := s.OpenAttachment(human, res.msg.Attachment.ID)
+			if err != nil {
+				t.Fatalf("concurrent attachment unreadable: %v", err)
+			}
+			data, readErr := io.ReadAll(f)
+			f.Close()
+			if readErr != nil || string(data) != "concurrent blob" || att.Name != "race.txt" {
+				t.Fatalf("attachment data=%q name=%q err=%v", data, att.Name, readErr)
+			}
+			if !tc.empty {
+				raw, err := os.ReadFile(newState)
+				if err != nil {
+					t.Fatalf("new state: %v", err)
+				}
+				var st persistedState
+				if err := json.Unmarshal(raw, &st); err != nil {
+					t.Fatal(err)
+				}
+				found := false
+				for _, m := range st.History {
+					if m.Body == "concurrent file" {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatalf("concurrent message missing from new state: %+v", st.History)
+				}
+			}
+		})
+	}
+}
+
+func TestRehomeStateStagedSerializesConcurrentUpload(t *testing.T) {
+	dir := t.TempDir()
+	oldState := filepath.Join(dir, "old.json")
+	s, _ := testService(t, func(c *Config) {
+		c.StatePath = oldState
+	})
+	_, human, err := s.JoinHuman(humanLinkToken, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newState := filepath.Join(dir, "kept", "state.json")
+	staging := filepath.Join(dir, "kept-staging")
+
+	origHook := rehomeAfterCopyHook
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	rehomeAfterCopyHook = func() {
+		close(entered)
+		<-release
+	}
+	origWrite := writeBlobFileFunc
+	uploadWrote := make(chan struct{}, 1)
+	writeBlobFileFunc = func(dir, id string, data []byte) error {
+		select {
+		case uploadWrote <- struct{}{}:
+		default:
+		}
+		return origWrite(dir, id, data)
+	}
+	defer func() {
+		rehomeAfterCopyHook = origHook
+		writeBlobFileFunc = origWrite
+	}()
+
+	rehomeErr := make(chan error, 1)
+	go func() {
+		_, err := s.RehomeStateStaged(staging, newState, func(stagedStatePath, stagedBlobDir, finalBlobDir string) error {
+			if err := os.MkdirAll(filepath.Dir(newState), 0o700); err != nil {
+				return err
+			}
+			if err := os.Rename(stagedBlobDir, finalBlobDir); err != nil {
+				return err
+			}
+			return os.Rename(stagedStatePath, newState)
+		})
+		rehomeErr <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("staged rehome did not reach copy hook")
+	}
+	type postResult struct {
+		msg Message
+		err error
+	}
+	postCh := make(chan postResult, 1)
+	go func() {
+		msg, err := s.PostFileMessage(human, "staged upload", "cid-staged", "", "staged.txt", []byte("staged blob"))
+		postCh <- postResult{msg: msg, err: err}
+	}()
+	select {
+	case <-uploadWrote:
+		t.Error("upload wrote blob while staged rehome was paused")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	if err := <-rehomeErr; err != nil {
+		t.Fatalf("RehomeStateStaged: %v", err)
+	}
+	res := <-postCh
+	if res.err != nil {
+		t.Fatalf("concurrent upload failed: %v", res.err)
+	}
+	att, f, err := s.OpenAttachment(human, res.msg.Attachment.ID)
+	if err != nil {
+		t.Fatalf("attachment unreadable: %v", err)
+	}
+	data, readErr := io.ReadAll(f)
+	f.Close()
+	if readErr != nil || string(data) != "staged blob" || att.Name != "staged.txt" {
+		t.Fatalf("attachment data=%q name=%q err=%v", data, att.Name, readErr)
+	}
+	raw, err := os.ReadFile(newState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st persistedState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, m := range st.History {
+		if m.Body == "staged upload" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("concurrent message missing from staged new state: %+v", st.History)
 	}
 }

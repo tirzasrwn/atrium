@@ -1,10 +1,12 @@
 package keep
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -343,5 +345,319 @@ func TestKeepPartialFailureCleansTarget(t *testing.T) {
 	}
 	if _, err := os.Stat(f.statePath); err != nil {
 		t.Fatalf("old state removed: %v", err)
+	}
+}
+
+func stagingNames(t *testing.T, root string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatalf("read root %s: %v", root, err)
+	}
+	var names []string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".staging-") || strings.HasPrefix(e.Name(), ".atrium-staging-") {
+			names = append(names, e.Name())
+		}
+	}
+	return names
+}
+
+func TestKeepRenameFailureCleansStagingAndLeavesEphemeral(t *testing.T) {
+	stateDir := t.TempDir()
+	f := newKeepFixture(t, stateDir, nil)
+	if _, err := f.svc.PostMessage(f.human, "before failure", "cid-1"); err != nil {
+		t.Fatal(err)
+	}
+	origRename := renameFunc
+	target := filepath.Join(f.root, "my-chat")
+	renameFunc = func(from, to string) error {
+		if to == target {
+			return errors.New("rename blocked")
+		}
+		return origRename(from, to)
+	}
+	defer func() { renameFunc = origRename }()
+
+	if _, err := f.mgr.Keep("my-chat"); err == nil {
+		t.Fatal("expected Keep failure")
+	}
+	if f.mgr.KeptAs() != "" {
+		t.Fatalf("KeptAs changed on failure: %q", f.mgr.KeptAs())
+	}
+	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("target dir left behind: %v", err)
+	}
+	if names := stagingNames(t, f.root); len(names) != 0 {
+		t.Fatalf("staging dirs left behind: %v", names)
+	}
+	if _, err := os.Stat(f.statePath); err != nil {
+		t.Fatalf("old state removed on failure: %v", err)
+	}
+	if _, err := os.Stat(f.roomConfig); err != nil {
+		t.Fatalf("old room config removed on failure: %v", err)
+	}
+	if _, err := f.svc.PostMessage(f.human, "after failure", "cid-2"); err != nil {
+		t.Fatal(err)
+	}
+	bodies := readHistoryBodies(t, f.statePath)
+	if len(bodies) != 2 || bodies[1] != "after failure" {
+		t.Fatalf("old state history = %v", bodies)
+	}
+}
+
+func TestUnkeepRoomConfigFailureRollsBackAndKeepsState(t *testing.T) {
+	stateDir := t.TempDir()
+	f := newKeepFixture(t, stateDir, nil)
+	if _, err := f.svc.PostMessage(f.human, "kept message", "cid-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.mgr.Keep("my-chat"); err != nil {
+		t.Fatal(err)
+	}
+	keptDir := filepath.Join(f.root, "my-chat")
+	originalConfig := f.roomConfig
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.mgr.RoomConfigPath = filepath.Join(blocker, "room.json")
+
+	err := f.mgr.Unkeep()
+	if err == nil {
+		t.Fatal("expected Unkeep failure")
+	}
+	if !strings.Contains(err.Error(), "restore ephemeral room link") {
+		t.Fatalf("error = %v, want restore ephemeral room link", err)
+	}
+	if f.mgr.KeptAs() != "my-chat" {
+		t.Fatalf("KeptAs after failed unkeep = %q", f.mgr.KeptAs())
+	}
+	if _, err := os.Stat(filepath.Join(keptDir, "state.json")); err != nil {
+		t.Fatalf("kept state missing after rollback: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(keptDir, "room.json")); err != nil {
+		t.Fatalf("kept room.json missing after rollback: %v", err)
+	}
+	if _, err := os.Stat(f.statePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ephemeral state left after rollback: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, f.roomID+"-files")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ephemeral blobs left after rollback: %v", err)
+	}
+	if names := stagingNames(t, stateDir); len(names) != 0 {
+		t.Fatalf("staging dirs left after rollback: %v", names)
+	}
+	// The room is still running on the kept state.
+	if _, err := f.svc.PostMessage(f.human, "still kept", "cid-2"); err != nil {
+		t.Fatal(err)
+	}
+	bodies := readHistoryBodies(t, filepath.Join(keptDir, "state.json"))
+	if len(bodies) != 2 || bodies[1] != "still kept" {
+		t.Fatalf("kept history after failed unkeep = %v", bodies)
+	}
+	f.mgr.RoomConfigPath = originalConfig
+	if err := f.mgr.Unkeep(); err != nil {
+		t.Fatalf("Unkeep after restoring config: %v", err)
+	}
+}
+
+func TestUnkeepRollbackFailureIsVisible(t *testing.T) {
+	stateDir := t.TempDir()
+	f := newKeepFixture(t, stateDir, nil)
+	if _, err := f.mgr.Keep("my-chat"); err != nil {
+		t.Fatal(err)
+	}
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.mgr.RoomConfigPath = filepath.Join(blocker, "room.json")
+	ephemeralBlobDir := filepath.Join(stateDir, f.roomID+"-files")
+	origRemoveAll := removeAllFunc
+	removeAllFunc = func(path string) error {
+		if path == ephemeralBlobDir {
+			return errors.New("rollback remove blocked")
+		}
+		return origRemoveAll(path)
+	}
+	defer func() { removeAllFunc = origRemoveAll }()
+
+	err := f.mgr.Unkeep()
+	if err == nil {
+		t.Fatal("expected Unkeep failure")
+	}
+	if !strings.Contains(err.Error(), "rollback failed") {
+		t.Fatalf("error = %v, want rollback failure detail", err)
+	}
+	if f.mgr.KeptAs() != "my-chat" {
+		t.Fatalf("KeptAs after rollback failure = %q", f.mgr.KeptAs())
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "my-chat", "state.json")); err != nil {
+		t.Fatalf("kept state missing: %v", err)
+	}
+}
+
+func TestUnkeepCleanupFailureStillClearsKeptState(t *testing.T) {
+	stateDir := t.TempDir()
+	f := newKeepFixture(t, stateDir, nil)
+	if _, err := f.svc.PostMessage(f.human, "before keep", "cid-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.mgr.Keep("my-chat"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events, err := f.svc.Subscribe(ctx, f.human)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origRemoveAll := removeAllFunc
+	removeAllFunc = func(path string) error {
+		if strings.Contains(path, ".orphan-") {
+			return errors.New("orphan cleanup blocked")
+		}
+		return origRemoveAll(path)
+	}
+	defer func() { removeAllFunc = origRemoveAll }()
+
+	if err := f.mgr.Unkeep(); err != nil {
+		t.Fatalf("Unkeep returned error after committed transition: %v", err)
+	}
+	if f.mgr.KeptAs() != "" {
+		t.Fatalf("KeptAs after cleanup failure = %q, want empty", f.mgr.KeptAs())
+	}
+	select {
+	case ev := <-events:
+		if ev.Type != "keep" || ev.KeptAs != "" {
+			t.Fatalf("event = %+v, want empty keep", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for unkeep event")
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "my-chat")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("kept target still visible after cleanup failure: %v", err)
+	}
+	entries, err := os.ReadDir(f.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawOrphan := false
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".orphan-") {
+			sawOrphan = true
+		}
+	}
+	if !sawOrphan {
+		t.Fatalf("expected hidden orphan kept dir, entries=%v", entries)
+	}
+	if _, err := os.Stat(f.statePath); err != nil {
+		t.Fatalf("ephemeral state missing: %v", err)
+	}
+	if _, ok, err := roomstate.Load(f.roomConfig); err != nil || !ok {
+		t.Fatalf("room config not restored: ok=%v err=%v", ok, err)
+	}
+	if _, err := f.svc.PostMessage(f.human, "after unkeep", "cid-2"); err != nil {
+		t.Fatal(err)
+	}
+	bodies := readHistoryBodies(t, f.statePath)
+	if len(bodies) != 2 || bodies[1] != "after unkeep" {
+		t.Fatalf("ephemeral history after cleanup failure = %v", bodies)
+	}
+}
+
+func TestConcurrentUploadDuringKeepAndUnkeep(t *testing.T) {
+	stateDir := t.TempDir()
+	f := newKeepFixture(t, stateDir, nil)
+	const uploads = 12
+	type result struct {
+		msg simple.Message
+		err error
+	}
+	results := make(chan result, uploads)
+	start := make(chan struct{})
+	for i := 0; i < uploads; i++ {
+		go func(i int) {
+			<-start
+			msg, err := f.svc.PostFileMessage(f.human, "concurrent", "cid-"+string(rune('a'+i)), "", "f.txt", []byte("payload"))
+			results <- result{msg: msg, err: err}
+		}(i)
+	}
+	close(start)
+	if _, err := f.mgr.Keep("race-chat"); err != nil {
+		t.Fatalf("Keep: %v", err)
+	}
+	posted := make([]simple.Message, 0, uploads)
+	for i := 0; i < uploads; i++ {
+		r := <-results
+		if r.err != nil {
+			t.Fatalf("upload %d: %v", i, r.err)
+		}
+		posted = append(posted, r.msg)
+	}
+	if err := f.mgr.Unkeep(); err != nil {
+		t.Fatalf("Unkeep: %v", err)
+	}
+	for _, msg := range posted {
+		if _, file, err := f.svc.OpenAttachment(f.human, msg.Attachment.ID); err != nil {
+			t.Fatalf("attachment %s unreadable after keep/unkeep: %v", msg.Attachment.ID, err)
+		} else {
+			file.Close()
+		}
+	}
+}
+
+func TestKeepCleanupFailureStillCommitsKeptState(t *testing.T) {
+	stateDir := t.TempDir()
+	f := newKeepFixture(t, stateDir, nil)
+	if _, err := f.svc.PostMessage(f.human, "before keep", "cid-1"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events, err := f.svc.Subscribe(ctx, f.human)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origRemoveFile := removeFileFunc
+	removeFileFunc = func(path string) error {
+		if path == f.roomConfig {
+			return errors.New("room config remove blocked")
+		}
+		return origRemoveFile(path)
+	}
+	defer func() { removeFileFunc = origRemoveFile }()
+
+	if _, err := f.mgr.Keep("cleanup-fail"); err != nil {
+		t.Fatalf("Keep returned error after commit: %v", err)
+	}
+	if f.mgr.KeptAs() != "cleanup-fail" {
+		t.Fatalf("KeptAs = %q", f.mgr.KeptAs())
+	}
+	select {
+	case ev := <-events:
+		if ev.Type != "keep" || ev.KeptAs != "cleanup-fail" {
+			t.Fatalf("event = %+v, want keep cleanup-fail", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for keep event")
+	}
+	keptState := filepath.Join(f.root, "cleanup-fail", "state.json")
+	if _, err := os.Stat(keptState); err != nil {
+		t.Fatalf("kept state missing: %v", err)
+	}
+	if _, err := os.Stat(f.roomConfig); err != nil {
+		t.Fatalf("expected blocked room config cleanup to leave file: %v", err)
+	}
+	if _, err := f.svc.PostMessage(f.human, "after keep", "cid-2"); err != nil {
+		t.Fatal(err)
+	}
+	bodies := readHistoryBodies(t, keptState)
+	if len(bodies) != 2 || bodies[1] != "after keep" {
+		t.Fatalf("kept history = %v", bodies)
 	}
 }

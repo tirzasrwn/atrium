@@ -6,10 +6,13 @@ package chats
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"time"
+
+	"atrium/internal/roomstate"
 )
 
 var validNamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?$`)
@@ -53,30 +56,53 @@ type stateMeta struct {
 // returns an empty slice; non-directories and invalid or malformed chat
 // directories are skipped.
 func List(root string) ([]Info, error) {
+	infos, _, err := ListWithWarnings(root)
+	return infos, err
+}
+
+// ListWithWarnings is List plus human-readable warnings for malformed kept
+// directories (entries with a valid slug name whose contents are incomplete or
+// corrupt). Missing root returns an empty slice with no warnings.
+func ListWithWarnings(root string) ([]Info, []string, error) {
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
-		return []Info{}, nil
+		return []Info{}, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	out := make([]Info, 0, len(entries))
+	var warnings []string
 	for _, entry := range entries {
 		name := entry.Name()
-		if !entry.IsDir() || !ValidName(name) {
+		if !ValidName(name) {
 			continue
 		}
 		dir := filepath.Join(root, name)
+		if !entry.IsDir() {
+			warnings = append(warnings, fmt.Sprintf("%s: not a directory", dir))
+			continue
+		}
+		if _, ok, err := roomstate.Load(filepath.Join(dir, "room.json")); err != nil {
+			warnings = append(warnings, fmt.Sprintf("%s: %v", dir, err))
+			continue
+		} else if !ok {
+			warnings = append(warnings, fmt.Sprintf("%s: missing room.json", dir))
+			continue
+		}
 		data, err := os.ReadFile(filepath.Join(dir, "state.json"))
 		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("%s: %v", dir, err))
 			continue
 		}
 		var meta stateMeta
 		if err := json.Unmarshal(data, &meta); err != nil {
+			warnings = append(warnings, fmt.Sprintf("%s: invalid state.json: %v", dir, err))
 			continue
 		}
 		info, err := entry.Info()
 		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("%s: %v", dir, err))
 			continue
 		}
 		out = append(out, Info{
@@ -85,5 +111,5 @@ func List(root string) ([]Info, error) {
 			Updated:  info.ModTime(),
 		})
 	}
-	return out, nil
+	return out, warnings, nil
 }
