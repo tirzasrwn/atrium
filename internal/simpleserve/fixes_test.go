@@ -545,6 +545,7 @@ func TestRunStateDirEmptyRejectsSecondInstanceAndReportsMessage(t *testing.T) {
 		}, &out1, &err1)
 	}()
 	waitForText(t, &out1, "Atrium is running", 5*time.Second)
+	waitForText(t, &out1, "cleaned on shutdown", 5*time.Second)
 	text1 := out1.String()
 	if !strings.Contains(text1, "State persistence disabled (--state-dir is empty)") ||
 		!strings.Contains(text1, "in memory") || !strings.Contains(text1, "cleaned on shutdown") {
@@ -613,6 +614,7 @@ func TestRunLocalIgnoresMalformedPublicURL(t *testing.T) {
 		}, &out, &errOut)
 	}()
 	waitForText(t, &out, "Atrium is running", 2*time.Second)
+	waitForText(t, &out, "Public URL: http://"+addr, 2*time.Second)
 	if !strings.Contains(out.String(), "Public URL: http://"+addr) {
 		cancel()
 		t.Fatalf("local run did not use local public URL:\n%s", out.String())
